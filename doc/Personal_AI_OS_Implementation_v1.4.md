@@ -307,3 +307,50 @@ JSON
 ```
 
 本次复验通过时，从模拟私聊提交一次请求，中途重启控制器，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
+
+### 在本机审批一个具体动作
+
+从可信控制终端操作。选择已由 `tools.team submit` 受理的项目和请求，使用该项目的控制器配置、协作策略和已配置的 `AIOS_MONGO_URI`。控制器从配置读取审批人身份。Worker 和 Hermes 的工具清单不提供人工决定或领取命令。
+
+例如，为账号 A 的稳定外部用户 ID `account-101` 准备一份草稿。把附件 `poster.png` 放在已绑定的项目根目录，并在终端准备以下 `draft.json` 文件。
+
+```json
+{
+  "operation": "publish",
+  "task_id": "editorial",
+  "account_id": "A",
+  "external_user_id": "account-101",
+  "draft_id": "event-notice",
+  "draft_version": 1,
+  "text": "活动周五开始。请从南门入场。",
+  "media": ["poster.png"]
+}
+```
+
+将以下示例的配置路径、项目名和请求 ID 替换为该任务的实际值。创建动作后，用同一标识查看账号、完整正文、按顺序列出的附件路径、大小、SHA-256 和 UTC 截止时间。附件总量上限为 8 MiB。若需打开原件，`attachment` 返回冻结时的字节，索引从 0 开始。
+
+```bash
+team=(.venv/bin/python -B -m tools.team --config controller.json --policy config/team.example.json --project project-001 --request event-request)
+"${team[@]}" approval request platform:event-v1 --action-file draft.json --ttl 900
+"${team[@]}" approval show platform:event-v1
+mkdir -p artifacts/approval
+set -o pipefail
+"${team[@]}" approval attachment platform:event-v1 0 | jq -er '.base64' | base64 --decode > artifacts/approval/reviewed-poster.png
+```
+
+核对内容后，将下方的 `REVIEWED_SHA256` 替换为刚查看的 `action_hash`。批准后，领取命令会重新读取当前草稿与附件，匹配后返回获准的快照并将状态置为 `EXECUTING`。本地领取的回执记录消费状态。
+
+```bash
+"${team[@]}" approval approve platform:event-v1 --action-hash REVIEWED_SHA256
+"${team[@]}" approval claim platform:event-v1 --action-file draft.json
+```
+
+要拒绝待审稿，使用 `approval reject platform:event-v1 --action-hash REVIEWED_SHA256`。要修改待审或已获批的稿件，先用 `approval invalidate platform:event-v1 --action-hash REVIEWED_SHA256` 作废旧动作，再更新草稿版本，并以新标识（例如 `platform:event-v2`）请求审批。遇到终端断线，用 `approval show` 查询已保存的状态。看到 `EXECUTING` 表示原执行者已领取。
+
+普通任务使用 `task:<id>`，动作文件包含 `task_id`、`operation` 和完整 `parameters` 对象，同样通过 `request`、`show`、人工决定和 `claim` 操作。发布动作和审批决定保存在同一条 `platform_actions` 记录中，普通任务审批保存在 `approvals`。
+
+本地验收使用已安装的 `mongod`，以独立数据目录启动经过认证的测试实例。在仓库根目录执行以下命令即可复验。
+
+```bash
+.venv/bin/python -B -m unittest -v tests.approval_runtime
+```

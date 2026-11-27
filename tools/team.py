@@ -13,6 +13,7 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from core.agent_registry import WorkerBlocked
+from core.approvals import ACTION_BYTES, Approval
 from core.controller_config import Config
 from core.documents import Document, document
 from core.model_manager import WaitingMaster
@@ -55,12 +56,33 @@ class Arguments(argparse.Namespace):
     message_key: str = ""
     message_type: str = ""
     home: Path = Path()
+    decision: str = ""
+    reference: str = ""
+    action_file: Path = Path()
+    ttl: int = 900
+    action_hash: str = ""
+    index: int = 0
 
 
 def execute(
     db: Database[Document], config: Config, policy: Management, args: Arguments
 ) -> Document:
     ctx = config.context(args.project, args.request)
+    if args.command == "approval":
+        action = Approval(db, ctx, policy, args.reference)
+        if args.decision == "show":
+            return action.show()
+        if args.decision == "attachment":
+            return action.attachment(args.index)
+        if args.decision in ("approve", "reject", "invalidate"):
+            return action.decide(args.decision, args.action_hash)
+        if args.decision in ("request", "claim"):
+            with args.action_file.open("rb") as source:
+                raw = source.read(ACTION_BYTES + 1)
+            if args.decision == "claim":
+                return action.claim(raw)
+            return action.request(raw, args.ttl)
+        raise ValueError("Unknown approval command")
     team = Collaboration(db, ctx, policy, config.timeout)
     scheduler = Scheduler(
         db,
@@ -279,6 +301,34 @@ def main() -> None:
     for key in ("project", "request"):
         _ = parser.add_argument("--" + key, required=True)
     subs = parser.add_subparsers(dest="command", required=True)
+    approvals = subs.add_parser("approval").add_subparsers(
+        dest="decision", required=True
+    )
+    for verb in (
+        "request",
+        "show",
+        "attachment",
+        "approve",
+        "reject",
+        "invalidate",
+        "claim",
+    ):
+        p = approvals.add_parser(verb)
+        _ = p.add_argument("reference", help="task:<id> or platform:<id>")
+        if verb in ("request", "claim"):
+            _ = p.add_argument("--action-file", required=True, type=Path)
+        if verb == "request":
+            _ = p.add_argument(
+                "--ttl", type=int, default=900, help="approval lifetime in seconds"
+            )
+        if verb in ("approve", "reject", "invalidate"):
+            _ = p.add_argument(
+                "--action-hash",
+                required=True,
+                help="SHA-256 from the reviewed snapshot",
+            )
+        if verb == "attachment":
+            _ = p.add_argument("index", type=int, help="zero-based attachment index")
     for name in (
         "agents",
         "model-status",
