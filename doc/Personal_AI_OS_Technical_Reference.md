@@ -482,6 +482,8 @@ Hermes 在理解自然语言后通过 MCP `submit_plan` 提交计划，而不是
 
 创建任务时，从工作流模板读取默认分工，只覆盖用户明确指定的岗位。用户可以为一个岗位指定引擎，也可以点名已注册的 Worker 实例。控制层在执行前核对岗位、引擎、实例能力与权限，并将本次分工写入任务计划。指定的组合不可用时，返回具体原因，由用户决定是否换人。后续新任务从模板重新取默认值。对于修复任务，控制层独立运行原测试，复测通过后才把同一版本的补丁和测试记录交给只读审核者。
 
+本地 Python 入口接受受信任的实例表。例如，将 `{"audit": LocalWorker("codex", audit_home, frozenset({"reviewer"}))}` 传给 `workers`，再指定 `reviewer="audit"`，即可让该实例承担本次审核。`LocalWorker` 可从 `workflows.pipeline` 导入。开始跑基线测试前，入口校验两名 Worker 的注册名、允许岗位、HOME 目录和 CLI 可执行文件。登录状态和服务配额由实际 CLI 调用检验。部署者应按各实例隔离环境支持的岗位登记权限。
+
 实现 Pydantic 严格 schema（禁止额外字段），验证任务 ID 唯一、依赖存在、DAG 无环、角色与 engine/profile 在允许列表中、任务数及轮次在上限内。路径、权限、超时、工具能力、审批要求、网络及预算由可信控制层根据策略计算，不能由模型自行授权。服务保存 plan revision/hash，分配 run_id 和 thread_id；用稳定请求 ID 去重。工作流模板控制循环，任意计划不得注入可执行 Python/Shell 或修改图定义。
 
 ```mermaid

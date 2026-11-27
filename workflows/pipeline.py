@@ -3,17 +3,52 @@
 import difflib
 import hashlib
 import json
+import os
+import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
 from workers._process import CommandOutput, capture_command
-from workers.claude import ClaudeReview, run_claude_review
-from workers.codex import run_codex
+from workers.claude import run_claude, run_claude_review
+from workers.codex import run_codex, run_codex_review
+from workers.reply import WorkerReply
+
+
+Role = Literal["engineer", "reviewer"]
+
+
+@dataclass(frozen=True)
+class LocalWorker:
+    """A trusted local instance and the roles its isolated runtime supports."""
+
+    engine: Literal["codex", "claude"]
+    home: Path
+    roles: frozenset[Role]
+
+
+def _select_worker(
+    role: Role, name: str, registry: Mapping[str, LocalWorker], worker_path: str,
+) -> LocalWorker:
+    worker = registry.get(name)
+    label = f"{role} worker {name!r}"
+    if worker is None:
+        raise ValueError(f"{label} is not registered")
+    if worker.engine not in ("codex", "claude"):
+        raise ValueError(f"{label} uses unsupported engine {worker.engine!r}")
+    if name in ("codex", "claude") and worker.engine != name:
+        raise ValueError(f"{label} must use the {name!r} engine")
+    if role not in worker.roles:
+        raise ValueError(f"{label} is not configured for this role")
+    if not worker.home.is_dir() or not os.access(worker.home, os.R_OK | os.X_OK):
+        raise ValueError(f"{label} has no accessible HOME directory")
+    if shutil.which(worker.engine, path=worker_path) is None:
+        raise ValueError(f"{label} has no {worker.engine!r} executable on the configured PATH")
+    return worker
 
 
 @dataclass(frozen=True)
@@ -24,7 +59,7 @@ class LocalFixResult:
     before: CommandOutput
     patch_path: Path | None = None
     after: CommandOutput | None = None
-    review: ClaudeReview | None = None
+    review: WorkerReply | None = None
     error: str | None = None
 
 
@@ -82,15 +117,30 @@ def _test_record(output: CommandOutput) -> dict:
 
 def run_local_fix(
     prompt: str, project: Path, log_root: Path, *, source_files: Sequence[Path],
-    test_file: Path, codex_home: Path, claude_home: Path, worker_path: str,
-    timeout: float = 1800,
+    test_file: Path, worker_path: str, codex_home: Path | None = None, claude_home: Path | None = None,
+    timeout: float = 1800, engineer: str = "codex", reviewer: str = "claude",
+    workers: Mapping[str, LocalWorker] | None = None,
 ) -> LocalFixResult:
     """Run a local fix against selected UTF-8 files inside a pre-isolated runtime.
 
-    File names are relative to project. Codex edits a disposable copy. The delivered
+    File names are relative to project. The engineer edits a disposable copy. The delivered
     patch covers only the named sources. The caller decides whether to accept it.
+    Select registered worker IDs per call. Unavailable selections raise ValueError
+    before the baseline starts. The trusted registry can restrict roles per instance.
     CLI invocation errors and timeouts propagate as they do in the worker adapters.
     """
+    if any(not Path(entry).is_absolute() for entry in worker_path.split(os.pathsep)):
+        raise ValueError("Worker PATH entries must be absolute")
+    registry = dict(workers or {})
+    roles: frozenset[Role] = frozenset({"engineer", "reviewer"})
+    if codex_home is not None:
+        registry.setdefault("codex", LocalWorker("codex", codex_home, roles))
+    if claude_home is not None:
+        registry.setdefault("claude", LocalWorker("claude", claude_home, roles))
+    writer = _select_worker("engineer", engineer, registry, worker_path)
+    reader = _select_worker("reviewer", reviewer, registry, worker_path)
+    assignments = {"engineer": {"id": engineer, "engine": writer.engine},
+                   "reviewer": {"id": reviewer, "engine": reader.engine}}
     project = project.resolve(strict=True)
     names = [*source_files, test_file]
     if not source_files or len(names) != len(set(names)):
@@ -98,28 +148,35 @@ def run_local_fix(
     if any(name.is_absolute() or ".." in name.parts for name in names):
         raise ValueError("File names must be relative to the project")
     original = {name: _read_file(project, name) for name in names}
+    baseline_test = original[test_file]
     for contents in original.values():
         contents.decode("utf-8")
     log_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="local-fix-", dir=log_root.resolve()))
+    (run_dir / "workers.json").write_text(json.dumps(assignments, ensure_ascii=False, indent=2),
+                                         encoding="utf-8")
     before, completed = _run_tests(original, test_file, run_dir, timeout)
     if not completed or before.returncode != 1:
         return LocalFixResult("baseline_failed_to_reproduce", run_dir, before,
                               error=f"No confirmed regression assertion failure (exit {before.returncode})")
 
-    with tempfile.TemporaryDirectory(prefix="codex-workspace-") as temp:
+    with tempfile.TemporaryDirectory(prefix=f"{writer.engine}-workspace-") as temp:
         workspace = Path(temp).resolve()
         _write_files(workspace, original)
         instruction = (f"{prompt}\n\nEditable sources: {', '.join(map(str, source_files))}."
                        f" Keep the original test {test_file} unchanged.")
-        turn = run_codex(instruction, workspace, run_dir, worker_home=codex_home,
-                         worker_path=worker_path, timeout=timeout).parse_turn()
+        if writer.engine == "codex":
+            turn = run_codex(instruction, workspace, run_dir, worker_home=writer.home,
+                             worker_path=worker_path, timeout=timeout).parse_turn()
+        else:
+            turn = run_claude(instruction, workspace, run_dir, worker_home=writer.home,
+                              worker_path=worker_path, timeout=timeout)
         if turn.status != "completed":
             return LocalFixResult("implementation_failed", run_dir, before, error=turn.error)
         try:
-            if _read_file(workspace, test_file) != original[test_file]:
+            candidate = {name: _read_file(workspace, name) for name in names}
+            if candidate[test_file] != baseline_test:
                 raise ValueError(f"The original test was changed: {test_file}")
-            candidate = {name: _read_file(workspace, name) for name in source_files}
             for contents in candidate.values():
                 contents.decode("utf-8")
         except (OSError, ValueError, RuntimeError) as exc:
@@ -130,20 +187,22 @@ def run_local_fix(
         return LocalFixResult("implementation_failed", run_dir, before, error="No source changes")
     patch_path = run_dir / "fix.patch"
     patch_path.write_bytes(patch)
-    candidate[test_file] = original[test_file]
     after, completed = _run_tests(candidate, test_file, run_dir, timeout)
     if not completed or after.returncode != 0:
         return LocalFixResult("tests_failed", run_dir, before, patch_path, after,
                               error=f"No confirmed passing result from the original test (exit {after.returncode})")
 
     evidence = {
+        "workers": assignments,
         "task": prompt, "patch": patch.decode(), "patch_sha256": hashlib.sha256(patch).hexdigest(),
+        "baseline_test": {"content": baseline_test.decode("utf-8"),
+                          "sha256": hashlib.sha256(baseline_test).hexdigest()},
         "test_file": str(test_file), "files": {str(k): v.decode() for k, v in candidate.items()},
         "before": _test_record(before), "after": _test_record(after),
     }
     materials = json.dumps(evidence, ensure_ascii=False, indent=2)
     (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
-    review = run_claude_review(materials, run_dir, worker_home=claude_home, worker_path=worker_path,
-                               timeout=timeout)
+    run_review = run_claude_review if reader.engine == "claude" else run_codex_review
+    review = run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout)
     status = "review_received" if review.status == "review_received" else "review_failed"
     return LocalFixResult(status, run_dir, before, patch_path, after, review, review.error)
