@@ -10,9 +10,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
 from typing import ClassVar
+from unittest.mock import patch as mock_patch
 from urllib.parse import quote
 
 from pydantic import TypeAdapter
@@ -255,11 +257,133 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
         receipt = submission.submit(**plan)
         return submission, plan, receipt
 
-    def test_telegram_reply_delivers_only_the_verified_result(self):
+    def telegram_request(self, message_id: int):
         routes = TelegramRoutes(bot_id=9037, users={"101": self.project_binding})
-        request = receive_update(self.db, routes, {"update_id": 1, "message": {"message_id": 15,
+        request = receive_update(self.db, routes, {"update_id": message_id, "message": {"message_id": message_id,
                     "chat": {"type": "private", "id": 101}, "from": {"id": 101, "is_bot": False},
                     "text": "/fix 修复减法"}})["request_id"]
+        return routes, request
+
+    @staticmethod
+    def stop_message(run_id: str, message_id: int, user_id: int = 101) -> Document:
+        return {"update_id": message_id, "message": {"message_id": message_id, "chat": {"type": "private", "id": user_id},
+                "from": {"id": user_id, "is_bot": False}, "text": f"/stop {run_id}"}}
+
+    def test_stop_running_worker_from_original_chat(self):
+        routes, request = self.telegram_request(50)
+        submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
+        run_id = receipt["run_id"]
+        stop = self.stop_message(run_id, 51)
+        self.install("codex", """
+            import os, signal, subprocess, sys, time
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            (Path.home() / "pids").write_text(f"{os.getpid()} {child.pid}")
+            time.sleep(10)
+        """)
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
+                                    worker_path=submission.context.worker_path, timeout=12)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(workflow.resume, run_id)
+            pids = self.root / "engineer/pids"
+            deadline = time.monotonic() + 5
+            while not pids.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pids.exists(), "Worker did not start")
+            self.assertEqual(submission.get_task_status()["status"], "prepare_started")
+            stop_receipt = receive_update(self.db, routes, stop)
+            self.assertEqual(stop_receipt["request_id"], request)
+            self.assertIn(stop_receipt["status"], {"cancel_requested", "cancelled"})
+            self.assertEqual(result.result(timeout=4).get("status"), "cancelled")
+
+        for pid in pids.read_text().split():
+            stat = Path(f"/proc/{int(pid)}/stat")
+            if stat.exists():
+                self.assertEqual(stat.read_text().split(") ")[1].split()[0], "Z")
+        self.assertEqual(receive_update(self.db, routes, stop)["status"], "cancelled")
+        self.assertEqual(submission.get_task_result(), {"request_id": request, "run_id": run_id, "status": "cancelled"})
+        restarted = MongoFixWorkflow(self.db, self.root / "logs", workers={}, worker_path=submission.context.worker_path)
+        self.assertEqual(restarted.resume(run_id), {"run_id": run_id, "status": "cancelled"})
+        self.assertEqual(build_reply(self.db, routes, request), {"method": "sendMessage", "chat_id": 101,
+                         "reply_parameters": {"message_id": 50}, "text": f"任务已取消。\n任务 {run_id}"})
+        self.assertEqual((self.root / "engineer/starts").read_text().splitlines(), ["start"])
+        self.assertFalse((self.root / "reviewer/starts").exists())
+        self.assertIsNone(self.db.executions.find_one({"_id": f"{run_id}/review"}))
+
+    def test_stop_is_bound_to_original_chat_and_unfinished_run(self):
+        routes, request = self.telegram_request(52)
+        submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
+        run_id = receipt["run_id"]
+        stop = self.stop_message(run_id, 53)
+        routes.users["102"] = self.project_binding
+        wrong_bot = TelegramRoutes(bot_id=9042, users=routes.users)
+        wrong_project = routes.model_copy(deep=True)
+        wrong_project.users["101"].project_id = "another-project"
+        for route, event in ((wrong_bot, stop), (wrong_project, stop), (routes, self.stop_message(run_id, 53, 102))):
+            with self.assertRaises(ValueError):
+                _ = receive_update(self.db, route, event)
+        self.assertEqual(submission.get_task_status()["status"], "accepted")
+        self.assertEqual(receive_update(self.db, routes, stop)["status"], "cancelled")
+        self.assertEqual(submission.get_task_result()["status"], "cancelled")
+        self.assertEqual(self.db.executions.count_documents({"run_id": run_id}), 0)
+
+        _, second = self.telegram_request(54)
+        other, _, other_receipt = self.admit_fix(load_telegram_context(self.db, second))
+        other_id = other_receipt["run_id"]
+        with self.assertRaisesRegex(ValueError, "different binding"):
+            _ = receive_update(self.db, routes, self.stop_message(other_id, 53))
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=other.workers,
+                                   worker_path=other.context.worker_path)
+        self.assertEqual(workflow.resume(other_id).get("status"), "review_received")
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            _ = receive_update(self.db, routes, self.stop_message(other_id, 55))
+        self.assertEqual(other.get_task_result()["status"], "review_received")
+
+    def test_stop_with_unconfirmed_execution_remains_pending_across_restart(self):
+        routes, request = self.telegram_request(56)
+        submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
+        run_id = receipt["run_id"]
+        _ = self.db.executions.insert_one({"_id": f"{run_id}/prepare", "run_id": run_id, "stage": "prepare",
+                                           "state": "started"})
+        stop = self.stop_message(run_id, 57)
+        self.assertEqual(receive_update(self.db, routes, stop)["status"], "cancel_requested")
+        restarted = MongoFixWorkflow(self.db, self.root / "logs", workers={}, worker_path=submission.context.worker_path)
+        self.assertEqual(restarted.resume(run_id).get("status"), "cancel_requested")
+        self.assertEqual(receive_update(self.db, routes, stop), submission.get_task_result())
+        self.assertEqual(build_reply(self.db, routes, request), {"method": "sendMessage", "chat_id": 101,
+                         "reply_parameters": {"message_id": 56}, "text": f"已请求取消，正在等待执行停止确认。\n任务 {run_id}"})
+        self.assertFalse((self.root / "engineer/starts").exists())
+
+    def test_regression_verifier_fault_is_durable_and_stops_review(self):
+        routes, request = self.telegram_request(41)
+        submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
+        run_id = receipt["run_id"]
+        # Start the real verifier for the baseline, then make its retest process time out.
+        launcher = self.root / "verify-python"
+        _ = launcher.write_text(f"#!{sys.executable}\n" + dedent(f"""\
+            import os, sys, time
+            from pathlib import Path
+            if 'return a - b' in Path('calculator.py').read_text():
+                time.sleep(30)
+            os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])
+        """))
+        launcher.chmod(0o700)
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
+                                    worker_path=submission.context.worker_path, timeout=2)
+        with mock_patch.object(sys, "executable", str(launcher)):
+            state = workflow.resume(run_id)
+        self.assertEqual(state.get("status"), "verifier_error")
+        self.assertEqual(submission.get_task_result(), {"run_id": run_id, "request_id": request, "status": "verifier_error"})
+        self.assertEqual(build_reply(self.db, routes, request), {"method": "sendMessage", "chat_id": 101,
+                         "reply_parameters": {"message_id": 41}, "text": f"验证器运行异常，已停止本次任务。\n任务 {run_id}"})
+        restarted = MongoFixWorkflow(self.db, self.root / "logs", workers={}, worker_path=submission.context.worker_path)
+        self.assertEqual(restarted.resume(run_id), state)
+        self.assertEqual((self.root / "engineer/starts").read_text().splitlines(), ["start"])
+        self.assertFalse((self.root / "reviewer/starts").exists())
+        self.assertEqual(self.db.executions.count_documents({"run_id": run_id, "state": "finished"}), 1)
+
+    def test_telegram_reply_delivers_only_the_verified_result(self):
+        routes, request = self.telegram_request(15)
         submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
         opinion = "需修改。\n" + "审核正文 🧪\n" * 800
         envelope = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": opinion})
@@ -272,6 +396,11 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
             self.fail("Missing run directory")
         patch = self.root / "logs" / directory / "fix.patch"
         with client(self.uri, username="reader", password=self.reader_password, authSource=DB) as reader:
+            for fault in (RuntimeError("private verifier details"), ValueError("private verifier details")):
+                with self.subTest(fault=type(fault)), mock_patch("workflows.plans.verified_task_result", side_effect=fault):
+                    self.assertEqual(build_reply(reader[DB], routes, request), {"method": "sendMessage", "chat_id": 101,
+                                     "reply_parameters": {"message_id": 15},
+                                     "text": f"成果验证器运行异常，已暂缓交付。\n任务 {receipt['run_id']}"})
             reply = build_reply(reader[DB], routes, request)
             self.assertEqual((reply["method"], reply["chat_id"], reply["reply_parameters"]),
                              ("sendDocument", 101, {"message_id": 15}))
@@ -290,6 +419,21 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
             })
         for role in ("engineer", "reviewer"):
             self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
+
+    def test_review_input_verifier_fault_stops_before_reviewer_launch(self):
+        routes, request = self.telegram_request(42)
+        submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
+        run_id = receipt["run_id"]
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
+                                    worker_path=submission.context.worker_path)
+        with mock_patch("workflows.mongo_recovery.verified_review_input", side_effect=RuntimeError("private details")):
+            state = workflow.resume(run_id)
+        self.assertEqual(state.get("status"), "verifier_error")
+        self.assertEqual(workflow.resume(run_id), state)
+        self.assertEqual(build_reply(self.db, routes, request), {"method": "sendMessage", "chat_id": 101,
+                         "reply_parameters": {"message_id": 42}, "text": f"验证器运行异常，已停止本次任务。\n任务 {run_id}"})
+        self.assertEqual((self.root / "engineer/starts").read_text().splitlines(), ["start"])
+        self.assertFalse((self.root / "reviewer/starts").exists())
 
     def test_admitted_plan_can_run_via_existing_resume(self):
         submission, plan, receipt = self.admit_fix()

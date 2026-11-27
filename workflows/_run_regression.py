@@ -15,7 +15,11 @@ def main(test_file: Path) -> int:
         raise ValueError(f"Cannot load test file {test_file}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except (ImportError, SyntaxError):
+        traceback.print_exc()
+        return 2
     suite = unittest.defaultTestLoader.loadTestsFromModule(module)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.errors or result.unexpectedSuccesses or not result.testsRun:

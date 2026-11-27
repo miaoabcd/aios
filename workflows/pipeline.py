@@ -23,7 +23,16 @@ from workers.claude import run_claude, run_claude_review
 from workers.codex import run_codex, run_codex_review
 from workers.reply import WorkerReply
 
+from .verification import running_verifier
+
 Role = Literal["engineer", "reviewer"]
+WorkerFailureReason = Literal["not_registered", "invalid_engine", "role_not_allowed", "home_unavailable", "cli_unavailable"]
+
+
+class WorkerUnavailable(ValueError):
+    def __init__(self, reason: WorkerFailureReason, message: str) -> None:
+        super().__init__(message)
+        self.reason: WorkerFailureReason = reason
 
 
 class TestRecord(TypedDict):
@@ -74,23 +83,23 @@ def select_worker(
     worker = registry.get(name)
     label = f"{role} worker {name!r}"
     if worker is None:
-        raise ValueError(f"{label} is not registered")
+        raise WorkerUnavailable("not_registered", f"{label} is not registered")
     if worker.engine not in ("codex", "claude"):
-        raise ValueError(f"{label} uses unsupported engine {worker.engine!r}")
+        raise WorkerUnavailable("invalid_engine", f"{label} uses unsupported engine {worker.engine!r}")
     if name in ("codex", "claude") and worker.engine != name:
-        raise ValueError(f"{label} must use the {name!r} engine")
+        raise WorkerUnavailable("invalid_engine", f"{label} must use the {name!r} engine")
     if role not in worker.roles:
-        raise ValueError(f"{label} is not configured for this role")
+        raise WorkerUnavailable("role_not_allowed", f"{label} is not configured for this role")
     if not worker.home.is_dir() or not os.access(worker.home, os.R_OK | os.X_OK):
-        raise ValueError(f"{label} has no accessible HOME directory")
+        raise WorkerUnavailable("home_unavailable", f"{label} has no accessible HOME directory")
     if shutil.which(worker.engine, path=worker_path) is None:
-        raise ValueError(f"{label} has no {worker.engine!r} executable on the configured PATH")
+        raise WorkerUnavailable("cli_unavailable", f"{label} has no {worker.engine!r} executable on the configured PATH")
     return worker
 
 
 @dataclass(frozen=True)
 class LocalFixResult:
-    status: Literal["baseline_failed_to_reproduce", "implementation_failed", "tests_failed",
+    status: Literal["baseline_failed_to_reproduce", "implementation_failed", "tests_failed", "verifier_error",
                     "verification_failed", "ready_for_review", "review_failed", "review_received"]
     run_dir: Path
     before: CommandOutput
@@ -182,7 +191,7 @@ def run_local_fix(
     Select registered worker IDs per call. Unavailable selections raise ValueError
     before the baseline starts. The trusted registry can restrict roles per instance.
     With defer_review, hand the verified artifacts to a separate review stage.
-    CLI invocation errors and timeouts propagate as they do in the worker adapters.
+    Worker CLI errors propagate. A controller-side verifier fault raises VerifierError.
     """
     if any(not Path(entry).is_absolute() for entry in worker_path.split(os.pathsep)):
         raise ValueError("Worker PATH entries must be absolute")
@@ -210,8 +219,11 @@ def run_local_fix(
     run_dir = Path(tempfile.mkdtemp(prefix="local-fix-", dir=log_root.resolve()))
     _ = (run_dir / "workers.json").write_text(json.dumps(assignments, ensure_ascii=False, indent=2),
                                          encoding="utf-8")
-    before, completed = _run_tests(original, test_file, run_dir, timeout)
-    if not completed or before.returncode != 1:
+    with running_verifier(run_dir):
+        before, completed = _run_tests(original, test_file, run_dir, timeout)
+    if not completed:
+        return LocalFixResult("verifier_error", run_dir, before, error="Missing or invalid baseline verifier receipt")
+    if before.returncode != 1:
         return LocalFixResult("baseline_failed_to_reproduce", run_dir, before,
                               error=f"No confirmed regression assertion failure (exit {before.returncode})")
 
@@ -241,37 +253,41 @@ def run_local_fix(
     if not patch:
         return LocalFixResult("implementation_failed", run_dir, before, error="No source changes")
     patch_path = run_dir / "fix.patch"
-    _ = patch_path.write_bytes(patch)
-    after, completed = _run_tests(candidate, test_file, run_dir, timeout)
-    if not completed or after.returncode != 0:
-        return LocalFixResult("tests_failed", run_dir, before, patch_path, after,
-                              error=f"No confirmed passing result from the original test (exit {after.returncode})")
+    with running_verifier(run_dir):
+        _ = patch_path.write_bytes(patch)
+        after, completed = _run_tests(candidate, test_file, run_dir, timeout)
+        if not completed:
+            return LocalFixResult("verifier_error", run_dir, before, patch_path, after,
+                                  error="Missing or invalid retest verifier receipt")
+        if after.returncode != 0:
+            return LocalFixResult("tests_failed", run_dir, before, patch_path, after,
+                                  error=f"No confirmed passing result from the original test (exit {after.returncode})")
 
-    evidence: ReviewEvidence = {
-        "controller_sha256_checks": {},
-        "workers": assignments,
-        "task": prompt, "patch": patch.decode(), "patch_sha256": hashlib.sha256(patch).hexdigest(),
-        "baseline_test": {"content": baseline_test.decode("utf-8"),
-                          "sha256": hashlib.sha256(baseline_test).hexdigest()},
-        "test_file": str(test_file), "files": {str(k): v.decode() for k, v in candidate.items()},
-        "before": _test_record(before), "after": _test_record(after),
-    }
-    try:
-        evidence["controller_sha256_checks"] = {
-            "patch": _checked_sha256(
-                "patch", evidence["patch_sha256"], saved_file=read_regular_file(run_dir, Path("fix.patch")),
-                review_text_utf8=evidence["patch"].encode("utf-8"),
-            ),
-            "baseline_test": _checked_sha256(
-                "baseline_test", evidence["baseline_test"]["sha256"],
-                baseline_text_utf8=evidence["baseline_test"]["content"].encode("utf-8"),
-                retest_text_utf8=evidence["files"][evidence["test_file"]].encode("utf-8"),
-            ),
+        evidence: ReviewEvidence = {
+            "controller_sha256_checks": {},
+            "workers": assignments,
+            "task": prompt, "patch": patch.decode(), "patch_sha256": hashlib.sha256(patch).hexdigest(),
+            "baseline_test": {"content": baseline_test.decode("utf-8"),
+                              "sha256": hashlib.sha256(baseline_test).hexdigest()},
+            "test_file": str(test_file), "files": {str(k): v.decode() for k, v in candidate.items()},
+            "before": _test_record(before), "after": _test_record(after),
         }
-    except (OSError, ValueError, RuntimeError) as exc:
-        return LocalFixResult("verification_failed", run_dir, before, patch_path, after, error=str(exc))
-    materials = json.dumps(evidence, ensure_ascii=False, indent=2)
-    _ = (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
+        try:
+            evidence["controller_sha256_checks"] = {
+                "patch": _checked_sha256(
+                    "patch", evidence["patch_sha256"], saved_file=read_regular_file(run_dir, Path("fix.patch")),
+                    review_text_utf8=evidence["patch"].encode("utf-8"),
+                ),
+                "baseline_test": _checked_sha256(
+                    "baseline_test", evidence["baseline_test"]["sha256"],
+                    baseline_text_utf8=evidence["baseline_test"]["content"].encode("utf-8"),
+                    retest_text_utf8=evidence["files"][evidence["test_file"]].encode("utf-8"),
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            return LocalFixResult("verification_failed", run_dir, before, patch_path, after, error=str(exc))
+        materials = json.dumps(evidence, ensure_ascii=False, indent=2)
+        _ = (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
     if defer_review:
         return LocalFixResult("ready_for_review", run_dir, before, patch_path, after)
     review = request_review(reader, materials, run_dir, worker_path, timeout)

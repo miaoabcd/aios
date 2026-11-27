@@ -4,9 +4,12 @@ import os
 import signal
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+
+from core.cancellation import cancellation_check
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,9 @@ def capture_command(
     stdout_path = attempt / stdout_name
     stderr_path = attempt / "stderr.log"
     env = {"HOME": str(worker_home), "PATH": worker_path, "LANG": "C.UTF-8"}
+    check = cancellation_check.get()
+    if check is not None:
+        check()
     with (
         stdout_path.open("xb") as stdout,
         stderr_path.open("xb") as stderr,
@@ -49,9 +55,18 @@ def capture_command(
             command, cwd=workspace, env=env, stdin=subprocess.PIPE,
             stdout=stdout, stderr=stderr, start_new_session=True,
         ) as process,
+        ThreadPoolExecutor(max_workers=1) as io,
     ):
         try:
-            _ = process.communicate(prompt.encode("utf-8"), timeout=timeout)
+            data = prompt.encode("utf-8")
+            if check is None:
+                _ = process.communicate(data, timeout=timeout)
+            else:
+                # Keep a single communicate call so polling cannot interrupt a partially written prompt.
+                communication = io.submit(process.communicate, data, timeout)
+                while not wait([communication], timeout=0.25).done:
+                    check()
+                _ = communication.result()
         except BaseException:
             # The CLI can start tools of its own. Stop its process group too.
             with suppress(ProcessLookupError):

@@ -68,20 +68,24 @@ uv pip install --python .venv/bin/python -r requirements-gateway.lock
 
 | `status` | 控制层已记录的事实 |
 |---|---|
+| `worker_unavailable` | 本次 Telegram 请求的计划因岗位检查失败而未受理。`role` 指出实现或审核岗位，`reason` 给出失败原因。 |
 | `accepted` | 计划已受理，尚无执行记录。 |
 | `prepare_started`、`review_started` | 控制层已领取相应阶段，尚无结束记录。控制进程中断后也可能停在这里，需另行核对进程是否存活。 |
+| `cancel_requested` | 已记录取消请求，已领取的阶段尚未确认停止。原私聊可继续查询。 |
+| `cancelled` | 任务已取消。后续恢复和查询均返回此状态。 |
 | `ready_for_review` | 实现和复测已结束，已生成审核材料。 |
 | `baseline_failed_to_reproduce`、`implementation_failed`、`tests_failed`、`verification_failed` | 实现与验证阶段已经结束，状态标明了停止的原因。 |
+| `verifier_error` | 执行期间的验证器抛出异常，或回归进程缺少与退出码匹配的回执。本次任务已停止。再次恢复同一任务时沿用此状态。 |
 | `review_received`、`review_failed` | 前者表示已收到审核意见，具体结论见意见正文。后者表示审核调用失败。 |
 | `needs_reconciliation` | 已有记录的阶段顺序、状态或结果不一致，需由控制层核对。 |
 
 **取回已审核的结果。** 在同一请求会话的 Hermes 白名单中启用 `get_task_result`，调用 `get_task_result({})` 或传入回执的 `run_id`。绑定文件的 `artifact_root` 填控制层运行 `MongoFixWorkflow` 时使用的成果目录绝对路径。查询可使用该数据库的只读账号。
 
-收到审核意见前或流程失败时，查询返回与 `get_task_status` 相同的三个字段。状态为 `review_received` 时，网关核对执行记录、磁盘文件的 SHA-256，以及审核意见对应的那一版输入。核对通过后返回补丁正文与摘要、原测试文件名与修复前后的退出码，以及审核者的实例、引擎与意见正文。退出码从 `1` 变为 `0` 表示本次复现和复测通过，是否采纳补丁由调用方结合审核意见决定。文件缺失、内容变更或旧审核记录缺少摘要时，结果查询报错，仍可单独查询任务状态。
+收到审核意见前或流程失败时，查询返回与 `get_task_status` 相同的状态信息。状态为 `review_received` 时，网关核对执行记录、磁盘文件的 SHA-256，以及审核意见对应的那一版输入。核对通过后返回补丁正文与摘要、原测试文件名与修复前后的退出码，以及审核者的实例、引擎与意见正文。退出码从 `1` 变为 `0` 表示本次复现和复测通过，是否采纳补丁由调用方结合审核意见决定。文件缺失、内容变更或旧审核记录缺少摘要时，结果查询报错，仍可单独查询任务状态。
 
 安装上面的两个依赖锁文件后，运行 `.venv/bin/python -B -m unittest -v tests.mongo_submission tests.mongo_recovery`，可在临时认证数据库中复验并发去重、角色校验，以及受理后单独执行的流程。
 
-**用模拟 Telegram 私聊提交任务。** 本地入口从标准输入读取一条 Bot API Update。仅接收已配置用户在本人私聊中发送的 `/fix 任务说明`。管理员给每个数字用户 ID 绑定一个项目。接真实 Bot 时，Update 必须来自已验证的 Telegram 传输。消息 ID 在聊天内唯一，入口用本地 Bot ID、聊天 ID 和消息 ID 组成请求标识。[Telegram 消息字段](https://core.telegram.org/bots/api#message)
+**用模拟 Telegram 私聊提交任务。** 本地入口从标准输入读取一条 Bot API Update。已配置用户在本人私聊中用 `/fix 任务说明` 提交请求，用 `/stop <run_id>` 取消已受理的任务。管理员给每个数字用户 ID 绑定一个项目。接真实 Bot 时，Update 必须来自已验证的 Telegram 传输。消息 ID 在聊天内唯一，入口用本地 Bot ID、聊天 ID 和消息 ID 组成请求标识。[Telegram 消息字段](https://core.telegram.org/bots/api#message)
 
 在控制层准备 `routes.json`。以下 ID 用于模拟，路径与前面的测试项目配置一致。
 
@@ -118,12 +122,23 @@ JSON
 .venv/bin/python -B -m tools.telegram_reply --routes routes.json --request tg-9001-101-7
 ```
 
-回复目标由原私聊和消息 ID 决定。计划受理前显示“已收到任务请求”，之后按 MongoDB 的执行记录显示固定状态。收到审核意见后，控制层重新校验本次成果，将补丁全文、SHA-256、原测试文件及前后退出码、审核者和意见正文放在一份 UTF-8 附件 `result.json` 中。审核者要求修改时，附件保留其原文。模拟发送记录的 `document.content` 是完整附件内容。[Telegram 文本消息](https://core.telegram.org/bots/api#sendmessage) · [Telegram 文件消息](https://core.telegram.org/bots/api#senddocument)
+**取消正在执行的任务。** 在原 Bot 的同一私聊中，以新消息发送 `/stop <run_id>`，其中 `run_id` 取自原任务回执。入口核对发送者和当前项目绑定，直接将取消请求写入 MongoDB。取消回执包含原 `/fix` 的 `request_id`，可直接用于上面的回复命令。已经结束的任务保留原结果。
+
+尚未执行的任务可立即确认取消。执行中的控制器发现取消请求时，会终止当前 Worker 或回归测试的进程组，关闭该阶段的执行记录。原消息的回复随之从“已请求取消”变为“任务已取消”。重复发送取消消息或重启后恢复任务，都只会得到状态，不会再次启动 Worker 或生成成果附件。若控制器异常退出并留下尚未关闭的执行记录，状态会停留在 `cancel_requested`，需先核对原进程。
+
+回复目标由原私聊和消息 ID 决定。刚收到请求时显示“已收到任务请求”。提交计划时，如果指定的 Worker 未注册、岗位未获授权、引擎配置无效、运行目录不可访问或 CLI 不可执行，控制层会在原请求上记录失败的岗位和原因。网关重启或同一消息重投后，原私聊仍可查询这条记录。恢复 Worker 后可重新提交计划，受理成功后沿用原 `run_id` 并显示执行进度。
+
+收到审核意见后，控制层重新校验本次成果，将补丁全文、SHA-256、原测试文件及前后退出码、审核者和意见正文放在一份 UTF-8 附件 `result.json` 中。审核者要求修改时，附件保留其原文。模拟发送记录的 `document.content` 是完整附件内容。[Telegram 文本消息](https://core.telegram.org/bots/api#sendmessage) · [Telegram 文件消息](https://core.telegram.org/bots/api#senddocument)
 
 每次运行都会重新读取状态和核验证据。成果被更改时只生成“已暂缓交付”的状态消息。请求不存在、Bot 不匹配或管理员已变更绑定时，命令返回非零，标准输出为空。
 
+若在交付时验证器自身抛出异常，原私聊只收到“成果验证器运行异常，已暂缓交付”。控制层保留已收到的审核意见。验证器恢复后，可用原请求再次查询，全部材料重新核验通过才会生成附件。
+
 ```bash
 .venv/bin/python -B -m unittest -v tests.mongo_submission.SubmissionTests.test_simulated_sender_only_replies_to_the_bound_private_message tests.mongo_recovery.MongoRecoveryTests.test_telegram_reply_delivers_only_the_verified_result
+.venv/bin/python -B -m unittest -v tests.mongo_submission.SubmissionTests.test_telegram_worker_blocker_survives_restart_and_allows_retry
+.venv/bin/python -B -m unittest -v tests.mongo_recovery.MongoRecoveryTests.test_stop_running_worker_from_original_chat tests.mongo_recovery.MongoRecoveryTests.test_stop_is_bound_to_original_chat_and_unfinished_run tests.mongo_recovery.MongoRecoveryTests.test_stop_with_unconfirmed_execution_remains_pending_across_restart
+.venv/bin/python -B -m unittest -v tests.mongo_recovery.MongoRecoveryTests.test_regression_verifier_fault_is_durable_and_stops_review tests.mongo_recovery.MongoRecoveryTests.test_review_input_verifier_fault_stops_before_reviewer_launch tests.mongo_recovery.MongoRecoveryTests.test_telegram_reply_delivers_only_the_verified_result
 ```
 
 **完成标志**是从 Telegram 提交一次请求，中途重启一次，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。

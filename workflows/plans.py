@@ -12,10 +12,17 @@ from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from core.documents import Document, document, is_document
+from core.documents import Document, document, is_document, string_field
 
-from .artifacts import RecoveryError, verified_task_result
-from .pipeline import LocalWorker, Role, select_worker
+from .artifacts import verified_task_result
+from .pipeline import (
+    LocalWorker,
+    Role,
+    WorkerFailureReason,
+    WorkerUnavailable,
+    select_worker,
+)
+from .verification import RecoveryError, running_verifier
 
 Name = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$")]
 Objective = Annotated[str, Field(min_length=1, max_length=8192, pattern=r"\S")]
@@ -93,8 +100,8 @@ def _digest(value: object) -> str:
 def _recorded_progress(run_id: str, records: Mapping[str, Document | None]) -> str:
     finished_states = {
         "prepare": ("baseline_failed_to_reproduce", "implementation_failed", "tests_failed",
-                    "verification_failed", "ready_for_review"),
-        "review": ("review_received", "review_failed"),
+                    "verification_failed", "verifier_error", "ready_for_review"),
+        "review": ("review_received", "review_failed", "verifier_error"),
     }
     status = "accepted"
     for stage, outcomes in finished_states.items():
@@ -134,37 +141,97 @@ class ResultVerificationError(ValueError):
     """The controller cannot verify a completed run's delivery evidence."""
 
 
+class _WorkerBlocker(_StrictModel):
+    role: Role
+    reason: WorkerFailureReason
+
+
+def confirm_cancellation(runs: Collection[Document], executions: Collection[Document], run_id: str) -> str:
+    """Finish an accepted stop once the last claimed stage has released its process."""
+    stages = [f"{run_id}/prepare", f"{run_id}/review"]
+    claimed = executions.find_one({"_id": {"$in": stages}, "state": "started"}, {"_id": 1})
+    if claimed is None:
+        _ = runs.update_one({"_id": run_id, "decision": "cancel_requested"}, {"$set": {"decision": "cancelled"}})
+    run = runs.find_one({"_id": run_id, "decision": {"$in": ["cancel_requested", "cancelled"]}}, {"decision": 1})
+    if run is None:
+        raise RecoveryError(f"{run_id}: missing cancellation decision")
+    return string_field(run, "decision")
+
+
 class LocalPlanSubmission:
     def __init__(self, db: Database[Document], context: RequestContext, workers: Mapping[str, LocalWorker]):
         context.validate_paths()
         self.runs: Collection[Document] = db["workflow_runs"]
         self.executions: Collection[Document] = db["executions"]
+        self.requests: Collection[Document] = db["user_requests"]
         self.context: RequestContext = context
         self.workers: Mapping[str, LocalWorker] = workers
         self.artifact_root: Path | None = context.artifact_root.resolve() if context.artifact_root is not None else None
+
+    def _request_filter(self) -> Document:
+        fields: Document = self.context.model_dump(mode="json")
+        return {"_id": self.context.request_id, **{f"context.{key}": value for key, value in fields.items()}}
+
+    def _run_filter(self) -> Document:
+        context = self.context
+        return {"_id": context.run_id, "principal_id": context.principal_id, "project_id": context.project_id,
+                "request_id": context.request_id, "submission.status": "accepted"}
 
     def _task_progress(self, run_id: str | None, *, with_evidence: bool) -> tuple[dict[str, str], dict[str, Document | None]]:
         context = self.context
         bound_id = context.run_id
         if run_id is not None and run_id != bound_id:
             raise TaskNotFound("Task not found for this request")
-        binding = {"_id": bound_id, "principal_id": context.principal_id, "project_id": context.project_id,
-                   "request_id": context.request_id, "submission.status": "accepted"}
+        binding = self._run_filter()
+        progress = {"request_id": context.request_id, "run_id": bound_id}
         try:
-            if self.runs.find_one(binding, {"_id": 1}) is None:
-                raise TaskNotFound("Task not found for this request")
+            run = self.runs.find_one(binding, {"decision": 1})
+            if run is None:
+                failure = self.requests.find_one({**self._request_filter(), "worker_blocker": {"$exists": True}},
+                                                 {"worker_blocker": 1})
+                if failure is None:
+                    raise TaskNotFound("Task not found for this request")
+                # A concurrent retry may have admitted the run while we were reading its last rejection.
+                run = self.runs.find_one(binding, {"decision": 1})
+                if run is None:
+                    blocker = _WorkerBlocker.model_validate(failure["worker_blocker"])
+                    return {**progress, "status": "worker_unavailable", "role": blocker.role, "reason": blocker.reason}, {}
+            decision = run.get("decision")
+            if decision in ("cancel_requested", "cancelled"):
+                return {**progress, "status": str(decision)}, {}
             fields = {"_id": 0, "run_id": 1, "stage": 1, "state": 1, "result" if with_evidence else "result.status": 1}
             # Read review first so a concurrent transition cannot pair a new review with an older preparation.
             records = {stage: self.executions.find_one({"_id": f"{bound_id}/{stage}"}, fields)
                        for stage in ("review", "prepare")}
             status = _recorded_progress(bound_id, records)
+            if status == "needs_reconciliation":
+                # A stop may have closed a stage between reading the run and reading its ledger.
+                cancelled = self.runs.find_one({**binding, "decision": {"$in": ["cancel_requested", "cancelled"]}},
+                                               {"decision": 1})
+                if cancelled is not None:
+                    return {**progress, "status": string_field(cancelled, "decision")}, {}
         except PyMongoError:
             raise ValueError("Cannot read task status from MongoDB") from None
-        return {"request_id": context.request_id, "run_id": bound_id, "status": status}, records
+        return {**progress, "status": status}, records
 
     def get_task_status(self, run_id: str | None = None) -> dict[str, str]:
         progress, _ = self._task_progress(run_id, with_evidence=False)
         return progress
+
+    def cancel(self, run_id: str) -> dict[str, str]:
+        progress = self.get_task_status(run_id)
+        if progress["status"] == "cancelled":
+            return progress
+        if progress["status"] not in ("accepted", "prepare_started", "ready_for_review", "review_started", "cancel_requested"):
+            raise ValueError("Only an admitted, unfinished task can be stopped")
+        # Only one of terminal completion and /stop can acquire the open decision.
+        updated = self.runs.update_one({**self._run_filter(), "decision": {"$exists": False}},
+                                       {"$set": {"decision": "cancel_requested"}})
+        if updated.matched_count == 0:
+            current = self.get_task_status(run_id)
+            if current["status"] not in ("cancel_requested", "cancelled"):
+                raise ValueError("Task is already finished or outside this request")
+        return {**progress, "status": confirm_cancellation(self.runs, self.executions, run_id)}
 
     def get_task_result(self, run_id: str | None = None) -> Document:
         progress, records = self._task_progress(run_id, with_evidence=True)
@@ -174,9 +241,10 @@ class LocalPlanSubmission:
         if root is None:
             raise ResultVerificationError("Task result requires a configured artifact root")
         try:
-            prepare = document(records["prepare"])
-            review = document(records["review"])
-            result = verified_task_result(root, document(prepare["result"]), document(review["result"]))
+            prepare = document(document(records["prepare"])["result"])
+            review = document(document(records["review"])["result"])
+            with running_verifier(root):
+                result = verified_task_result(root, prepare, review)
         except (KeyError, TypeError, ValueError, RecoveryError):
             raise ResultVerificationError("Task result evidence could not be verified") from None
         return {**progress, **result}
@@ -219,7 +287,15 @@ class LocalPlanSubmission:
                 return previous
             worker_engines = {}
             for step in (writer, reader):
-                worker = select_worker(step.role, step.worker_name(), self.workers, context.worker_path)
+                try:
+                    worker = select_worker(step.role, step.worker_name(), self.workers, context.worker_path)
+                except WorkerUnavailable as exc:
+                    blocker = _WorkerBlocker(role=step.role, reason=exc.reason)
+                    _ = self.requests.update_one(self._request_filter(), {"$set": {"worker_blocker": blocker.model_dump()}})
+                    previous = replay()
+                    if previous is not None:
+                        return previous
+                    raise
                 if step.engine is not None and step.engine != worker.engine:
                     raise ValueError(f"Worker engine differs from the requested engine for {step.role}")
                 worker_engines[step.role] = worker.engine

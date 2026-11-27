@@ -11,17 +11,21 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from core.documents import Document, string_field
-from tools.telegram_ingress import TelegramRoutes, load_telegram_context
+from tools.telegram_ingress import TelegramRoutes, bound_telegram_message
 from workflows.plans import LocalPlanSubmission, ResultVerificationError, TaskNotFound
+from workflows.verification import VerifierError
 
 _STATUS_TEXT = {
     "received": "已收到任务请求。",
     "accepted": "计划已受理。",
+    "cancel_requested": "已请求取消，正在等待执行停止确认。",
+    "cancelled": "任务已取消。",
     "prepare_started": "控制层已领取实现与验证任务。",
     "baseline_failed_to_reproduce": "原始测试未能确认复现问题。",
     "implementation_failed": "实现阶段失败。",
     "tests_failed": "修复后的测试未通过。",
     "verification_failed": "补丁或测试材料校验失败。",
+    "verifier_error": "验证器运行异常，已停止本次任务。",
     "ready_for_review": "复测已通过，材料已准备好供审核。",
     "review_started": "控制层已领取审核任务。",
     "review_failed": "审核调用失败。",
@@ -29,24 +33,29 @@ _STATUS_TEXT = {
     "evidence_unavailable": "成果材料未能通过校验，已暂缓交付。",
 }
 
+_ROLE_NAMES = {"engineer": "实现", "reviewer": "审核"}
+_WORKER_REASONS = {
+    "not_registered": "未注册",
+    "invalid_engine": "的引擎配置无效",
+    "role_not_allowed": "未获准承担该岗位",
+    "home_unavailable": "的运行目录不可用",
+    "cli_unavailable": "缺少可执行的 CLI",
+}
+
 
 def build_reply(db: Database[Document], routes: TelegramRoutes, request_id: str) -> Document:
     """Address the original private message and read the bound run with read-only access."""
-    context = load_telegram_context(db, request_id)
-    # Ingress records encode the original bot, private chat and message in their immutable ID.
-    _, _, chat, message = context.request_id.split("-")
-    chat_id, message_id = int(chat), int(message)
-    if (not 0 < chat_id < 2**52 or not 0 < message_id < 2**52
-            or routes.bind_message(chat_id, message_id) != context):
-        raise ValueError("Telegram request no longer matches the configured route")
+    context, chat_id, message_id = bound_telegram_message(db, routes, request_id)
     address: Document = {"chat_id": chat_id, "reply_parameters": {"message_id": message_id}}
     submission = LocalPlanSubmission(db, context, {})
     try:
         result = submission.get_task_result()
     except TaskNotFound:
-        status = "received"
+        text = _STATUS_TEXT["received"]
     except ResultVerificationError:
-        status = "evidence_unavailable"
+        text = _STATUS_TEXT["evidence_unavailable"]
+    except VerifierError:
+        text = "成果验证器运行异常，已暂缓交付。"
     else:
         status = string_field(result, "status")
         if status == "review_received":
@@ -55,7 +64,13 @@ def build_reply(db: Database[Document], routes: TelegramRoutes, request_id: str)
                       ("request_id", "run_id", "status", "patch", "patch_sha256", "tests", "review")}
             return {**address, "method": "sendDocument", "caption": f"已收到审核意见，成果材料已核验。\n任务 {context.run_id}",
                     "document": {"filename": "result.json", "content": json.dumps(report, ensure_ascii=False, indent=2)}}
-    return {**address, "method": "sendMessage", "text": f"{_STATUS_TEXT[status]}\n任务 {context.run_id}"}
+        if status == "worker_unavailable":
+            role = _ROLE_NAMES[string_field(result, "role")]
+            reason = _WORKER_REASONS[string_field(result, "reason")]
+            text = f"计划未受理：指定的{role} Worker {reason}。"
+        else:
+            text = _STATUS_TEXT[status]
+    return {**address, "method": "sendMessage", "text": f"{text}\n任务 {context.run_id}"}
 
 
 def main() -> None:

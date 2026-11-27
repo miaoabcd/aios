@@ -12,8 +12,13 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from core.documents import Document
-from workflows.plans import Objective, ProjectBinding, RequestContext
+from core.documents import Document, string_field
+from workflows.plans import (
+    LocalPlanSubmission,
+    Objective,
+    ProjectBinding,
+    RequestContext,
+)
 
 _OBJECTIVE = TypeAdapter(Objective, config=ConfigDict(hide_input_in_errors=True))
 
@@ -63,7 +68,7 @@ class _Update(BaseModel):
 
 
 def receive_update(db: Database[Document], routes: TelegramRoutes, update: object) -> dict[str, str]:
-    """Bind a new private /fix message before handing its objective to the planner."""
+    """Bind a private /fix or apply an authorized /stop to its original run."""
     message = _Update.model_validate(update, strict=True).message
     user_id = message.sender.id
     chat_id = message.chat.id
@@ -73,21 +78,35 @@ def receive_update(db: Database[Document], routes: TelegramRoutes, update: objec
         raise ValueError("Sender is outside the configured private chat")
     context = routes.bind_message(chat_id, message_id)
     parts = message.text.split(maxsplit=1)
-    if len(parts) != 2 or parts[0] != "/fix":
-        raise ValueError("Expected /fix followed by a task description")
+    if len(parts) != 2 or parts[0] not in ("/fix", "/stop"):
+        raise ValueError("Expected /fix <task> or /stop <run_id>")
+    if parts[0] == "/stop":
+        run_id = parts[1].strip()
+        run = db["workflow_runs"].find_one({"_id": run_id, "principal_id": context.principal_id,
+                                            "project_id": context.project_id, "submission.status": "accepted"},
+                                           {"request_id": 1})
+        if run is None:
+            raise ValueError("Unknown task for this private chat")
+        target, target_chat, _ = bound_telegram_message(db, routes, string_field(run, "request_id"))
+        if target_chat != chat_id or target.run_id != run_id:
+            raise ValueError("Unknown task for this private chat")
+        _record_message(db, context, {"source": "telegram_stop", "target_run_id": run_id})
+        return LocalPlanSubmission(db, target, {}).cancel(run_id)
     objective = _OBJECTIVE.validate_python(parts[1].strip())
+    _record_message(db, context, {"source": "telegram", "objective": objective})
+    return {"status": "received", "request_id": context.request_id, "project_id": context.project_id,
+            "run_id": context.run_id, "objective": objective}
 
-    # This key stays the same even if an administrator later reassigns the user to another project.
+
+def _record_message(db: Database[Document], context: RequestContext, fields: Document) -> None:
     key = {"_id": context.request_id}
-    record: Document = {**key, "source": "telegram", "context": context.model_dump(mode="json"), "objective": objective}
+    record: Document = {**key, "context": context.model_dump(mode="json"), **fields}
     requests = db["user_requests"]
     try:
         _ = requests.insert_one(record)
     except DuplicateKeyError:
         if requests.find_one(key, dict.fromkeys(record, 1)) != record:
             raise ValueError("This message already has a different binding or objective") from None
-    return {"status": "received", "request_id": context.request_id, "project_id": context.project_id,
-            "run_id": context.run_id, "objective": objective}
 
 
 def load_telegram_context(db: Database[Document], request_id: str) -> RequestContext:
@@ -99,6 +118,16 @@ def load_telegram_context(db: Database[Document], request_id: str) -> RequestCon
     if context.request_id != request_id:
         raise ValueError("Inconsistent Telegram request binding")
     return context
+
+
+def bound_telegram_message(db: Database[Document], routes: TelegramRoutes, request_id: str) -> tuple[RequestContext, int, int]:
+    context = load_telegram_context(db, request_id)
+    _, _, chat, message = context.request_id.split("-")
+    chat_id, message_id = int(chat), int(message)
+    if (not 0 < chat_id < 2**52 or not 0 < message_id < 2**52
+            or routes.bind_message(chat_id, message_id) != context):
+        raise ValueError("Telegram request no longer matches the configured route")
+    return context, chat_id, message_id
 
 
 def main() -> None:

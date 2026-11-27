@@ -63,13 +63,14 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         return f"mongodb://{username}:{quote(password, safe='')}@{host}{DB}?authSource={DB}"
 
     @asynccontextmanager
-    async def gateway(self, *, read_only: bool = False, telegram_request: str | None = None):
+    async def gateway(self, *, read_only: bool = False, telegram_request: str | None = None,
+                      register_workers: bool = True):
         binding = (["--request-context", str(self.context)] if telegram_request is None
                    else ["--telegram-request", telegram_request])
         env = {"AIOS_MONGO_URI": self.mongo_uri(read_only)}
         params = StdioServerParameters(command=sys.executable, cwd=ROOT, env=env, args=[
             "-B", "-m", "tools.orchestrator_mcp.server", "--config", "config/submission_tools.yaml",
-            *binding, "--codex-home", str(self.root), "--claude-home", str(self.root),
+            *binding, *(["--codex-home", str(self.root), "--claude-home", str(self.root)] if register_workers else []),
         ])
         async with (
             stdio_client(params) as (r, w),
@@ -85,6 +86,13 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                   "from": {"id": 101, "is_bot": False, "username": "display_name"},
                   "text": "/fix 修复负数减法"}}
         return TelegramRoutes.model_validate_json(json.dumps(config)), update
+
+    def simulated_reply(self, routes: TelegramRoutes, request_id: str) -> subprocess.CompletedProcess[str]:
+        routes_file = self.root / "routes.json"
+        _ = routes_file.write_text(routes.model_dump_json())
+        return subprocess.run([sys.executable, "-B", "-m", "tools.telegram_reply", "--routes", str(routes_file),
+                               "--request", request_id], cwd=ROOT, env={"AIOS_MONGO_URI": self.mongo_uri(True)},
+                              capture_output=True, text=True, timeout=15, check=False)
 
     def test_telegram_redelivery_through_ingress_and_mcp(self):
         plan = example_plan()
@@ -181,16 +189,8 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         received = receive_update(self.db, config, update)
         request = received["request_id"]
         run_id = received["run_id"]
-        routes_file = self.root / "routes.json"
-
-        def simulate(request_id: str) -> subprocess.CompletedProcess[str]:
-            _ = routes_file.write_text(config.model_dump_json())
-            return subprocess.run([sys.executable, "-B", "-m", "tools.telegram_reply", "--routes", str(routes_file),
-                                   "--request", request_id], cwd=ROOT, env={"AIOS_MONGO_URI": self.mongo_uri(True)},
-                                  capture_output=True, text=True, timeout=15, check=False)
-
         def expect_status(text: str) -> None:
-            process = simulate(request)
+            process = self.simulated_reply(config, request)
             self.assertEqual(process.returncode, 0, process.stderr)
             self.assertEqual(load_document(process.stdout), {"chat_id": 101, "reply_parameters": {"message_id": 7},
                              "method": "sendMessage", "text": f"{text}\n任务 {run_id}"})
@@ -211,18 +211,70 @@ class SubmissionTests(AuthenticatedMongoTestCase):
 
         for invalid in (run_id, "tg-9037-102-7", "tg-9037-101-8"):
             with self.subTest(request_id=invalid):
-                denied = simulate(invalid)
+                denied = self.simulated_reply(config, invalid)
                 self.assertNotEqual(denied.returncode, 0)
                 self.assertEqual(denied.stdout, "")
         config.bot_id += 1
-        denied = simulate(request)
+        denied = self.simulated_reply(config, request)
         self.assertNotEqual(denied.returncode, 0)
         self.assertEqual(denied.stdout, "")
         config.bot_id -= 1
         config.users["101"].project_id = "reassigned"
-        denied = simulate(request)
+        denied = self.simulated_reply(config, request)
         self.assertNotEqual(denied.returncode, 0)
         self.assertEqual(denied.stdout, "")
+
+    def test_telegram_worker_blocker_survives_restart_and_allows_retry(self):
+        routes, update = self.telegram_setup(9040)
+        received = receive_update(self.db, routes, update)
+        request_id, run_id = received["request_id"], received["run_id"]
+        plan = dict(example_plan(), objective=received["objective"])
+
+        def expect_reply(text: str) -> None:
+            process = self.simulated_reply(routes, request_id)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(load_document(process.stdout), {
+                "method": "sendMessage", "chat_id": 101, "reply_parameters": {"message_id": 7},
+                "text": f"{text}\n任务 {run_id}",
+            })
+
+        async def scenario():
+            async with self.gateway(telegram_request=request_id, register_workers=False) as empty:
+                agents = await empty.call_tool("list_agents", {})
+                self.assertEqual(agents.structuredContent, {"agents": []})
+                rejected = await empty.call_tool("submit_plan", plan)
+                self.assertTrue(rejected.isError)
+                self.assertIn("not registered", str(rejected.content))
+            self.assertEqual(receive_update(self.db, routes, update), received)
+            expect_reply("计划未受理：指定的实现 Worker 未注册。")
+            async with self.gateway(telegram_request=request_id, read_only=True) as restarted:
+                for query in ("get_task_status", "get_task_result"):
+                    result = await restarted.call_tool(query, {})
+                    self.assertEqual(result.structuredContent, {"run_id": run_id, "request_id": request_id,
+                                     "status": "worker_unavailable", "role": "engineer", "reason": "not_registered"})
+                    self.assertTrue((await restarted.call_tool(query, {"run_id": "other"})).isError)
+            self.assertIsNone(self.db.workflow_runs.find_one({"_id": run_id}))
+            self.assertEqual(self.db.executions.count_documents({"run_id": run_id}), 0)
+
+            reviewer = self.root / "claude"
+            disabled = reviewer.rename(self.root / "disabled")
+            async with self.gateway(telegram_request=request_id) as gateway:
+                self.assertTrue((await gateway.call_tool("submit_plan", plan)).isError)
+                expect_reply("计划未受理：指定的审核 Worker 缺少可执行的 CLI。")
+                _ = disabled.rename(reviewer)
+                accepted = await gateway.call_tool("submit_plan", plan)
+                if accepted.isError or accepted.structuredContent is None:
+                    self.fail("Expected admission after the worker was restored")
+                self.assertEqual(accepted.structuredContent["run_id"], run_id)
+            async with self.gateway(telegram_request=request_id, register_workers=False) as empty:
+                replay = await empty.call_tool("submit_plan", plan)
+                self.assertEqual(replay.structuredContent, accepted.structuredContent)
+            expect_reply("计划已受理。")
+            self.assertEqual(self.db.workflow_runs.count_documents({"_id": run_id}), 1)
+            self.assertEqual(self.db.executions.count_documents({"run_id": run_id}), 0)
+            self.assertFalse((self.root / "started").exists())
+
+        asyncio.run(scenario())
 
     def test_concurrent_swapped_submission_and_restart(self):
         plan = example_plan()

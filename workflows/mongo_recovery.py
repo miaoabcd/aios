@@ -12,14 +12,16 @@ from langgraph.graph.state import CompiledStateGraph
 from pydantic import TypeAdapter, ValidationError
 from pymongo.collection import Collection
 from pymongo.database import Database
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from typing_extensions import NotRequired, Required, TypedDict
 
+from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import Document, document
 
-from .artifacts import RecoveryError, verified_review_input
+from .artifacts import verified_review_input
 from .pipeline import LocalWorker, request_review, run_local_fix, select_worker
-from .plans import run_document
+from .plans import confirm_cancellation, run_document
+from .verification import RecoveryError, VerifierError, running_verifier
 
 __all__ = ["FixState", "MongoFixWorkflow", "RecoveryError"]
 
@@ -87,14 +89,20 @@ class MongoFixWorkflow:
 
     def resume(self, run_id: str) -> FixState:
         _validate_run_id(run_id)
-        if self.runs.find_one({"_id": run_id}, {"_id": 1}) is None:
+        run = self.runs.find_one({"_id": run_id}, {"decision": 1})
+        if run is None:
             raise ValueError(f"Unknown run {run_id!r}")
+        if run.get("decision") in ("cancel_requested", "cancelled"):
+            return {"run_id": run_id, "status": confirm_cancellation(self.runs, self.executions, run_id)}
         config: RunnableConfig = {"configurable": {"thread_id": run_id}}
         snapshot = self.graph.get_state(config)
         values = cast(object, snapshot.values)
         if not values or snapshot.next:
             initial: FixState | None = None if values else {"run_id": run_id}
-            values = self.graph.invoke(initial, config, durability="sync")
+            try:
+                values = self.graph.invoke(initial, config, durability="sync")
+            except TaskCancelled:
+                return {"run_id": run_id, "status": confirm_cancellation(self.runs, self.executions, run_id)}
         try:
             state = _STATE.validate_python(values, strict=True)
         except ValidationError as exc:
@@ -103,27 +111,58 @@ class MongoFixWorkflow:
             raise RecoveryError(f"{run_id}: incomplete graph state")
         return state
 
+    def _check_cancel(self, run_id: str) -> None:
+        try:
+            stopped = self.runs.find_one({"_id": run_id, "decision": {"$in": ["cancel_requested", "cancelled"]}},
+                                         {"_id": 1})
+        except PyMongoError as exc:
+            raise RecoveryError(f"{run_id}: cannot read cancellation decision") from exc
+        if stopped is not None:
+            raise TaskCancelled()
+
     def _once(self, run_id: str, stage: str, execute: Callable[[], Document]) -> Document:
         operation = f"{run_id}/{stage}"
         try:
             _ = self.executions.insert_one({"_id": operation, "run_id": run_id, "stage": stage,
                                         "state": "started"})
         except DuplicateKeyError:
+            self._check_cancel(run_id)
             previous = self.executions.find_one({"_id": operation, "state": "finished"})
             if previous is None:
                 raise RecoveryError(f"{operation}: execution already claimed; reconcile before retrying") from None
             return document(previous["result"])
         # A controller crash leaves this claim in place, even if the CLI outlives it.
-        result = execute()
+        result: Document
+        try:
+            with monitor_cancellation(lambda: self._check_cancel(run_id)):
+                result = execute()
+            if result.get("status") != "ready_for_review":
+                # Arbitrate completion and /stop on the same run before publishing a terminal result.
+                sealed = self.runs.update_one({"_id": run_id, "decision": {"$exists": False}},
+                                              {"$set": {"decision": "finished"}})
+                if sealed.matched_count != 1:
+                    self._check_cancel(run_id)
+                    raise RecoveryError(f"{operation}: missing run")
+        except TaskCancelled:
+            result = {"status": "cancelled"}
         update = self.executions.update_one({"_id": operation, "state": "started"},
                                             {"$set": {"state": "finished", "result": result}})
         if update.matched_count != 1:
             raise RecoveryError(f"{operation}: lost execution claim")
+        if result["status"] == "cancelled":
+            raise TaskCancelled()
         return result
 
     def _prepare(self, state: FixState) -> FixState:
         run_id = state["run_id"]
-        saved = self._once(run_id, "prepare", lambda: self._implement_and_verify(run_id))
+
+        def prepare() -> Document:
+            try:
+                return self._implement_and_verify(run_id)
+            except VerifierError as exc:
+                return {"status": "verifier_error", "run_dir": exc.directory.name, "error": str(exc)}
+
+        saved = self._once(run_id, "prepare", prepare)
         return _STATE.validate_python({"run_id": run_id, "status": saved["status"],
                                        "run_dir": saved["run_dir"], "error": saved["error"]}, strict=True)
 
@@ -153,12 +192,14 @@ class MongoFixWorkflow:
             paths = (result.patch_path, result.run_dir / "review-input.json", result.run_dir / "workers.json",
                      result.before.stdout_path, result.before.stderr_path, result.after.stdout_path,
                      result.after.stderr_path)
-            saved["artifacts"] = {str(p.relative_to(result.run_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
-                                  for p in paths}
+            with running_verifier(result.run_dir):
+                saved["artifacts"] = {str(p.relative_to(result.run_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                      for p in paths}
         return saved
 
     def _review(self, state: FixState) -> FixState:
         run_id = state["run_id"]
+        self._check_cancel(run_id)
         finished = self.executions.find_one({"_id": f"{run_id}/review", "state": "finished"})
         if finished:
             return self._review_state(run_id, document(finished["result"]))
@@ -166,8 +207,13 @@ class MongoFixWorkflow:
         if record is None or document(record["result"]).get("status") != "ready_for_review":
             raise RecoveryError(f"{run_id}: missing verified execution record")
         saved = document(record["result"])
-        run_dir, materials, evidence = verified_review_input(self.log_root, saved)
-        assignment = evidence["workers"]["reviewer"]
+        try:
+            with running_verifier(self.log_root):
+                run_dir, materials, evidence = verified_review_input(self.log_root, saved)
+                assignment = evidence["workers"]["reviewer"]
+        except VerifierError as exc:
+            failure: Document = {"status": "verifier_error", "review_ref": None, "error": str(exc)}
+            return self._review_state(run_id, self._once(run_id, "review", lambda: failure))
         reader = select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
         if reader.engine != assignment["engine"]:
             raise RecoveryError(f"{run_id}: registered reviewer engine has changed")

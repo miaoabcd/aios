@@ -158,7 +158,11 @@ class LocalPipelineTest(WorkspaceTest):
     def test_early_interpreter_exit_is_not_a_passing_test(self):
         self.install_codex(b"import os\nos._exit(0)\n")
         result = self.run_fix()
-        self.assertEqual(result.status, "tests_failed")
+        self.assertEqual(result.status, "verifier_error")
+        if result.after is None:
+            self.fail("Missing process exit")
+        self.assertEqual(result.after.returncode, 0)
+        self.assertEqual(result.error, "Missing or invalid retest verifier receipt")
         self.assertFalse(self.review_input.exists())
 
     def test_already_passing_or_broken_baseline_stops_before_codex(self):

@@ -1,6 +1,8 @@
 """Verify a local run's saved evidence against the controller's execution ledger."""
 
 import hashlib
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
@@ -8,12 +10,19 @@ from pydantic import TypeAdapter, ValidationError
 from core.documents import Document, is_document, string_field
 
 from .pipeline import ReviewInput, read_regular_file
+from .verification import RecoveryError
+
+__all__ = ["RecoveryError", "verified_review_input", "verified_task_result"]
 
 _REVIEW_INPUT = TypeAdapter(ReviewInput)
 
 
-class RecoveryError(RuntimeError):
-    """The controller lacks sufficient evidence to continue this execution."""
+@contextmanager
+def _reading_evidence() -> Generator[None, None, None]:
+    try:
+        yield
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RecoveryError("Invalid stored evidence") from exc
 
 
 def _verified_file(run_dir: Path, name: str, expected: str) -> bytes:
@@ -29,6 +38,7 @@ def _verified_file(run_dir: Path, name: str, expected: str) -> bytes:
     return data
 
 
+@_reading_evidence()
 def verified_review_input(root: Path, saved: Document) -> tuple[Path, str, ReviewInput]:
     name = saved["run_dir"]
     if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name:
@@ -57,6 +67,7 @@ def verified_review_input(root: Path, saved: Document) -> tuple[Path, str, Revie
     return run_dir, materials, evidence
 
 
+@_reading_evidence()
 def verified_task_result(root: Path, prepare: Document, review: Document) -> Document:
     run_dir, materials, evidence = verified_review_input(root, prepare)
     if review["input_sha256"] != hashlib.sha256(materials.encode()).hexdigest():
