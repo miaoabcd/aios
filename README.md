@@ -6,7 +6,11 @@
 
 ## 中文
 
-Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器。你可以用一条请求指定谁实现、谁审核、怎样验收。例如，让 Codex 修复一个 Python 函数，让 Claude 审核补丁，再由控制器运行项目的原始回归测试。最终结果能追溯到具体 Worker、代码版本和测试日志。
+Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器。你可以用一条请求分配角色、指定可用资源，并约定怎样核对结果。
+
+- 使用**浏览器操作（Browser Use）**时，操作员可以在 Chromium 中打开项目授权的网页，填写表单，再通过页面快照核对填写结果。
+- 使用**桌面操作（Computer Use）**时，操作员可以在隔离的 Linux 桌面打开文本编辑器，点击编辑区、输入中文，并保留操作前后的截图供复核。
+- 处理**编程与审核**任务时，可以让 Codex 修复一个 Python 函数，交给 Claude 审核补丁，再由控制器运行项目的原始回归测试。
 
 ### 一次任务怎样运行
 
@@ -22,7 +26,11 @@ Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器�
 
 ## English
 
-Personal AI OS is a local multi-agent task controller for Linux. A request specifies who does the work, who reviews it, and how to verify the result. For example, Codex can fix a Python function, Claude can review the patch, and the controller can run the project's original regression test. The result identifies the worker, code revision, and test log behind the change.
+Personal AI OS is a local multi-agent task controller for Linux. In one request, you can assign roles, specify which resources workers may use, and define how to check the result.
+
+- **Browser Use.** An operator opens a project-approved page in Chromium, fills out a form, and checks the entered values against a page snapshot.
+- **Computer Use.** On an isolated Linux desktop, an operator opens a text editor, clicks into the document, and types Chinese text. Before-and-after screenshots let a reviewer check what appeared on screen.
+- **Coding and review.** Codex fixes a Python function, Claude reviews the patch, and the controller runs the project's original regression test.
 
 ### How a task runs
 
