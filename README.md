@@ -8,14 +8,14 @@
 
 Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器。你可以用一条请求分配角色、指定可用资源，并约定怎样核对结果。
 
-- 使用**浏览器操作（Browser Use）**时，操作员可以在 Chromium 中打开项目授权的网页，填写表单，再通过页面快照核对填写结果。
-- 使用**桌面操作（Computer Use）**时，操作员可以在隔离的 Linux 桌面打开文本编辑器，点击编辑区、输入中文，并保留操作前后的截图供复核。
+- **浏览器操作（Browser Use）**让智能体直接使用 Linux 上的 Chromium，在项目授权的网站和 Web 应用里完成任务。例如，它可以在报表页面选择日期范围、查询数据，再点击下载按钮取得报表。
+- **虚拟桌面操作（Computer Use）**让智能体使用隔离的 Linux 图形桌面，交互方式与人在 Windows 或 macOS 上使用桌面应用相似。智能体通过截图观察界面，用鼠标和键盘操作任务获准使用的 Linux 应用，例如从菜单打开文档、编辑内容，再通过保存对话框选择文件名。
 - 处理**编程与审核**任务时，可以让 Codex 修复一个 Python 函数，交给 Claude 审核补丁，再由控制器运行项目的原始回归测试。
 
 ### 一次任务怎样运行
 
 1. **提交与规划。** 本地终端、Web 控制台、API 和 Telegram 是系统设计中的四种任务入口。使用终端时，可通过 `tools.team` 指定角色、Worker 和模型，也可让 Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交计划。各入口共用任务控制器，由它核对用户、项目、角色权限和预算。
-2. **调度与执行。** 调度器领取任务租约并锁定所需资源，LangGraph 按依赖推进各阶段。Codex、Claude 和 Gemini 通过各自的 CLI 工作。每个 Worker 使用专用 HOME，每个协作阶段使用独立 Git 副本。获授权的操作员可使用 Playwright MCP 驱动 Chromium，或在私有 Xvfb/XFCE 桌面上截图、点击和输入。
+2. **调度与执行。** 调度器领取任务租约并锁定所需资源，LangGraph 按依赖推进各阶段。Codex、Claude 和 Gemini 通过各自的 CLI 工作。每个 Worker 使用专用 HOME，每个协作阶段使用独立 Git 副本。执行图形界面任务时，控制器为承担操作员角色的智能体分配浏览器或虚拟桌面。浏览器由 Playwright MCP 驱动，桌面由 Xvfb 和 XFCE 提供。
 3. **验证与恢复。** 控制器保存 Worker 输出和补丁，在独立 Git worktree 中复跑工程任务的原始测试，并在读取完成结果时重新核对成果哈希。MongoDB 保存检查点、租约、角色消息和版本化项目记忆。重启后可用同一请求 ID 查询或恢复进度；执行结果不明的阶段会暂停，等待核对。
 
 **协作模式**包括单 Worker（Single）、按顺序交接（Pipeline）、独立并行后汇总（Parallel）、交叉质疑与仲裁（Debate），以及有轮数上限的审核与修复（Review & Repair）。例如，修复模式要求审核和 QA 均通过，达到轮数上限仍有问题时返回 `changes_required`。
@@ -28,14 +28,14 @@ Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器�
 
 Personal AI OS is a local multi-agent task controller for Linux. In one request, you can assign roles, specify which resources workers may use, and define how to check the result.
 
-- **Browser Use.** An operator opens a project-approved page in Chromium, fills out a form, and checks the entered values against a page snapshot.
-- **Computer Use.** On an isolated Linux desktop, an operator opens a text editor, clicks into the document, and types Chinese text. Before-and-after screenshots let a reviewer check what appeared on screen.
+- **Browser Use.** An agent uses Chromium on Linux to carry out tasks on websites and web apps authorized for the project. For example, it can select a date range on a reporting page, run a query, and download the report.
+- **Computer Use.** An agent operates an isolated Linux virtual desktop much as a person uses desktop apps on Windows or macOS. It observes the screen through screenshots and uses the mouse and keyboard in Linux apps authorized for the task. For example, it can open a document from a menu, edit it, and choose a filename in the Save dialog.
 - **Coding and review.** Codex fixes a Python function, Claude reviews the patch, and the controller runs the project's original regression test.
 
 ### How a task runs
 
 1. **Submit and plan.** The local CLI, web dashboard, API, and Telegram are the four task interfaces in the system design. From the CLI, use `tools.team` to assign roles, workers, and models, or ask Hermes to discover eligible workers and submit a plan through a restricted Model Context Protocol (MCP) gateway. All four interfaces share a controller that checks the user, project, role permissions, and budget.
-2. **Schedule and execute.** The scheduler claims a lease and reserves the required resources. LangGraph runs stages in dependency order. Codex, Claude, and Gemini use their native CLIs. Each worker has a dedicated home directory, and each collaboration stage gets its own Git clone. An authorized operator can drive Chromium through Playwright MCP or use screenshots, mouse, and keyboard on a private Xvfb/XFCE desktop.
+2. **Schedule and execute.** The scheduler claims a lease and reserves the required resources. LangGraph runs stages in dependency order. Codex, Claude, and Gemini use their native CLIs. Each worker has a dedicated home directory, and each collaboration stage gets its own Git clone. For GUI tasks, the controller assigns a browser or virtual desktop to the agent in the operator role. Playwright MCP drives the browser, while Xvfb and XFCE provide the desktop.
 3. **Verify and recover.** The controller saves worker output and patches, runs the original engineering tests in a separate Git worktree, and rechecks artifact hashes whenever a completed result is read. MongoDB stores checkpoints, leases, role messages, and versioned project memory. The same request ID can retrieve or resume a run after restart. A stage with an uncertain outcome pauses for reconciliation.
 
 **Collaboration modes** include Single for one worker, Pipeline for ordered handoffs, Parallel for independent work followed by aggregation, Debate for competing analyses and arbitration, and Review & Repair for bounded revision cycles. A repair must pass both review and QA. Exhausting its rounds returns `changes_required`.
@@ -58,9 +58,11 @@ flowchart TD
     Graph -->|草稿 / Draft| Approval["人工审批 / Human approval"]
     Approval -->|已批准版本 / Approved revision| Publish["平台适配器 / Platform adapter"]
     Publish -->|发布回执 / Receipt| DB
-    Workers -->|Operator MCP| GUI["Chromium / Xvfb desktop"]
+    Workers -->|Browser MCP| Browser["Chromium · Web apps"]
+    Workers -->|Desktop MCP| Desktop["Xvfb / XFCE · Linux apps"]
     Workers --> Verify["控制器验证 / Controller verification"]
-    GUI -->|Tool receipts| Verify
+    Browser -->|Tool receipts| Verify
+    Desktop -->|Tool receipts| Verify
     Graph <--> DB[("MongoDB")]
     Scheduler <--> DB
     Verify --> Artifacts["本地成果 / Local artifacts"]
