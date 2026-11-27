@@ -56,6 +56,8 @@ class CodexTurnTest(unittest.TestCase):
                 records = jsonl(message("answer"), {"type": "turn.completed"})
                 turn = parse_codex_turn([*records, bad], returncode=0)
                 self.assertEqual((turn.status, turn.final_message), ("invalid_output", None))
+                if turn.error is None:
+                    self.fail("Expected a diagnostic for the damaged record")
                 self.assertIn("line 3", turn.error)
 
     def test_valid_json_with_invalid_message_shape(self):
