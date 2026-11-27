@@ -10,28 +10,42 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
 from pathlib import Path
 from textwrap import dedent
+from typing import ClassVar
 from urllib.parse import quote
 
+from pydantic import TypeAdapter
 from pymongo import MongoClient
+from pymongo.database import Database
 from pymongo.errors import OperationFailure
+from typing_extensions import TypedDict, Unpack
 
+from core.documents import Document, document, load_document, string_field
+from tests.workspace import WorkspaceTest, override
+from tools.telegram_ingress import TelegramRoutes, load_telegram_context, receive_update
+from tools.telegram_reply import build_reply
 from workers.reply import review_prompt
 from workflows.mongo_recovery import FixState, MongoFixWorkflow, RecoveryError
-from workflows.pipeline import LocalWorker
-from workflows.plans import LocalPlanSubmission, RequestContext
+from workflows.pipeline import LocalWorker, ReviewEvidence
+from workflows.plans import LocalPlanSubmission, ProjectBinding, RequestContext
 
 DB = "aios_recovery_test"
 
 
-def client(uri, **auth):
-    return MongoClient(uri, directConnection=True, retryWrites=False, w=1, journal=True,
-                       serverSelectionTimeoutMS=5000, **auth)
+class _MongoAuth(TypedDict, total=False):
+    username: str
+    password: str
+    authSource: str
+
+
+def client(uri: str, **auth: Unpack[_MongoAuth]) -> MongoClient[Document]:
+    return MongoClient[Document](uri, directConnection=True, retryWrites=False, w=1, journal=True,
+                                 serverSelectionTimeoutMS=5000, **auth)
 
 
 class CrashAfterVerification(MongoFixWorkflow):
+    @override
     def _prepare(self, state: FixState) -> FixState:
         result = super()._prepare(state)
         if result.get("status") == "ready_for_review":
@@ -39,27 +53,37 @@ class CrashAfterVerification(MongoFixWorkflow):
         return result
 
 
-def controller(uri, password, root, run_id, crash):
+def controller(uri: str, password: str, root: Path, run_id: str, crash: bool) -> None:
     workers = {"codex": LocalWorker("codex", root / "engineer", frozenset({"engineer"})),
                "claude": LocalWorker("claude", root / "reviewer", frozenset({"reviewer"}))}
     with client(uri, username="controller", password=password, authSource=DB) as mongo:
         workflow = (CrashAfterVerification if crash else MongoFixWorkflow)(
             mongo[DB], root / "logs", workers=workers, worker_path=str(root / "bin"))
         if crash:
-            workflow.start(run_id, "Fix signed subtraction", root / "project",
+            _ = workflow.start(run_id, "Fix signed subtraction", root / "project",
                            source_files=[Path("calculator.py")], test_file=Path("test_calculator.py"))
         else:
             try:
                 result = workflow.resume(run_id)
             except RecoveryError as exc:
-                (root / "blocked").write_text(str(exc))
+                _ = (root / "blocked").write_text(str(exc))
                 return
-            (root / "outcome.json").write_text(json.dumps(result))
+            _ = (root / "outcome.json").write_text(json.dumps(result))
 
 
-class AuthenticatedMongoTestCase(unittest.TestCase):
+class AuthenticatedMongoTestCase(WorkspaceTest):
+    uri: ClassVar[str]
+    password: ClassVar[str]
+    reader_password: ClassVar[str]
+    mongo: ClassVar[MongoClient[Document]]
+
+    @property
+    def db(self) -> Database[Document]:
+        return self.mongo[DB]
+
     @classmethod
-    def setUpClass(cls):
+    @override
+    def setUpClass(cls) -> None:
         temp = tempfile.TemporaryDirectory(prefix="aios-recovery-", dir="/tmp")
         cls.addClassCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -75,7 +99,7 @@ class AuthenticatedMongoTestCase(unittest.TestCase):
         def stop():
             if proc.poll() is None:
                 proc.terminate()
-            proc.wait(timeout=30)
+            _ = proc.wait(timeout=30)
 
         cls.addClassCleanup(stop)
         deadline = time.monotonic() + 20
@@ -88,34 +112,34 @@ class AuthenticatedMongoTestCase(unittest.TestCase):
         cls.password = secrets.token_urlsafe(32)
         cls.reader_password = secrets.token_urlsafe(32)
         with client(cls.uri) as bootstrap:
-            bootstrap.admin.command("createUser", "bootstrap", pwd=admin_password, roles=["userAdminAnyDatabase"])
+            _ = bootstrap.admin.command("createUser", "bootstrap", pwd=admin_password, roles=["userAdminAnyDatabase"])
         with client(cls.uri, username="bootstrap", password=admin_password, authSource="admin") as admin:
-            admin[DB].command("createUser", "controller", pwd=cls.password, roles=["readWrite"])
-            admin[DB].command("createUser", "reader", pwd=cls.reader_password, roles=["read"])
+            _ = admin[DB].command("createUser", "controller", pwd=cls.password, roles=["readWrite"])
+            _ = admin[DB].command("createUser", "reader", pwd=cls.reader_password, roles=["read"])
         cls.mongo = client(cls.uri, username="controller", password=cls.password, authSource=DB)
         cls.addClassCleanup(cls.mongo.close)
 
 
 class MongoRecoveryTests(AuthenticatedMongoTestCase):
+    @property
+    def run_id(self) -> str:
+        return self.id()
+
     def test_database_is_standalone_and_requires_scoped_credentials(self):
         self.assertNotIn("setName", self.mongo.admin.command("hello"))
         with client(self.uri) as anonymous, self.assertRaises(OperationFailure) as denied:
-            anonymous[DB]["workflow_runs"].find_one()
+            _ = anonymous[DB]["workflow_runs"].find_one()
         self.assertEqual(denied.exception.code, 13)
         with self.assertRaises(OperationFailure) as denied:
-            self.mongo["other_database"]["workflow_runs"].find_one()
+            _ = self.mongo["other_database"]["workflow_runs"].find_one()
         self.assertEqual(denied.exception.code, 13)
 
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.run_id = self.id()
-        self.db = self.mongo[DB]
+    @override
+    def setUp(self) -> None:
         for name in ("engineer", "reviewer", "project", "bin"):
             (self.root / name).mkdir()
-        (self.root / "project/calculator.py").write_text("def subtract(a, b):\n    return abs(a - b)\n")
-        (self.root / "project/test_calculator.py").write_text(dedent("""\
+        _ = (self.root / "project/calculator.py").write_text("def subtract(a, b):\n    return abs(a - b)\n")
+        _ = (self.root / "project/test_calculator.py").write_text(dedent("""\
             import unittest
             from calculator import subtract
             class SignTest(unittest.TestCase):
@@ -134,13 +158,13 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
             print('{"type":"result","subtype":"success","is_error":false,"result":"reviewed"}')
         """)
 
-    def install(self, name, body):
+    def install(self, name: str, body: str) -> None:
         path = self.root / "bin" / name
-        path.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
-                        "with (Path.home() / 'starts').open('a') as log: log.write('start\\n')\n" + dedent(body))
+        _ = path.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                            + "with (Path.home() / 'starts').open('a') as log: log.write('start\\n')\n" + dedent(body))
         path.chmod(0o700)
 
-    def launch(self, *, crash):
+    def launch(self, *, crash: bool) -> None:
         process = multiprocessing.get_context("spawn").Process(
             target=controller, args=(self.uri, self.password, self.root, self.run_id, crash))
         process.start()
@@ -158,50 +182,114 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
         execution = self.db.executions.find_one({"_id": f"{self.run_id}/prepare", "state": "finished"})
         if execution is None:
             self.fail("Missing durable execution record")
-        self.assertEqual(execution["result"]["status"], "ready_for_review")
+        prepared = document(execution["result"])
+        self.assertEqual(prepared["status"], "ready_for_review")
         workflow = MongoFixWorkflow(self.db, self.root / "logs", workers={}, worker_path=str(self.root / "bin"))
         checkpoint = workflow.graph.get_state({"configurable": {"thread_id": self.run_id}})
         self.assertEqual(checkpoint.next, ("prepare",))
         self.assertFalse((self.root / "reviewer/starts").exists())
-        return self.root / "logs" / execution["result"]["run_dir"]
+        return self.root / "logs" / string_field(prepared, "run_dir")
 
     def test_restart_delivers_the_same_verified_fix_once(self):
         run = self.crash_with_verified_files()
         materials = (run / "review-input.json").read_bytes()
-        evidence = json.loads(materials)
+        evidence = TypeAdapter(ReviewEvidence).validate_json(materials, strict=True)
         self.assertEqual((evidence["before"]["exit_code"], evidence["after"]["exit_code"]), (1, 0))
         patch_hash = hashlib.sha256((run / "fix.patch").read_bytes()).hexdigest()
         self.assertEqual(patch_hash, evidence["patch_sha256"])
         self.assertEqual(evidence["controller_sha256_checks"]["patch"]["computed"]["saved_file"], patch_hash)
         # Resumption must work even when neither the original project nor the writer is available.
-        (self.root / "project").rename(self.root / "archived")
+        _ = (self.root / "project").rename(self.root / "archived")
         (self.root / "bin/codex").unlink()
         self.launch(crash=False)
         self.launch(crash=False)
-        outcome = json.loads((self.root / "outcome.json").read_text())
-        self.assertEqual((outcome["run_id"], outcome["status"], outcome["run_dir"]),
+        outcome = TypeAdapter(FixState).validate_json((self.root / "outcome.json").read_bytes(), strict=True)
+        self.assertEqual((outcome["run_id"], outcome.get("status"), outcome.get("run_dir")),
                          (self.run_id, "review_received", run.name))
-        self.assertEqual(json.loads((run / outcome["review_ref"]).read_text())["result"], "reviewed")
+        ref = outcome.get("review_ref")
+        if ref is None:
+            self.fail("Missing reviewer output")
+        self.assertEqual(load_document((run / ref).read_bytes())["result"], "reviewed")
         self.assertEqual((self.root / "reviewer/input").read_bytes(), review_prompt(materials.decode()).encode())
         self.assertEqual(hashlib.sha256((run / "fix.patch").read_bytes()).hexdigest(), patch_hash)
         for role in ("engineer", "reviewer"):
             self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
         self.assertEqual(self.db.executions.count_documents({"run_id": self.run_id, "state": "finished"}), 2)
 
-    def admit_fix(self):
-        context = RequestContext(request_id=self._testMethodName, principal_id="operator", project_id="sample",
-                                 project=self.root / "project", source_files=[Path("calculator.py")],
-                                 test_file=Path("test_calculator.py"), worker_path=str(self.root / "bin"),
-                                 artifact_root=self.root / "logs")
+    def test_restart_accepts_evidence_saved_before_controller_hash_checks(self):
+        run = self.crash_with_verified_files()
+        evidence_path = run / "review-input.json"
+        evidence = load_document(evidence_path.read_bytes())
+        del evidence["controller_sha256_checks"]
+        materials = json.dumps(evidence, ensure_ascii=False, indent=2)
+        _ = evidence_path.write_text(materials, encoding="utf-8")
+        operation = {"_id": f"{self.run_id}/prepare"}
+        record = self.db.executions.find_one(operation)
+        if record is None:
+            self.fail("Missing prepare record")
+        artifacts = document(document(record["result"])["artifacts"])
+        artifacts["review-input.json"] = hashlib.sha256(materials.encode()).hexdigest()
+        _ = self.db.executions.update_one(operation, {"$set": {"result.artifacts": artifacts}})
+
+        self.launch(crash=False)
+        self.assertEqual(load_document((self.root / "outcome.json").read_bytes())["status"], "review_received")
+        self.assertEqual((self.root / "reviewer/input").read_text(), review_prompt(materials))
+
+    @property
+    def project_binding(self) -> ProjectBinding:
+        return ProjectBinding(project_id="sample", project=self.root / "project", source_files=[Path("calculator.py")],
+                              test_file=Path("test_calculator.py"), worker_path=str(self.root / "bin"),
+                              artifact_root=self.root / "logs")
+
+    def admit_fix(self, context: RequestContext | None = None):
+        if context is None:
+            context = RequestContext.model_validate({**self.project_binding.model_dump(),
+                        "request_id": self._testMethodName, "principal_id": "operator"})
         workers = {"codex": LocalWorker("codex", self.root / "engineer", frozenset({"engineer"})),
                    "claude": LocalWorker("claude", self.root / "reviewer", frozenset({"reviewer"}))}
         submission = LocalPlanSubmission(self.db, context, workers)
-        plan = {"project_id": "sample", "objective": "Fix subtraction", "tasks": [
+        plan: Document = {"project_id": "sample", "objective": "Fix subtraction", "tasks": [
             {"id": "T1", "role": "engineer", "objective": "Preserve signed results", "depends_on": []},
             {"id": "T2", "role": "reviewer", "objective": "Check all subtraction cases", "depends_on": ["T1"]},
         ]}
         receipt = submission.submit(**plan)
         return submission, plan, receipt
+
+    def test_telegram_reply_delivers_only_the_verified_result(self):
+        routes = TelegramRoutes(bot_id=9037, users={"101": self.project_binding})
+        request = receive_update(self.db, routes, {"update_id": 1, "message": {"message_id": 15,
+                    "chat": {"type": "private", "id": 101}, "from": {"id": 101, "is_bot": False},
+                    "text": "/fix 修复减法"}})["request_id"]
+        submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
+        opinion = "需修改。\n" + "审核正文 🧪\n" * 800
+        envelope = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": opinion})
+        self.install("claude", f"print({envelope!r})")
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
+                                    worker_path=submission.context.worker_path)
+        outcome = workflow.resume(receipt["run_id"])
+        directory = outcome.get("run_dir")
+        if directory is None:
+            self.fail("Missing run directory")
+        patch = self.root / "logs" / directory / "fix.patch"
+        with client(self.uri, username="reader", password=self.reader_password, authSource=DB) as reader:
+            reply = build_reply(reader[DB], routes, request)
+            self.assertEqual((reply["method"], reply["chat_id"], reply["reply_parameters"]),
+                             ("sendDocument", 101, {"message_id": 15}))
+            attachment = document(reply["document"])
+            self.assertEqual(attachment["filename"], "result.json")
+            self.assertEqual(load_document(string_field(attachment, "content")), {
+                "request_id": request, "run_id": receipt["run_id"], "status": "review_received",
+                "patch": patch.read_text(), "patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
+                "tests": {"file": "test_calculator.py", "before_exit_code": 1, "after_exit_code": 0},
+                "review": {"worker_id": "claude", "engine": "claude", "text": opinion},
+            })
+            _ = patch.write_text("changed after verification")
+            self.assertEqual(build_reply(reader[DB], routes, request), {
+                "method": "sendMessage", "chat_id": 101, "reply_parameters": {"message_id": 15},
+                "text": f"成果材料未能通过校验，已暂缓交付。\n任务 {receipt['run_id']}",
+            })
+        for role in ("engineer", "reviewer"):
+            self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
 
     def test_admitted_plan_can_run_via_existing_resume(self):
         submission, plan, receipt = self.admit_fix()
@@ -238,25 +326,25 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
                          *run.glob("*/stdout.log"), run / ref, (run / ref).with_name("review.txt")]:
                 with self.subTest(artifact=path.name):
                     original = path.read_bytes()
-                    path.write_bytes(original + b"x")
+                    _ = path.write_bytes(original + b"x")
                     with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
-                        query()
-                    path.write_bytes(original)
+                        _ = query()
+                    _ = path.write_bytes(original)
             source = run / "fix.patch"
             moved = source.rename(self.root / "moved.patch")
             source.symlink_to(moved)
             with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
-                query()
+                _ = query()
             source.unlink()
-            moved.rename(source)
+            _ = moved.rename(source)
             self.assertEqual(query(), expected)
             operation = {"_id": f"{run_id}/review"}
-            self.db.executions.update_one(operation, {"$set": {"result.input_sha256": "different"}})
+            _ = self.db.executions.update_one(operation, {"$set": {"result.input_sha256": "different"}})
             with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
-                query()
-            self.db.executions.update_one(operation, {"$unset": {"result.input_sha256": "", "result.text_sha256": ""}})
+                _ = query()
+            _ = self.db.executions.update_one(operation, {"$unset": {"result.input_sha256": "", "result.text_sha256": ""}})
             with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
-                query()
+                _ = query()
             self.assertEqual(submission.get_task_status()["status"], "review_received")
         for role in ("engineer", "reviewer"):
             self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
@@ -265,10 +353,10 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
         run = self.crash_with_verified_files()
         patch = run / "fix.patch"
         original = patch.read_bytes()
-        patch.write_bytes(original + b"changed")
+        _ = patch.write_bytes(original + b"changed")
         self.launch(crash=False)
         self.assertIn("changed artifact fix.patch", (self.root / "blocked").read_text())
-        patch.write_bytes(original)
+        _ = patch.write_bytes(original)
         (run / "review-input.json").unlink()
         self.launch(crash=False)
         self.assertIn("unreadable artifact review-input.json", (self.root / "blocked").read_text())
@@ -283,17 +371,17 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
             self.fail("Missing prepare record")
         # Model a patch changed after preparation but before the ledger hashes the files.
         patch = run / "fix.patch"
-        patch.write_bytes(patch.read_bytes() + b"changed")
-        artifacts = record["result"]["artifacts"]
+        _ = patch.write_bytes(patch.read_bytes() + b"changed")
+        artifacts = document(document(record["result"])["artifacts"])
         artifacts["fix.patch"] = hashlib.sha256(patch.read_bytes()).hexdigest()
-        self.db.executions.update_one(operation, {"$set": {"result.artifacts": artifacts}})
+        _ = self.db.executions.update_one(operation, {"$set": {"result.artifacts": artifacts}})
         self.launch(crash=False)
         self.assertFalse((self.root / "reviewer/starts").exists())
         self.assertIn("patch_sha256", (self.root / "blocked").read_text())
 
     def test_unconfirmed_execution_requires_reconciliation(self):
-        self.crash_with_verified_files()
-        self.db.executions.update_one({"_id": f"{self.run_id}/prepare"},
+        _ = self.crash_with_verified_files()
+        _ = self.db.executions.update_one({"_id": f"{self.run_id}/prepare"},
                                       {"$set": {"state": "started"}, "$unset": {"result": ""}})
         self.launch(crash=False)
         self.assertIn("reconcile before retrying", (self.root / "blocked").read_text())

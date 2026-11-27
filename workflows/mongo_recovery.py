@@ -8,13 +8,20 @@ from typing import cast
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from pydantic import TypeAdapter, ValidationError
+from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
-from typing_extensions import Required, TypedDict
+from typing_extensions import NotRequired, Required, TypedDict
+
+from core.documents import Document, document
 
 from .artifacts import RecoveryError, verified_review_input
-from .pipeline import LocalWorker, _request_review, _select_worker, run_local_fix
+from .pipeline import LocalWorker, request_review, run_local_fix, select_worker
 from .plans import run_document
+
+__all__ = ["FixState", "MongoFixWorkflow", "RecoveryError"]
 
 
 class FixState(TypedDict, total=False):
@@ -25,60 +32,87 @@ class FixState(TypedDict, total=False):
     error: str | None
 
 
+class _Task(TypedDict):
+    task: str
+    project: str
+    sources: list[str]
+    test: str
+    engineer: str
+    reviewer: str
+    worker_engines: NotRequired[dict[str, str]]
+
+
+_TASK = TypeAdapter(_Task)
+_STATE = TypeAdapter(FixState)
+
+
+def _validate_run_id(value: object) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("A nonempty run_id is required")
+
+
+def _after_prepare(state: FixState) -> str:
+    return "review" if state.get("status") == "ready_for_review" else END
+
+
 class MongoFixWorkflow:
-    def __init__(self, db: Database, log_root: Path, *, workers: Mapping[str, LocalWorker],
+    def __init__(self, db: Database[Document], log_root: Path, *, workers: Mapping[str, LocalWorker],
                  worker_path: str, timeout: float = 1800):
-        self.runs = db["workflow_runs"]
-        self.executions = db["executions"]
-        self.log_root = log_root.resolve()
-        self.workers = dict(workers)
-        self.worker_path = worker_path
-        self.timeout = timeout
-        graph = StateGraph(FixState)
-        graph.add_node("prepare", self._prepare)
-        graph.add_node("review", self._review)
-        graph.add_edge(START, "prepare")
-        graph.add_conditional_edges("prepare", lambda s: "review" if s["status"] == "ready_for_review" else END,
+        self.runs: Collection[Document] = db["workflow_runs"]
+        self.executions: Collection[Document] = db["executions"]
+        self.log_root: Path = log_root.resolve()
+        self.workers: dict[str, LocalWorker] = dict(workers)
+        self.worker_path: str = worker_path
+        self.timeout: float = timeout
+        graph: StateGraph[FixState, None, FixState, FixState] = StateGraph(FixState)
+        _ = graph.add_node("prepare", self._prepare)
+        _ = graph.add_node("review", self._review)
+        _ = graph.add_edge(START, "prepare")
+        _ = graph.add_conditional_edges("prepare", _after_prepare,
                                     ["review", END])
-        graph.add_edge("review", END)
-        self.graph = graph.compile(checkpointer=MongoDBSaver(db.client, db_name=db.name))
+        _ = graph.add_edge("review", END)
+        self.graph: CompiledStateGraph[FixState, None, FixState, FixState] = graph.compile(checkpointer=MongoDBSaver(db.client, db_name=db.name))
 
     def start(self, run_id: str, prompt: str, project: Path, *, source_files: Sequence[Path],
               test_file: Path, engineer: str = "codex", reviewer: str = "claude") -> FixState:
-        if not isinstance(run_id, str) or not run_id.strip():
-            raise ValueError("A nonempty run_id is required")
-        _select_worker("engineer", engineer, self.workers, self.worker_path)
-        _select_worker("reviewer", reviewer, self.workers, self.worker_path)
+        _validate_run_id(run_id)
+        _ = select_worker("engineer", engineer, self.workers, self.worker_path)
+        _ = select_worker("reviewer", reviewer, self.workers, self.worker_path)
         try:
-            self.runs.insert_one(run_document(run_id, prompt, project.resolve(), source_files,
+            _ = self.runs.insert_one(run_document(run_id, prompt, project.resolve(), source_files,
                                               test_file, engineer, reviewer))
         except DuplicateKeyError as exc:
             raise ValueError(f"Run {run_id!r} already exists; use resume") from exc
         return self.resume(run_id)
 
     def resume(self, run_id: str) -> FixState:
-        if not isinstance(run_id, str) or self.runs.find_one({"_id": run_id}, {"_id": 1}) is None:
+        _validate_run_id(run_id)
+        if self.runs.find_one({"_id": run_id}, {"_id": 1}) is None:
             raise ValueError(f"Unknown run {run_id!r}")
         config: RunnableConfig = {"configurable": {"thread_id": run_id}}
         snapshot = self.graph.get_state(config)
-        values = snapshot.values
+        values = cast(object, snapshot.values)
         if not values or snapshot.next:
             initial: FixState | None = None if values else {"run_id": run_id}
             values = self.graph.invoke(initial, config, durability="sync")
-        if values.get("run_id") != run_id or not values.get("status"):
+        try:
+            state = _STATE.validate_python(values, strict=True)
+        except ValidationError as exc:
+            raise RecoveryError(f"{run_id}: incomplete graph state") from exc
+        if state.get("run_id") != run_id or not state.get("status"):
             raise RecoveryError(f"{run_id}: incomplete graph state")
-        return cast(FixState, values)
+        return state
 
-    def _once(self, run_id: str, stage: str, execute: Callable[[], dict]) -> dict:
+    def _once(self, run_id: str, stage: str, execute: Callable[[], Document]) -> Document:
         operation = f"{run_id}/{stage}"
         try:
-            self.executions.insert_one({"_id": operation, "run_id": run_id, "stage": stage,
+            _ = self.executions.insert_one({"_id": operation, "run_id": run_id, "stage": stage,
                                         "state": "started"})
         except DuplicateKeyError:
             previous = self.executions.find_one({"_id": operation, "state": "finished"})
             if previous is None:
                 raise RecoveryError(f"{operation}: execution already claimed; reconcile before retrying") from None
-            return previous["result"]
+            return document(previous["result"])
         # A controller crash leaves this claim in place, even if the CLI outlives it.
         result = execute()
         update = self.executions.update_one({"_id": operation, "state": "started"},
@@ -90,12 +124,17 @@ class MongoFixWorkflow:
     def _prepare(self, state: FixState) -> FixState:
         run_id = state["run_id"]
         saved = self._once(run_id, "prepare", lambda: self._implement_and_verify(run_id))
-        return {"run_id": run_id, "status": saved["status"], "run_dir": saved["run_dir"], "error": saved["error"]}
+        return _STATE.validate_python({"run_id": run_id, "status": saved["status"],
+                                       "run_dir": saved["run_dir"], "error": saved["error"]}, strict=True)
 
-    def _implement_and_verify(self, run_id: str) -> dict:
-        task = self.runs.find_one({"_id": run_id})
-        if task is None:
+    def _implement_and_verify(self, run_id: str) -> Document:
+        record = self.runs.find_one({"_id": run_id})
+        if record is None:
             raise RecoveryError(f"{run_id}: missing task")
+        try:
+            task = _TASK.validate_python(record, strict=True)
+        except ValidationError as exc:
+            raise RecoveryError(f"{run_id}: invalid stored task") from exc
         if "worker_engines" in task:
             for role in ("engineer", "reviewer"):
                 worker = self.workers.get(task[role])
@@ -107,7 +146,7 @@ class MongoFixWorkflow:
             engineer=task["engineer"], reviewer=task["reviewer"], workers=self.workers,
             worker_path=self.worker_path, timeout=self.timeout, defer_review=True,
         )
-        saved = {"status": result.status, "run_dir": result.run_dir.name, "error": result.error}
+        saved: Document = {"status": result.status, "run_dir": result.run_dir.name, "error": result.error}
         if result.status == "ready_for_review":
             if result.patch_path is None or result.after is None:
                 raise RecoveryError(f"{run_id}: incomplete verification result")
@@ -122,33 +161,33 @@ class MongoFixWorkflow:
         run_id = state["run_id"]
         finished = self.executions.find_one({"_id": f"{run_id}/review", "state": "finished"})
         if finished:
-            return self._review_state(run_id, finished["result"])
+            return self._review_state(run_id, document(finished["result"]))
         record = self.executions.find_one({"_id": f"{run_id}/prepare", "state": "finished"})
-        if record is None or record["result"]["status"] != "ready_for_review":
+        if record is None or document(record["result"]).get("status") != "ready_for_review":
             raise RecoveryError(f"{run_id}: missing verified execution record")
-        saved = record["result"]
+        saved = document(record["result"])
         run_dir, materials, evidence = verified_review_input(self.log_root, saved)
         assignment = evidence["workers"]["reviewer"]
-        reader = _select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
+        reader = select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
         if reader.engine != assignment["engine"]:
             raise RecoveryError(f"{run_id}: registered reviewer engine has changed")
 
-        def perform() -> dict:
-            reply = _request_review(reader, materials, run_dir, self.worker_path, self.timeout)
+        def perform() -> Document:
+            reply = request_review(reader, materials, run_dir, self.worker_path, self.timeout)
             stdout = reply.output.stdout_path
-            result = {"status": "review_failed", "review_ref": str(stdout.relative_to(run_dir)), "error": reply.error}
+            result: Document = {"status": "review_failed", "review_ref": str(stdout.relative_to(run_dir)), "error": reply.error}
             if reply.status == "review_received" and reply.text is not None:
                 opinion = reply.text.encode("utf-8")
                 with stdout.with_name("review.txt").open("xb") as stream:
-                    stream.write(opinion)
+                    _ = stream.write(opinion)
                 result.update(status="review_received", text_sha256=hashlib.sha256(opinion).hexdigest(),
                               stdout_sha256=hashlib.sha256(stdout.read_bytes()).hexdigest(),
-                              input_sha256=saved["artifacts"]["review-input.json"])
+                              input_sha256=hashlib.sha256(materials.encode()).hexdigest())
             return result
 
         return self._review_state(run_id, self._once(run_id, "review", perform))
 
     @staticmethod
-    def _review_state(run_id: str, result: dict) -> FixState:
-        return {"run_id": run_id, "status": result["status"], "review_ref": result["review_ref"],
-                "error": result["error"]}
+    def _review_state(run_id: str, result: Document) -> FixState:
+        return _STATE.validate_python({"run_id": run_id, "status": result["status"],
+                                       "review_ref": result["review_ref"], "error": result["error"]}, strict=True)

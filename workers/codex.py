@@ -9,7 +9,6 @@ from ._process import CommandOutput, capture_command
 from .reply import WorkerReply, review_prompt
 from .result_parser import CodexTurn, parse_codex_turn
 
-
 CaptureStatus = Literal["pending_verification", "process_failed", "empty_output"]
 
 

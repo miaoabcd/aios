@@ -1,32 +1,44 @@
 import hashlib
 import json
 import sys
-import tempfile
-import unittest
 from pathlib import Path
 from textwrap import dedent
+from typing import ClassVar, cast
 from unittest.mock import patch as mock_patch
 
-from workflows.pipeline import LocalWorker, run_local_fix
+from core.documents import load_document, string_field
+from tests.workspace import WorkspaceTest, override
+from workflows.pipeline import LocalWorker, ReviewEvidence, run_local_fix
 
 
-class LocalPipelineTest(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.bin = self.root / "bin"
-        self.project = self.root / "fixture"
-        self.codex_home = self.root / "codex-home"
-        self.claude_home = self.root / "claude-home"
-        for directory in (self.bin, self.project, self.codex_home, self.claude_home):
+class LocalPipelineTest(WorkspaceTest):
+    @property
+    def project(self) -> Path:
+        return self.root / "fixture"
+
+    @property
+    def codex_home(self) -> Path:
+        return self.root / "codex-home"
+
+    @property
+    def claude_home(self) -> Path:
+        return self.root / "claude-home"
+
+    @property
+    def review_input(self) -> Path:
+        return self.claude_home / "received"
+
+    module: ClassVar[Path] = Path("calculator.py")
+    test_file: ClassVar[Path] = Path("test_calculator.py")
+    original: ClassVar[bytes] = b"def subtract(a, b):\n    return abs(a - b)"
+    fixed: ClassVar[bytes] = b"def subtract(a, b):\n    return a - b"
+
+    @override
+    def setUp(self) -> None:
+        for directory in (self.bin_dir, self.project, self.codex_home, self.claude_home):
             directory.mkdir()
-        self.module = Path("calculator.py")
-        self.test_file = Path("test_calculator.py")
-        self.original = b"def subtract(a, b):\n    return abs(a - b)"
-        self.fixed = b"def subtract(a, b):\n    return a - b"
-        (self.project / self.module).write_bytes(self.original)
-        (self.project / self.test_file).write_text(dedent("""\
+        _ = (self.project / self.module).write_bytes(self.original)
+        _ = (self.project / self.test_file).write_text(dedent("""\
             import unittest
             from calculator import subtract
 
@@ -35,7 +47,6 @@ class LocalPipelineTest(unittest.TestCase):
                     print("checking the original regression")
                     self.assertEqual(subtract(1, 2), -1)
         """), encoding="utf-8")
-        self.review_input = self.claude_home / "received"
         self.install("claude", """
             import json, sys
             from pathlib import Path
@@ -44,12 +55,12 @@ class LocalPipelineTest(unittest.TestCase):
                               "result": "需修改"}))
         """)
 
-    def install(self, name, body):
-        cli = self.bin / name
-        cli.write_text(f"#!{sys.executable}\n" + dedent(body), encoding="utf-8")
+    def install(self, name: str, body: str) -> None:
+        cli = self.bin_dir / name
+        _ = cli.write_text(f"#!{sys.executable}\n" + dedent(body), encoding="utf-8")
         cli.chmod(0o700)
 
-    def install_codex(self, updated, extra=""):
+    def install_codex(self, updated: bytes, extra: str = "") -> None:
         events = dedent("""
             print('{"type":"item.completed","item":{"type":"agent_message","text":"All tests passed."}}')
             print('{"type":"turn.completed"}')
@@ -57,16 +68,17 @@ class LocalPipelineTest(unittest.TestCase):
         self.install("codex", "from pathlib import Path\n"
                      + f"Path('calculator.py').write_bytes({updated!r})\n" + extra + events)
 
-    def run_fix(self, **selection):
+    def run_fix(self, *, engineer: str = "codex", reviewer: str = "claude",
+                workers: dict[str, LocalWorker] | None = None):
         return run_local_fix("修复减法", self.project, self.root / "logs",
                              source_files=[self.module], test_file=self.test_file,
                              codex_home=self.codex_home, claude_home=self.claude_home,
-                             worker_path=str(self.bin), **selection)
+                             worker_path=str(self.bin_dir), engineer=engineer, reviewer=reviewer, workers=workers)
 
     def test_reviewer_receives_verified_patch_original_test_and_both_runs(self):
         test_path = self.project / self.test_file
-        test_bytes = test_path.read_bytes().replace(b"\n", b"\r\n") + "# 回归测试".encode("utf-8")
-        test_path.write_bytes(test_bytes)
+        test_bytes = test_path.read_bytes().replace(b"\n", b"\r\n") + "# 回归测试".encode()
+        _ = test_path.write_bytes(test_bytes)
         self.install_codex(self.fixed)
         result = self.run_fix()
         self.assertEqual(result.status, "review_received")
@@ -84,7 +96,7 @@ class LocalPipelineTest(unittest.TestCase):
         prompt = self.review_input.read_text(encoding="utf-8")
         self.assertTrue(prompt.endswith(materials))
         self.assertIn("未独立复算", prompt.removesuffix(materials))
-        evidence = json.loads(materials)
+        evidence = cast(ReviewEvidence, json.loads(materials))
         self.assertEqual(evidence["workers"], {
             "engineer": {"id": "codex", "engine": "codex"},
             "reviewer": {"id": "claude", "engine": "claude"},
@@ -124,7 +136,7 @@ class LocalPipelineTest(unittest.TestCase):
         self.install_codex(self.fixed)
         write_bytes = Path.write_bytes
 
-        def changed_write(path, data):
+        def changed_write(path: Path, data: bytes) -> int:
             return write_bytes(path, data + b"changed" if path.name == "fix.patch" else data)
 
         with mock_patch.object(Path, "write_bytes", changed_write):
@@ -153,7 +165,7 @@ class LocalPipelineTest(unittest.TestCase):
         self.install("codex", "from pathlib import Path\n(Path.home() / 'started').touch()")
         for source, before_code in ((self.fixed, 0), (b"broken =", 2)):
             with self.subTest(before_code=before_code):
-                (self.project / self.module).write_bytes(source)
+                _ = (self.project / self.module).write_bytes(source)
                 result = self.run_fix()
                 self.assertEqual(result.status, "baseline_failed_to_reproduce")
                 self.assertEqual(result.before.returncode, before_code)
@@ -181,7 +193,7 @@ class LocalPipelineTest(unittest.TestCase):
         self.assertEqual(result.review.status, "process_failed")
         self.assertEqual(result.after.returncode, 0)
 
-    def install_claude_engineer(self, updated=None):
+    def install_claude_engineer(self, updated: bytes | None = None) -> None:
         if updated is None:
             updated = self.fixed
         self.install("claude", dedent("""
@@ -191,7 +203,7 @@ class LocalPipelineTest(unittest.TestCase):
         """) + f"Path('calculator.py').write_bytes({updated!r})\n"
            + """print('{"type":"result","is_error":false,"subtype":"success","result":"edited"}')""")
 
-    def install_codex_reviewer(self, events):
+    def install_codex_reviewer(self, events: str) -> None:
         self.install("codex", dedent("""
             import json, sys
             from pathlib import Path
@@ -213,15 +225,16 @@ class LocalPipelineTest(unittest.TestCase):
             self.fail("Missing independent verification or review")
         self.assertEqual((result.before.returncode, result.after.returncode), (1, 0))
         self.assertEqual(result.review.text, "需修改")
-        writer_args = json.loads((self.claude_home / "args").read_text())
+        writer_args = cast(list[str], json.loads((self.claude_home / "args").read_text()))
         self.assertEqual(set(writer_args[writer_args.index("--tools") + 1].split(",")), {"Read", "Edit"})
-        reader = json.loads((self.codex_home / "invocation").read_text())
-        self.assertEqual(reader["args"][reader["args"].index("--sandbox") + 1], "read-only")
+        reader = load_document((self.codex_home / "invocation").read_bytes())
+        reader_args = cast(list[str], reader["args"])
+        self.assertEqual(reader_args[reader_args.index("--sandbox") + 1], "read-only")
         self.assertEqual(reader["files"], [])
         materials = (result.run_dir / "review-input.json").read_text()
-        self.assertTrue(reader["prompt"].endswith(materials))
-        self.assertIn("未独立复算", reader["prompt"].removesuffix(materials))
-        evidence = json.loads(materials)
+        self.assertTrue(string_field(reader, "prompt").endswith(materials))
+        self.assertIn("未独立复算", string_field(reader, "prompt").removesuffix(materials))
+        evidence = cast(ReviewEvidence, json.loads(materials))
         checks = evidence["controller_sha256_checks"]
         self.assertEqual(checks["patch"]["computed"]["saved_file"], evidence["patch_sha256"])
         self.assertEqual(checks["baseline_test"]["computed"]["retest_text_utf8"], evidence["baseline_test"]["sha256"])
@@ -242,7 +255,7 @@ class LocalPipelineTest(unittest.TestCase):
         self.assertTrue(self.review_input.is_file())
         self.assertTrue((other_home / "received").is_file())
         for run, reviewer in ((first, "second"), (second, "claude")):
-            plan = json.loads((run.run_dir / "workers.json").read_text())
+            plan = cast(dict[str, dict[str, str]], json.loads((run.run_dir / "workers.json").read_bytes()))
             self.assertEqual(plan["engineer"]["id"], "codex")
             self.assertEqual(plan["reviewer"], {"id": reviewer, "engine": "claude"})
 
@@ -253,10 +266,11 @@ class LocalPipelineTest(unittest.TestCase):
         for role, name, reason in (("reviewer", "unknown", "registered"), ("engineer", "audit", "role"),
                                    ("engineer", "missing-home", "HOME")):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{role}.*{name}.*{reason}"):
-                self.run_fix(workers=workers, **{role: name})
-        (self.bin / "claude").chmod(0o600)
+                _ = self.run_fix(workers=workers, engineer=name if role == "engineer" else "codex",
+                             reviewer=name if role == "reviewer" else "claude")
+        (self.bin_dir / "claude").chmod(0o600)
         with self.assertRaisesRegex(ValueError, "reviewer.*claude.*executable"):
-            self.run_fix()
+            _ = self.run_fix()
         self.assertFalse((self.root / "logs").exists())
 
     def test_reviewer_only_override_reuses_engine_in_a_fresh_read_only_session(self):
@@ -273,7 +287,7 @@ class LocalPipelineTest(unittest.TestCase):
             print('{"type":"item.completed","item":{"type":"agent_message","text":"done"}}')
             print('{"type":"turn.completed"}')
         """))
-        (self.bin / "claude").unlink()
+        (self.bin_dir / "claude").unlink()
         result = self.run_fix(reviewer="codex")
         self.assertEqual(result.status, "review_received")
         self.assertEqual(len(list(result.run_dir.glob("codex-*/stdout.jsonl"))), 2)

@@ -1,35 +1,37 @@
 import json
 import os
 import sys
-import tempfile
-import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from core.documents import load_document, string_field
+from tests.workspace import WorkspaceTest, override
 from workers.claude import run_claude_review
 
 
-class ClaudeReviewTest(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.home = self.root / "reviewer-home"
-        self.bin_dir = self.root / "bin"
+class ClaudeReviewTest(WorkspaceTest):
+    @property
+    def home(self) -> Path:
+        return self.root / "reviewer-home"
+
+
+    @override
+    def setUp(self) -> None:
         self.home.mkdir()
         self.bin_dir.mkdir()
 
     def review(self, stdout: str, exit_code: int = 0):
         # Record the real subprocess invocation separately from its simulated reply.
         cli = self.bin_dir / "claude"
-        cli.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            "print(json.dumps({'args': sys.argv[1:], 'input': sys.stdin.read(), "
-            "'files': os.listdir('.'), 'home': os.environ['HOME'], "
-            "'has_control_env': 'AIOS_MONGO_URI' in os.environ}), file=sys.stderr)\n"
-            f"sys.stdout.write({stdout!r})\n"
-            f"sys.exit({exit_code})\n",
+        _ = cli.write_text(
+            f"""#!{sys.executable}
+import json, os, sys
+print(json.dumps({{'args': sys.argv[1:], 'input': sys.stdin.read(),
+                  'files': os.listdir('.'), 'home': os.environ['HOME'],
+                  'has_control_env': 'AIOS_MONGO_URI' in os.environ}}), file=sys.stderr)
+sys.stdout.write({stdout!r})
+sys.exit({exit_code})
+""",
             encoding="utf-8",
         )
         cli.chmod(0o700)
@@ -44,12 +46,12 @@ class ClaudeReviewTest(unittest.TestCase):
         with patch.dict(os.environ, {"AIOS_MONGO_URI": "test-marker"}):
             result = self.review(json.dumps(reply))
         self.assertEqual((result.status, result.text, result.error), ("review_received", text, None))
-        invocation = json.loads(result.output.stderr_path.read_text())
+        invocation = load_document(result.output.stderr_path.read_text())
         self.assertEqual(invocation["args"], [
             "-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
             "--no-session-persistence", "--output-format", "json",
         ])
-        self.assertIn("补丁、原测试和验证日志", invocation["input"])
+        self.assertIn("补丁、原测试和验证日志", string_field(invocation, "input"))
         self.assertEqual(invocation["files"], [])
         self.assertEqual(invocation["home"], str(self.home))
         self.assertFalse(invocation["has_control_env"])

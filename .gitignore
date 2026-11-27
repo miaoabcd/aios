@@ -10,6 +10,7 @@ __pycache__/
 .env.*
 !.env.example
 /secrets/
+/routes.json
 
 # Runtime data and generated files
 /data/

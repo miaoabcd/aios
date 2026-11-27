@@ -81,6 +81,51 @@ uv pip install --python .venv/bin/python -r requirements-gateway.lock
 
 安装上面的两个依赖锁文件后，运行 `.venv/bin/python -B -m unittest -v tests.mongo_submission tests.mongo_recovery`，可在临时认证数据库中复验并发去重、角色校验，以及受理后单独执行的流程。
 
+**用模拟 Telegram 私聊提交任务。** 本地入口从标准输入读取一条 Bot API Update。仅接收已配置用户在本人私聊中发送的 `/fix 任务说明`。管理员给每个数字用户 ID 绑定一个项目。接真实 Bot 时，Update 必须来自已验证的 Telegram 传输。消息 ID 在聊天内唯一，入口用本地 Bot ID、聊天 ID 和消息 ID 组成请求标识。[Telegram 消息字段](https://core.telegram.org/bots/api#message)
+
+在控制层准备 `routes.json`。以下 ID 用于模拟，路径与前面的测试项目配置一致。
+
+```json
+{
+  "bot_id": 9001,
+  "users": {
+    "101": {
+      "project_id": "project-001", "project": "/srv/aios/subtraction",
+      "source_files": ["calculator.py"], "test_file": "test_calculator.py",
+      "worker_path": "/srv/aios/worker-bin", "artifact_root": "/srv/aios/results"
+    }
+  }
+}
+```
+
+在已设置 `AIOS_MONGO_URI` 的终端输入这条模拟消息。
+
+```bash
+.venv/bin/python -B -m tools.telegram_ingress --routes routes.json <<'JSON'
+{"update_id":20,"message":{"message_id":7,"from":{"id":101,"is_bot":false},"chat":{"type":"private","id":101},"text":"/fix 修复负数减法"}}
+JSON
+```
+
+`received` 表示 MongoDB 已保存请求。控制层将回执中的 `objective` 交给 Hermes，并用 `--telegram-request tg-9001-101-7` 代替原来的 `--request-context` 启动该请求的 MCP 会话。Hermes 调用 `submit_plan` 成功后，计划状态为 `accepted`，两份回执中的 `run_id` 相同。并发投递或重启后重投同一消息、提交同一计划，都会沿用原回执。同一消息的任务说明或项目绑定发生变化时，入口拒绝重投。可用以下命令复验入站和任务受理的完整链路。
+
+```bash
+.venv/bin/python -B -m unittest -v tests.mongo_submission.SubmissionTests.test_telegram_redelivery_through_ingress_and_mcp tests.mongo_submission.SubmissionTests.test_telegram_rejects_unauthorized_input_and_conflicting_replays
+```
+
+**模拟 Telegram 回复。** 控制层使用同一份管理员路由配置和入站回执的 `request_id` 生成一次回复。下面的命令把模拟发送端收到的一条消息写到标准输出，可以使用 MongoDB 只读账号，无需 Bot Token。
+
+```bash
+.venv/bin/python -B -m tools.telegram_reply --routes routes.json --request tg-9001-101-7
+```
+
+回复目标由原私聊和消息 ID 决定。计划受理前显示“已收到任务请求”，之后按 MongoDB 的执行记录显示固定状态。收到审核意见后，控制层重新校验本次成果，将补丁全文、SHA-256、原测试文件及前后退出码、审核者和意见正文放在一份 UTF-8 附件 `result.json` 中。审核者要求修改时，附件保留其原文。模拟发送记录的 `document.content` 是完整附件内容。[Telegram 文本消息](https://core.telegram.org/bots/api#sendmessage) · [Telegram 文件消息](https://core.telegram.org/bots/api#senddocument)
+
+每次运行都会重新读取状态和核验证据。成果被更改时只生成“已暂缓交付”的状态消息。请求不存在、Bot 不匹配或管理员已变更绑定时，命令返回非零，标准输出为空。
+
+```bash
+.venv/bin/python -B -m unittest -v tests.mongo_submission.SubmissionTests.test_simulated_sender_only_replies_to_the_bound_private_message tests.mongo_recovery.MongoRecoveryTests.test_telegram_reply_delivers_only_the_verified_result
+```
+
 **完成标志**是从 Telegram 提交一次请求，中途重启一次，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
 
 ## 按需启用

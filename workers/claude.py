@@ -1,13 +1,13 @@
 """Run Claude Code edits and tool-free reviews inside configured Linux runtimes."""
 
-import json
 import tempfile
 from pathlib import Path
 from typing import Literal
 
+from core.documents import is_document, load_json
+
 from ._process import CommandOutput, capture_command
 from .reply import WorkerReply, review_prompt
-
 
 ClaudeReview = WorkerReply
 
@@ -26,11 +26,11 @@ def _parse_claude_reply(
     if not raw.strip():
         return WorkerReply(output, "empty_reply", error="Claude produced no output")
     try:
-        reply = json.loads(raw.decode("utf-8"))
+        reply = load_json(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         return WorkerReply(output, "invalid_output", error="Invalid UTF-8 or JSON in Claude output")
 
-    if not isinstance(reply, dict) or reply.get("type") != "result":
+    if not is_document(reply) or reply.get("type") != "result":
         return WorkerReply(output, "invalid_output", error="Expected a Claude result envelope")
     subtype = reply.get("subtype")
     is_error = reply.get("is_error")

@@ -4,11 +4,11 @@ import unittest
 from workers.result_parser import parse_codex_turn
 
 
-def jsonl(*events):
+def jsonl(*events: object) -> list[bytes]:
     return [json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n" for event in events]
 
 
-def message(text):
+def message(text: object) -> dict[str, object]:
     return {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
 
 
@@ -61,7 +61,8 @@ class CodexTurnTest(unittest.TestCase):
                 self.assertIn("line 3", turn.error)
 
     def test_valid_json_with_invalid_message_shape(self):
-        for event in ({"type": "item.completed", "item": []}, message({"text": "nested"})):
+        invalid: list[dict[str, object]] = [{"type": "item.completed", "item": []}, message({"text": "nested"})]
+        for event in invalid:
             with self.subTest(event=event):
                 turn = parse_codex_turn(jsonl(event, {"type": "turn.completed"}), returncode=0)
                 self.assertEqual((turn.status, turn.final_message), ("invalid_output", None))

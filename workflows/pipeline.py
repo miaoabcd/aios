@@ -13,13 +13,50 @@ from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
+try:
+    from typing_extensions import TypedDict
+except ImportError:  # The standalone worker pipeline also runs with the Python 3.10 standard library.
+    from typing import TypedDict
+
 from workers._process import CommandOutput, capture_command
 from workers.claude import run_claude, run_claude_review
 from workers.codex import run_codex, run_codex_review
 from workers.reply import WorkerReply
 
-
 Role = Literal["engineer", "reviewer"]
+
+
+class TestRecord(TypedDict):
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+class HashCheck(TypedDict):
+    declared: str
+    computed: dict[str, str]
+    matched: bool
+
+
+class WorkerAssignment(TypedDict):
+    id: str
+    engine: str
+
+
+class ReviewInput(TypedDict):
+    workers: dict[str, WorkerAssignment]
+    task: str
+    patch: str
+    patch_sha256: str
+    baseline_test: dict[str, str]
+    test_file: str
+    files: dict[str, str]
+    before: TestRecord
+    after: TestRecord
+
+
+class ReviewEvidence(ReviewInput):
+    controller_sha256_checks: dict[str, HashCheck]
 
 
 @dataclass(frozen=True)
@@ -31,7 +68,7 @@ class LocalWorker:
     roles: frozenset[Role]
 
 
-def _select_worker(
+def select_worker(
     role: Role, name: str, registry: Mapping[str, LocalWorker], worker_path: str,
 ) -> LocalWorker:
     worker = registry.get(name)
@@ -67,10 +104,10 @@ def _write_files(directory: Path, files: dict[Path, bytes]) -> None:
     for name, contents in files.items():
         target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(contents)
+        _ = target.write_bytes(contents)
 
 
-def _read_file(directory: Path, name: Path) -> bytes:
+def read_regular_file(directory: Path, name: Path) -> bytes:
     path = directory / name
     if path.resolve(strict=True) != path or not path.is_file():
         raise ValueError(f"Expected a regular file at {name}")
@@ -109,13 +146,13 @@ def _run_tests(files: dict[Path, bytes], test_file: Path, run_dir: Path,
         return output, completed
 
 
-def _test_record(output: CommandOutput) -> dict:
+def _test_record(output: CommandOutput) -> TestRecord:
     return {"exit_code": output.returncode,
             "stdout": output.stdout_path.read_text(encoding="utf-8", errors="replace"),
             "stderr": output.stderr_path.read_text(encoding="utf-8", errors="replace")}
 
 
-def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> dict:
+def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> HashCheck:
     computed = {}
     for source, data in sources.items():
         digest = hashlib.sha256(data).hexdigest()
@@ -125,7 +162,7 @@ def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> dict:
     return {"declared": declared, "computed": computed, "matched": True}
 
 
-def _request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
+def request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
                     timeout: float) -> WorkerReply:
     run_review = run_claude_review if reader.engine == "claude" else run_codex_review
     return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout)
@@ -152,12 +189,12 @@ def run_local_fix(
     registry = dict(workers or {})
     roles: frozenset[Role] = frozenset({"engineer", "reviewer"})
     if codex_home is not None:
-        registry.setdefault("codex", LocalWorker("codex", codex_home, roles))
+        _ = registry.setdefault("codex", LocalWorker("codex", codex_home, roles))
     if claude_home is not None:
-        registry.setdefault("claude", LocalWorker("claude", claude_home, roles))
-    writer = _select_worker("engineer", engineer, registry, worker_path)
-    reader = _select_worker("reviewer", reviewer, registry, worker_path)
-    assignments = {"engineer": {"id": engineer, "engine": writer.engine},
+        _ = registry.setdefault("claude", LocalWorker("claude", claude_home, roles))
+    writer = select_worker("engineer", engineer, registry, worker_path)
+    reader = select_worker("reviewer", reviewer, registry, worker_path)
+    assignments: dict[str, WorkerAssignment] = {"engineer": {"id": engineer, "engine": writer.engine},
                    "reviewer": {"id": reviewer, "engine": reader.engine}}
     project = project.resolve(strict=True)
     names = [*source_files, test_file]
@@ -165,13 +202,13 @@ def run_local_fix(
         raise ValueError("Provide distinct source files and one original test")
     if any(name.is_absolute() or ".." in name.parts for name in names):
         raise ValueError("File names must be relative to the project")
-    original = {name: _read_file(project, name) for name in names}
+    original = {name: read_regular_file(project, name) for name in names}
     baseline_test = original[test_file]
     for contents in original.values():
-        contents.decode("utf-8")
+        _ = contents.decode("utf-8")
     log_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="local-fix-", dir=log_root.resolve()))
-    (run_dir / "workers.json").write_text(json.dumps(assignments, ensure_ascii=False, indent=2),
+    _ = (run_dir / "workers.json").write_text(json.dumps(assignments, ensure_ascii=False, indent=2),
                                          encoding="utf-8")
     before, completed = _run_tests(original, test_file, run_dir, timeout)
     if not completed or before.returncode != 1:
@@ -192,11 +229,11 @@ def run_local_fix(
         if turn.status != "completed":
             return LocalFixResult("implementation_failed", run_dir, before, error=turn.error)
         try:
-            candidate = {name: _read_file(workspace, name) for name in names}
+            candidate = {name: read_regular_file(workspace, name) for name in names}
             if candidate[test_file] != baseline_test:
                 raise ValueError(f"The original test was changed: {test_file}")
             for contents in candidate.values():
-                contents.decode("utf-8")
+                _ = contents.decode("utf-8")
         except (OSError, ValueError, RuntimeError) as exc:
             return LocalFixResult("implementation_failed", run_dir, before, error=str(exc))
 
@@ -204,13 +241,14 @@ def run_local_fix(
     if not patch:
         return LocalFixResult("implementation_failed", run_dir, before, error="No source changes")
     patch_path = run_dir / "fix.patch"
-    patch_path.write_bytes(patch)
+    _ = patch_path.write_bytes(patch)
     after, completed = _run_tests(candidate, test_file, run_dir, timeout)
     if not completed or after.returncode != 0:
         return LocalFixResult("tests_failed", run_dir, before, patch_path, after,
                               error=f"No confirmed passing result from the original test (exit {after.returncode})")
 
-    evidence: dict = {
+    evidence: ReviewEvidence = {
+        "controller_sha256_checks": {},
         "workers": assignments,
         "task": prompt, "patch": patch.decode(), "patch_sha256": hashlib.sha256(patch).hexdigest(),
         "baseline_test": {"content": baseline_test.decode("utf-8"),
@@ -221,7 +259,7 @@ def run_local_fix(
     try:
         evidence["controller_sha256_checks"] = {
             "patch": _checked_sha256(
-                "patch", evidence["patch_sha256"], saved_file=_read_file(run_dir, Path("fix.patch")),
+                "patch", evidence["patch_sha256"], saved_file=read_regular_file(run_dir, Path("fix.patch")),
                 review_text_utf8=evidence["patch"].encode("utf-8"),
             ),
             "baseline_test": _checked_sha256(
@@ -233,9 +271,9 @@ def run_local_fix(
     except (OSError, ValueError, RuntimeError) as exc:
         return LocalFixResult("verification_failed", run_dir, before, patch_path, after, error=str(exc))
     materials = json.dumps(evidence, ensure_ascii=False, indent=2)
-    (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
+    _ = (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
     if defer_review:
         return LocalFixResult("ready_for_review", run_dir, before, patch_path, after)
-    review = _request_review(reader, materials, run_dir, worker_path, timeout)
+    review = request_review(reader, materials, run_dir, worker_path, timeout)
     status = "review_received" if review.status == "review_received" else "review_failed"
     return LocalFixResult(status, run_dir, before, patch_path, after, review, review.error)

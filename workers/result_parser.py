@@ -1,9 +1,10 @@
 """Read the event stream from a single non-interactive Codex turn."""
 
-import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
+
+from core.documents import is_document, load_json
 
 
 @dataclass(frozen=True)
@@ -23,15 +24,17 @@ def parse_codex_turn(lines: Iterable[bytes], *, returncode: int) -> CodexTurn:
         if not raw.strip():
             continue
         try:
-            event = json.loads(raw.decode("utf-8"))
+            event = load_json(raw.decode("utf-8"))
         except (ValueError, RecursionError):
             return CodexTurn("invalid_output", error=f"Invalid UTF-8 or JSON at line {number}")
-        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        if not is_document(event):
             return CodexTurn("invalid_output", error=f"Missing event type at line {number}")
-        kind = event["type"]
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            return CodexTurn("invalid_output", error=f"Missing event type at line {number}")
         if kind in ("turn.failed", "error"):
             detail = event if kind == "error" else event.get("error")
-            reason = detail.get("message") if isinstance(detail, dict) else None
+            reason = detail.get("message") if is_document(detail) else None
             return CodexTurn("model_error", error=reason if isinstance(reason, str) else kind)
         if completed:
             return CodexTurn("invalid_output", error=f"Event after turn.completed at line {number}")
@@ -41,7 +44,7 @@ def parse_codex_turn(lines: Iterable[bytes], *, returncode: int) -> CodexTurn:
             last_message = None
         elif kind == "item.completed":
             item = event.get("item")
-            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+            if not is_document(item) or not isinstance(item.get("type"), str):
                 return CodexTurn("invalid_output", error=f"Invalid completed item at line {number}")
             if item["type"] == "agent_message":
                 last_message = item.get("text")

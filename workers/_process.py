@@ -51,7 +51,7 @@ def capture_command(
         ) as process,
     ):
         try:
-            process.communicate(prompt.encode("utf-8"), timeout=timeout)
+            _ = process.communicate(prompt.encode("utf-8"), timeout=timeout)
         except BaseException:
             # The CLI can start tools of its own. Stop its process group too.
             with suppress(ProcessLookupError):

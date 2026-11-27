@@ -2,73 +2,240 @@
 
 import asyncio
 import json
+import subprocess
 import sys
-import tempfile
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import quote
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from core.documents import Document, document, load_document, string_field
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
+from tests.workspace import override
+from tools.telegram_ingress import TelegramRoutes, receive_update
 from workflows.mongo_recovery import MongoFixWorkflow, RecoveryError
 from workflows.pipeline import LocalWorker
 from workflows.plans import LocalPlanSubmission, RequestContext
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class _PlanInput(TypedDict):
+    project_id: str
+    objective: str
+    tasks: list[Document]
+
+
+def example_plan() -> _PlanInput:
+    return {"project_id": "sample", "objective": "Fix signed subtraction", "tasks": [
+        {"id": "fix", "role": "engineer", "objective": "Preserve the test", "depends_on": []},
+        {"id": "check", "role": "reviewer", "objective": "Inspect the patch", "depends_on": ["fix"]},
+    ]}
+
+
 class SubmissionTests(AuthenticatedMongoTestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+    @override
+    def setUp(self) -> None:
         for name in ("codex", "claude"):
             executable = self.root / name
-            executable.write_text("#!/bin/sh\ntouch " + str(self.root / "started") + "\n")
+            _ = executable.write_text("#!/bin/sh\ntouch " + str(self.root / "started") + "\n")
             executable.chmod(0o700)
-        self.binding = {"request_id": self._testMethodName, "principal_id": "local", "project_id": "sample",
-                        "project": str(self.root), "source_files": ["calculator.py"],
-                        "test_file": "test_calculator.py", "worker_path": str(self.root)}
-        self.context = self.root / "context.json"
-        self.context.write_text(json.dumps(self.binding))
-        self.plan = {"project_id": "sample", "objective": "Fix signed subtraction", "tasks": [
-            {"id": "fix", "role": "engineer", "objective": "Preserve the test", "depends_on": []},
-            {"id": "check", "role": "reviewer", "objective": "Inspect the patch", "depends_on": ["fix"]},
-        ]}
-        self.db = self.mongo[DB]
+        _ = self.context.write_text(json.dumps(self.binding))
 
-    @asynccontextmanager
-    async def gateway(self, *, read_only=False):
+    @property
+    def binding(self) -> Document:
+        return {"request_id": self._testMethodName, "principal_id": "local", "project_id": "sample",
+                "project": str(self.root), "source_files": ["calculator.py"],
+                "test_file": "test_calculator.py", "worker_path": str(self.root)}
+
+    @property
+    def context(self) -> Path:
+        return self.root / "context.json"
+
+    def mongo_uri(self, read_only: bool = False) -> str:
         host = self.uri.removeprefix("mongodb://")
         username, password = ("reader", self.reader_password) if read_only else ("controller", self.password)
-        uri = f"mongodb://{username}:{quote(password, safe='')}@{host}{DB}?authSource={DB}"
-        params = StdioServerParameters(command=sys.executable, cwd=ROOT, env={"AIOS_MONGO_URI": uri}, args=[
+        return f"mongodb://{username}:{quote(password, safe='')}@{host}{DB}?authSource={DB}"
+
+    @asynccontextmanager
+    async def gateway(self, *, read_only: bool = False, telegram_request: str | None = None):
+        binding = (["--request-context", str(self.context)] if telegram_request is None
+                   else ["--telegram-request", telegram_request])
+        env = {"AIOS_MONGO_URI": self.mongo_uri(read_only)}
+        params = StdioServerParameters(command=sys.executable, cwd=ROOT, env=env, args=[
             "-B", "-m", "tools.orchestrator_mcp.server", "--config", "config/submission_tools.yaml",
-            "--request-context", str(self.context), "--codex-home", str(self.root), "--claude-home", str(self.root),
+            *binding, "--codex-home", str(self.root), "--claude-home", str(self.root),
         ])
         async with (
             stdio_client(params) as (r, w),
             ClientSession(r, w, read_timeout_seconds=timedelta(seconds=15)) as client,
         ):
-            await client.initialize()
+            _ = await client.initialize()
             yield client
 
+    def telegram_setup(self, bot_id: int) -> tuple[TelegramRoutes, Document]:
+        project = {k: v for k, v in self.binding.items() if k not in ("principal_id", "request_id")}
+        config = {"bot_id": bot_id, "users": {"101": project, "102": dict(project, project_id="another")}}
+        update: Document = {"update_id": 20, "message": {"message_id": 7, "chat": {"type": "private", "id": 101},
+                  "from": {"id": 101, "is_bot": False, "username": "display_name"},
+                  "text": "/fix 修复负数减法"}}
+        return TelegramRoutes.model_validate_json(json.dumps(config)), update
+
+    def test_telegram_redelivery_through_ingress_and_mcp(self):
+        plan = example_plan()
+        config, update = self.telegram_setup(9001)
+        routes = self.root / "routes.json"
+        _ = routes.write_text(config.model_dump_json())
+
+        def deliver(event: Document) -> Document:
+            process = subprocess.run([sys.executable, "-B", "-m", "tools.telegram_ingress", "--routes", str(routes)],
+                                     cwd=ROOT, env={"AIOS_MONGO_URI": self.mongo_uri()}, input=json.dumps(event),
+                                     text=True, capture_output=True, timeout=15, check=False)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            return load_document(process.stdout)
+
+        async def submit(event: Document) -> tuple[Document, Document]:
+            received = await asyncio.to_thread(deliver, event)
+            self.assertEqual(received["status"], "received")
+            async with self.gateway(telegram_request=string_field(received, "request_id")) as client:
+                reply = await client.call_tool("submit_plan", dict(plan, project_id=received["project_id"],
+                                                                    objective=received["objective"]))
+                self.assertFalse(reply.isError, reply.content)
+                if reply.structuredContent is None:
+                    self.fail("Missing Telegram submission receipt")
+                return received, document(reply.structuredContent)
+
+        async def scenario():
+            first, second = await asyncio.gather(submit(update), submit(update))
+            self.assertEqual(first, second)
+            self.assertEqual(await submit(dict(update, update_id=21)), first)
+            received, receipt = first
+            self.assertEqual(received["objective"], "修复负数减法")
+            self.assertEqual((receipt["request_id"], receipt["run_id"], receipt["status"]),
+                             (received["request_id"], received["run_id"], "accepted"))
+            self.assertEqual(self.db.user_requests.count_documents({"_id": received["request_id"]}), 1)
+            self.assertEqual(self.db.workflow_runs.count_documents({"request_id": received["request_id"]}), 1)
+            run = self.db.workflow_runs.find_one({"_id": received["run_id"]})
+            if run is None:
+                self.fail("Missing Telegram workflow run")
+            self.assertEqual((run["principal_id"], run["project_id"], document(run["plan"])["objective"]),
+                             ("telegram-101", "sample", received["objective"]))
+            other = deepcopy(update)
+            other_message = document(other["message"])
+            document(other_message["from"])["id"] = 102
+            document(other_message["chat"])["id"] = 102
+            other["update_id"] = 22
+            other_received, other_receipt = await submit(other)
+            self.assertEqual(other_received["project_id"], "another")
+            self.assertNotEqual(other_receipt["run_id"], receipt["run_id"])
+            async with self.gateway(telegram_request=string_field(received, "request_id")) as writer:
+                wrong = await writer.call_tool("submit_plan", dict(plan, project_id=other_received["project_id"]))
+                self.assertTrue(wrong.isError)
+                self.assertEqual(self.db.workflow_runs.count_documents({"request_id": received["request_id"]}), 1)
+            async with self.gateway(telegram_request=string_field(received, "request_id"), read_only=True) as restarted:
+                status = await restarted.call_tool("get_task_status", {})
+                self.assertFalse(status.isError, status.content)
+                self.assertEqual(status.structuredContent, {"request_id": received["request_id"],
+                                                           "run_id": receipt["run_id"], "status": "accepted"})
+                self.assertTrue((await restarted.call_tool("get_task_result", {"run_id": other_receipt["run_id"]})).isError)
+            self.assertEqual(self.db.executions.count_documents({"run_id": receipt["run_id"]}), 0)
+
+        asyncio.run(scenario())
+
+    def test_telegram_rejects_unauthorized_input_and_conflicting_replays(self):
+        config, update = self.telegram_setup(9002)
+        routes = config
+        message = document(update["message"])
+        invalid: list[Document] = [dict(update, message=dict(message, **changes)) for changes in (
+            {"from": {"id": 103, "is_bot": False, "username": "display_name"}, "chat": {"type": "private", "id": 103}},
+            {"from": {"id": 101, "is_bot": True}}, {"from": {"id": True, "is_bot": False}},
+            {"chat": {"id": 102, "type": "private"}}, {"chat": {"id": -12, "type": "group"}},
+            {"text": "/stop sample"}, {"text": "/fix  "}, {"message_id": 0}, {"sender_chat": {"id": 101}},
+        )]
+        invalid.append({"update_id": 20, "edited_message": message})
+        for event in invalid:
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                _ = receive_update(self.db, routes, event)
+        key = {"_id": "tg-9002-101-7"}
+        self.assertIsNone(self.db.user_requests.find_one(key))
+        received = receive_update(self.db, routes, update)
+        self.assertEqual(received["request_id"], key["_id"])
+        another = receive_update(self.db, routes, dict(update, update_id=21, message=dict(message, message_id=8)))
+        self.assertNotEqual(another["run_id"], received["run_id"])
+        original = self.db.user_requests.find_one(key)
+        with self.assertRaisesRegex(ValueError, "different binding or objective"):
+            _ = receive_update(self.db, routes, dict(update, message=dict(message, text="/fix another objective")))
+        config.users["101"].project_id = "reassigned"
+        with self.assertRaisesRegex(ValueError, "different binding or objective"):
+            _ = receive_update(self.db, config, update)
+        self.assertEqual(self.db.user_requests.find_one(key), original)
+        self.assertEqual(self.db.workflow_runs.count_documents({"request_id": received["request_id"]}), 0)
+
+    def test_simulated_sender_only_replies_to_the_bound_private_message(self):
+        config, update = self.telegram_setup(9037)
+        received = receive_update(self.db, config, update)
+        request = received["request_id"]
+        run_id = received["run_id"]
+        routes_file = self.root / "routes.json"
+
+        def simulate(request_id: str) -> subprocess.CompletedProcess[str]:
+            _ = routes_file.write_text(config.model_dump_json())
+            return subprocess.run([sys.executable, "-B", "-m", "tools.telegram_reply", "--routes", str(routes_file),
+                                   "--request", request_id], cwd=ROOT, env={"AIOS_MONGO_URI": self.mongo_uri(True)},
+                                  capture_output=True, text=True, timeout=15, check=False)
+
+        def expect_status(text: str) -> None:
+            process = simulate(request)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(load_document(process.stdout), {"chat_id": 101, "reply_parameters": {"message_id": 7},
+                             "method": "sendMessage", "text": f"{text}\n任务 {run_id}"})
+
+        expect_status("已收到任务请求。")
+        async def admit():
+            async with self.gateway(telegram_request=request) as gateway:
+                self.assertFalse((await gateway.call_tool("submit_plan", dict(example_plan()))).isError)
+        asyncio.run(admit())
+        expect_status("计划已受理。")
+        key = {"_id": f"{run_id}/prepare"}
+        _ = self.db.executions.insert_one({**key, "run_id": run_id, "stage": "prepare", "state": "started"})
+        expect_status("控制层已领取实现与验证任务。")
+        _ = self.db.executions.update_one(key, {"$set": {"state": "finished", "result": {
+            "status": "implementation_failed", "error": "private worker log", "patch": "unverified content"}}})
+        expect_status("实现阶段失败。")
+        self.assertFalse((self.root / "started").exists())
+
+        for invalid in (run_id, "tg-9037-102-7", "tg-9037-101-8"):
+            with self.subTest(request_id=invalid):
+                denied = simulate(invalid)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(denied.stdout, "")
+        config.bot_id += 1
+        denied = simulate(request)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(denied.stdout, "")
+        config.bot_id -= 1
+        config.users["101"].project_id = "reassigned"
+        denied = simulate(request)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(denied.stdout, "")
+
     def test_concurrent_swapped_submission_and_restart(self):
-        self.plan["tasks"][0]["worker_id"] = "claude"
-        self.plan["tasks"][1]["engine"] = "codex"
+        plan = example_plan()
+        plan["tasks"][0]["worker_id"] = "claude"
+        plan["tasks"][1]["engine"] = "codex"
 
         async def scenario():
             async with self.gateway() as first, self.gateway() as second:
                 tools = await first.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"list_agents", "submit_plan", "get_task_status", "get_task_result"})
-                a, b = await asyncio.gather(first.call_tool("submit_plan", self.plan),
-                                            second.call_tool("submit_plan", self.plan))
+                a, b = await asyncio.gather(first.call_tool("submit_plan", dict(plan)),
+                                            second.call_tool("submit_plan", dict(plan)))
                 self.assertFalse(a.isError, a.content)
                 self.assertFalse(b.isError, b.content)
                 self.assertEqual(a.structuredContent, b.structuredContent)
@@ -88,10 +255,10 @@ class SubmissionTests(AuthenticatedMongoTestCase):
             self.assertEqual(run["submission"], receipt)
             (self.root / "codex").unlink()
             async with self.gateway() as restarted:
-                replay = await restarted.call_tool("submit_plan", self.plan)
+                replay = await restarted.call_tool("submit_plan", dict(plan))
                 self.assertFalse(replay.isError, replay.content)
                 self.assertEqual(replay.structuredContent, receipt)
-                conflict = await restarted.call_tool("submit_plan", dict(self.plan, objective="Different"))
+                conflict = await restarted.call_tool("submit_plan", dict(plan, objective="Different"))
                 self.assertTrue(conflict.isError)
             self.assertEqual(self.db.workflow_runs.find_one({"_id": run["_id"]}), run)
             self.assertEqual(self.db.workflow_runs.count_documents({"request_id": receipt["request_id"]}), 1)
@@ -101,16 +268,17 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         asyncio.run(scenario())
 
     def test_status_reports_only_durable_progress_and_has_no_side_effects(self):
+        plan = example_plan()
         async def scenario():
             async with self.gateway(read_only=True) as client, self.gateway() as writer:
                 self.assertTrue((await client.call_tool("get_task_status", {})).isError)
-                submitted = await writer.call_tool("submit_plan", self.plan)
+                submitted = await writer.call_tool("submit_plan", dict(plan))
                 if submitted.structuredContent is None:
                     self.fail("Missing submission")
-                run_id = submitted.structuredContent["run_id"]
+                run_id = string_field(document(submitted.structuredContent), "run_id")
                 run = self.db.workflow_runs.find_one({"_id": run_id})
 
-                async def check(expected):
+                async def check(expected: str) -> None:
                     rows = list(self.db.executions.find({"run_id": run_id}).sort("_id"))
                     result = await client.call_tool("get_task_status", {"run_id": run_id})
                     self.assertFalse(result.isError, result.content)
@@ -126,11 +294,11 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                         self.assertEqual(delivery.structuredContent, result.structuredContent)
                     self.assertEqual(list(self.db.executions.find({"run_id": run_id}).sort("_id")), rows)
 
-                def record(stage, state, status=None):
-                    row = {"_id": f"{run_id}/{stage}", "run_id": run_id, "stage": stage, "state": state}
+                def record(stage: str, state: str, status: str | None = None) -> None:
+                    row: Document = {"_id": f"{run_id}/{stage}", "run_id": run_id, "stage": stage, "state": state}
                     if status is not None:
                         row["result"] = {"status": status, "error": "private worker log", "run_dir": "/private"}
-                    self.db.executions.replace_one({"_id": row["_id"]}, row, upsert=True)
+                    _ = self.db.executions.replace_one({"_id": row["_id"]}, row, upsert=True)
 
                 await check("accepted")
                 record("prepare", "started")
@@ -141,7 +309,7 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                     await check(failure)
                 record("review", "started")  # Review has no verified preparation.
                 await check("needs_reconciliation")
-                self.db.executions.delete_one({"_id": f"{run_id}/review"})
+                _ = self.db.executions.delete_one({"_id": f"{run_id}/review"})
                 record("prepare", "finished", "ready_for_review")
                 await check("ready_for_review")
                 record("review", "started")
@@ -157,12 +325,13 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         asyncio.run(scenario())
 
     def test_status_hides_other_users_projects_and_requests(self):
+        plan = example_plan()
         async def scenario():
             async with self.gateway() as client:
-                submitted = await client.call_tool("submit_plan", self.plan)
+                submitted = await client.call_tool("submit_plan", dict(plan))
                 if submitted.structuredContent is None:
                     self.fail("Missing submission")
-                own_id = submitted.structuredContent["run_id"]
+                own_id = string_field(document(submitted.structuredContent), "run_id")
                 current = await client.call_tool("get_task_status", {})
                 self.assertFalse(current.isError, current.content)
                 self.assertEqual(current.structuredContent, {"run_id": own_id, "request_id": self.binding["request_id"],
@@ -175,7 +344,7 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                 for field in ("principal_id", "project_id", "request_id"):
                     other = RequestContext.model_validate_json(json.dumps(dict(self.binding, **{field: "other"})))
                     other_id = LocalPlanSubmission(self.db, other, workers).submit(
-                        **dict(self.plan, project_id=other.project_id))["run_id"]
+                        **dict(plan, project_id=other.project_id))["run_id"]
                     for name in queries:
                         result = await client.call_tool(name, {"run_id": other_id})
                         self.assertTrue(result.isError)
@@ -183,7 +352,7 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                         self.assertIsNone(result.structuredContent)
                         spoofed = await client.call_tool(name, {field: "other"})
                         self.assertTrue(spoofed.isError)
-                self.db.workflow_runs.update_one({"_id": own_id}, {"$unset": {"principal_id": ""}})
+                _ = self.db.workflow_runs.update_one({"_id": own_id}, {"$unset": {"principal_id": ""}})
                 for name in queries:
                     unbound = await client.call_tool(name, {"run_id": own_id})
                     self.assertTrue(unbound.isError)
@@ -192,20 +361,21 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         asyncio.run(scenario())
 
     def test_defaults_and_invalid_submissions(self):
+        plan = example_plan()
         async def scenario():
             async with self.gateway() as client:
-                invalid = [dict(self.plan, **{name: "other"}) for name in
+                invalid = [dict(plan, **{name: "other"}) for name in
                            ("principal_id", "request_id", "project", "project_id", "worker_path")]
                 for update in [{"depends_on": ["missing"]}, {"role": "engineer"}, {"id": "fix"},
                                {"worker_id": "absent"}, {"worker_id": "codex", "engine": "claude"}]:
-                    wrong = deepcopy(self.plan)
-                    wrong["tasks"][1].update(update)
-                    invalid.append(wrong)
-                for plan in invalid:
-                    with self.subTest(plan=plan):
-                        self.assertTrue((await client.call_tool("submit_plan", plan)).isError)
+                    wrong = deepcopy(plan)
+                    _ = wrong["tasks"][1].update(update)
+                    invalid.append(dict(wrong))
+                for rejected in invalid:
+                    with self.subTest(plan=rejected):
+                        self.assertTrue((await client.call_tool("submit_plan", rejected)).isError)
                 self.assertEqual(self.db.workflow_runs.count_documents({"request_id": self.binding["request_id"]}), 0)
-                result = await client.call_tool("submit_plan", self.plan)
+                result = await client.call_tool("submit_plan", dict(plan))
                 self.assertFalse(result.isError, result.content)
                 if result.structuredContent is None:
                     self.fail("Missing default assignments")
@@ -215,21 +385,22 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         asyncio.run(scenario())
 
     def test_named_worker_scoped_to_role_and_request_binding(self):
+        plan = example_plan()
         workers = {"audit": LocalWorker("codex", self.root, frozenset({"reviewer"})),
                    "codex": LocalWorker("codex", self.root, frozenset({"engineer"}))}
         context = RequestContext.model_validate_json(self.context.read_bytes())
         submit = LocalPlanSubmission(self.db, context, workers).submit
-        self.plan["tasks"][0]["worker_id"] = "audit"
-        self.plan["tasks"][1]["worker_id"] = "audit"
+        plan["tasks"][0]["worker_id"] = "audit"
+        plan["tasks"][1]["worker_id"] = "audit"
         with self.assertRaisesRegex(ValueError, "role"):
-            submit(**self.plan)
-        self.plan["tasks"][0]["worker_id"] = "codex"
-        receipt = submit(**self.plan)
+            _ = submit(**plan)
+        plan["tasks"][0]["worker_id"] = "codex"
+        receipt = submit(**plan)
         self.assertEqual(receipt["reviewer"], "audit")
         other = context.model_copy(update={"principal_id": "another"})
-        self.assertNotEqual(LocalPlanSubmission(self.db, other, workers).submit(**self.plan)["run_id"], receipt["run_id"])
+        self.assertNotEqual(LocalPlanSubmission(self.db, other, workers).submit(**plan)["run_id"], receipt["run_id"])
         workers["audit"] = LocalWorker("claude", self.root, frozenset({"reviewer"}))
         workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=workers, worker_path=context.worker_path)
         with self.assertRaisesRegex(RecoveryError, "registered reviewer engine"):
-            workflow.resume(receipt["run_id"])
+            _ = workflow.resume(receipt["run_id"])
         self.assertFalse((self.root / "started").exists())

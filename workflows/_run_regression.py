@@ -30,7 +30,7 @@ def main(test_file: Path) -> int:
 if __name__ == "__main__":
     try:
         code = main(Path(sys.argv[1]))
-        Path(sys.argv[2]).write_text(str(code), encoding="ascii")
+        _ = Path(sys.argv[2]).write_text(str(code), encoding="ascii")
     except (Exception, SystemExit) as exc:
         traceback.print_exc()
         raise SystemExit(2) from exc

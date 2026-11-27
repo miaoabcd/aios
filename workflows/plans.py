@@ -5,22 +5,24 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
+from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from .artifacts import RecoveryError, verified_task_result
-from .pipeline import LocalWorker, Role, _select_worker
+from core.documents import Document, document, is_document
 
+from .artifacts import RecoveryError, verified_task_result
+from .pipeline import LocalWorker, Role, select_worker
 
 Name = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$")]
 Objective = Annotated[str, Field(min_length=1, max_length=8192, pattern=r"\S")]
 
 
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
 class PlanTask(_StrictModel):
@@ -44,11 +46,9 @@ class FixPlan(_StrictModel):
     max_rounds: Annotated[int, Field(ge=1, le=1)] = 1
 
 
-class RequestContext(_StrictModel):
-    """Trusted launch metadata for one stdio session. Never accepted as tool arguments."""
+class ProjectBinding(_StrictModel):
+    """Controller-owned files and runtimes for a local project."""
 
-    request_id: Name
-    principal_id: Name
     project_id: Name
     project: Path
     source_files: Annotated[list[Path], Field(min_length=1)]
@@ -56,23 +56,30 @@ class RequestContext(_StrictModel):
     worker_path: str
     artifact_root: Path | None = None
 
-    @property
-    def run_id(self) -> str:
-        return "local-" + _digest([self.principal_id, self.project_id, self.request_id])
-
     def validate_paths(self) -> None:
         files = [*self.source_files, self.test_file]
         if (not self.project.is_absolute() or len(files) != len(set(files))
-                or any(path.is_absolute() or path == Path(".") or ".." in path.parts for path in files)):
+                or any(path.is_absolute() or path == Path() or ".." in path.parts for path in files)):
             raise ValueError("Expected an absolute project and distinct project-relative source and test files")
-        if any(not os.path.isabs(entry) for entry in self.worker_path.split(os.pathsep)):
+        if any(not Path(entry).is_absolute() for entry in self.worker_path.split(os.pathsep)):
             raise ValueError("Worker PATH entries must be absolute")
         if self.artifact_root is not None and not self.artifact_root.is_absolute():
             raise ValueError("Expected an absolute artifact root")
 
 
+class RequestContext(ProjectBinding):
+    """Trusted launch metadata for one stdio session. Never accepted as tool arguments."""
+
+    request_id: Name
+    principal_id: Name
+
+    @property
+    def run_id(self) -> str:
+        return "local-" + _digest([self.principal_id, self.project_id, self.request_id])
+
+
 def run_document(run_id: str, prompt: str, project: Path, source_files: Sequence[Path], test_file: Path,
-                 engineer: str, reviewer: str) -> dict:
+                 engineer: str, reviewer: str) -> Document:
     return {"_id": run_id, "task": prompt, "project": str(project),
             "sources": [str(name) for name in source_files], "test": str(test_file),
             "engineer": engineer, "reviewer": reviewer}
@@ -83,7 +90,7 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _recorded_progress(run_id: str, records: Mapping[str, dict | None]) -> str:
+def _recorded_progress(run_id: str, records: Mapping[str, Document | None]) -> str:
     finished_states = {
         "prepare": ("baseline_failed_to_reproduce", "implementation_failed", "tests_failed",
                     "verification_failed", "ready_for_review"),
@@ -101,31 +108,51 @@ def _recorded_progress(run_id: str, records: Mapping[str, dict | None]) -> str:
             status = f"{stage}_started"
             continue
         result = record.get("result")
-        if record.get("state") != "finished" or not isinstance(result, dict) or result.get("status") not in outcomes:
+        outcome = result.get("status") if is_document(result) else None
+        if record.get("state") != "finished" or not isinstance(outcome, str) or outcome not in outcomes:
             return "needs_reconciliation"
-        status = result["status"]
+        status = outcome
     return status
 
 
-class LocalPlanSubmission:
-    def __init__(self, db: Database, context: RequestContext, workers: Mapping[str, LocalWorker]):
-        context.validate_paths()
-        self.runs = db["workflow_runs"]
-        self.executions = db["executions"]
-        self.context = context
-        self.workers = workers
-        self.artifact_root = context.artifact_root.resolve() if context.artifact_root is not None else None
+class SubmissionReceipt(TypedDict):
+    request_id: str
+    run_id: str
+    thread_id: str
+    plan_revision: int
+    plan_sha256: str
+    status: Literal["accepted"]
+    engineer: str
+    reviewer: str
 
-    def _task_progress(self, run_id: str | None, *, with_evidence: bool) -> tuple[dict, dict]:
+
+class TaskNotFound(ValueError):
+    """No admitted task is visible to this request."""
+
+
+class ResultVerificationError(ValueError):
+    """The controller cannot verify a completed run's delivery evidence."""
+
+
+class LocalPlanSubmission:
+    def __init__(self, db: Database[Document], context: RequestContext, workers: Mapping[str, LocalWorker]):
+        context.validate_paths()
+        self.runs: Collection[Document] = db["workflow_runs"]
+        self.executions: Collection[Document] = db["executions"]
+        self.context: RequestContext = context
+        self.workers: Mapping[str, LocalWorker] = workers
+        self.artifact_root: Path | None = context.artifact_root.resolve() if context.artifact_root is not None else None
+
+    def _task_progress(self, run_id: str | None, *, with_evidence: bool) -> tuple[dict[str, str], dict[str, Document | None]]:
         context = self.context
         bound_id = context.run_id
         if run_id is not None and run_id != bound_id:
-            raise ValueError("Task not found for this request")
+            raise TaskNotFound("Task not found for this request")
         binding = {"_id": bound_id, "principal_id": context.principal_id, "project_id": context.project_id,
                    "request_id": context.request_id, "submission.status": "accepted"}
         try:
             if self.runs.find_one(binding, {"_id": 1}) is None:
-                raise ValueError("Task not found for this request")
+                raise TaskNotFound("Task not found for this request")
             fields = {"_id": 0, "run_id": 1, "stage": 1, "state": 1, "result" if with_evidence else "result.status": 1}
             # Read review first so a concurrent transition cannot pair a new review with an older preparation.
             records = {stage: self.executions.find_one({"_id": f"{bound_id}/{stage}"}, fields)
@@ -135,24 +162,26 @@ class LocalPlanSubmission:
             raise ValueError("Cannot read task status from MongoDB") from None
         return {"request_id": context.request_id, "run_id": bound_id, "status": status}, records
 
-    def get_task_status(self, run_id: str | None = None) -> dict:
+    def get_task_status(self, run_id: str | None = None) -> dict[str, str]:
         progress, _ = self._task_progress(run_id, with_evidence=False)
         return progress
 
-    def get_task_result(self, run_id: str | None = None) -> dict:
+    def get_task_result(self, run_id: str | None = None) -> Document:
         progress, records = self._task_progress(run_id, with_evidence=True)
         if progress["status"] != "review_received":
-            return progress
+            return dict(progress)
         root = self.artifact_root
         if root is None:
-            raise ValueError("Task result requires a configured artifact root")
+            raise ResultVerificationError("Task result requires a configured artifact root")
         try:
-            result = verified_task_result(root, records["prepare"]["result"], records["review"]["result"])
+            prepare = document(records["prepare"])
+            review = document(records["review"])
+            result = verified_task_result(root, document(prepare["result"]), document(review["result"]))
         except (KeyError, TypeError, ValueError, RecoveryError):
-            raise ValueError("Task result evidence could not be verified") from None
+            raise ResultVerificationError("Task result evidence could not be verified") from None
         return {**progress, **result}
 
-    def submit(self, **arguments) -> dict:
+    def submit(self, **arguments: object) -> SubmissionReceipt:
         plan = FixPlan.model_validate(arguments)
         context = self.context
         if plan.project_id != context.project_id:
@@ -165,10 +194,10 @@ class LocalPlanSubmission:
             raise ValueError("The reviewer must depend on the independent engineer task")
 
         run_id = context.run_id
-        normalized = plan.model_dump()
+        normalized: Document = plan.model_dump()
         normalized["tasks"] = [step.model_dump() for step in (writer, reader)]
         plan_hash = _digest(normalized)
-        receipt = {"request_id": context.request_id, "run_id": run_id, "thread_id": run_id,
+        receipt: SubmissionReceipt = {"request_id": context.request_id, "run_id": run_id, "thread_id": run_id,
                    "plan_revision": 1, "plan_sha256": plan_hash, "status": "accepted",
                    "engineer": writer.worker_name(), "reviewer": reader.worker_name()}
         prompt = f"{plan.objective}\n\nEngineer: {writer.objective}\nReviewer: {reader.objective}"
@@ -178,11 +207,11 @@ class LocalPlanSubmission:
                       request_id=context.request_id, thread_id=run_id, plan=normalized, submission=receipt)
 
         # Match only admission fields. Later execution metadata does not change this receipt.
-        def replay() -> dict | None:
-            existing = self.runs.find_one({"_id": run_id}, {key: 1 for key in record})
+        def replay() -> SubmissionReceipt | None:
+            existing = self.runs.find_one({"_id": run_id}, dict.fromkeys(record, 1))
             if existing is not None and existing != record:
                 raise ValueError("A different plan or project binding already exists for this request")
-            return existing["submission"] if existing is not None else None
+            return receipt if existing is not None else None
 
         try:
             previous = replay()
@@ -190,12 +219,12 @@ class LocalPlanSubmission:
                 return previous
             worker_engines = {}
             for step in (writer, reader):
-                worker = _select_worker(step.role, step.worker_name(), self.workers, context.worker_path)
+                worker = select_worker(step.role, step.worker_name(), self.workers, context.worker_path)
                 if step.engine is not None and step.engine != worker.engine:
                     raise ValueError(f"Worker engine differs from the requested engine for {step.role}")
                 worker_engines[step.role] = worker.engine
             try:
-                self.runs.insert_one({**record, "worker_engines": worker_engines})
+                _ = self.runs.insert_one({**record, "worker_engines": worker_engines})
             except DuplicateKeyError:
                 previous = replay()
                 if previous is None:

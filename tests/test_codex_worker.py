@@ -2,35 +2,42 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
-import unittest
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
 
+from core.documents import load_document
+from tests.workspace import WorkspaceTest, override
 from workers.codex import run_codex
 
 
-class CodexWorkerTest(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        self.workspace = root / "workspace"
-        self.worker_home = root / "worker-home"
-        self.bin_dir = root / "bin"
-        self.logs = root / "logs"
+class CodexWorkerTest(WorkspaceTest):
+    @property
+    def workspace(self) -> Path:
+        return self.root / "workspace"
+
+    @property
+    def worker_home(self) -> Path:
+        return self.root / "worker-home"
+
+    @property
+    def logs(self) -> Path:
+        return self.root / "logs"
+
+
+    @override
+    def setUp(self) -> None:
         for directory in (self.workspace, self.worker_home, self.bin_dir):
             directory.mkdir()
 
-    def install_cli(self, body):
+    def install_cli(self, body: str) -> None:
         cli = self.bin_dir / "codex"
-        cli.write_text(f"#!{sys.executable}\n" + dedent(body), encoding="utf-8")
+        _ = cli.write_text(f"#!{sys.executable}\n" + dedent(body), encoding="utf-8")
         cli.chmod(0o700)
 
-    def capture(self, prompt="Fix subtraction.", **options):
+    def capture(self, prompt: str = "Fix subtraction.", *, timeout: float = 1800):
         return run_codex(prompt, self.workspace, self.logs, worker_home=self.worker_home,
-                         worker_path=str(self.bin_dir), **options)
+                         worker_path=str(self.bin_dir), timeout=timeout)
 
     def test_normal_output_is_captured_for_verification(self):
         self.install_cli("""
@@ -51,7 +58,7 @@ class CodexWorkerTest(unittest.TestCase):
         self.assertEqual(events[1]["type"], "turn.completed")
         turn = result.parse_turn()
         self.assertEqual((turn.status, turn.final_message), ("completed", "Fixed."))
-        invocation = json.loads(result.stderr_path.read_text())
+        invocation = load_document(result.stderr_path.read_text())
         self.assertEqual(invocation, {
             "args": ["--ask-for-approval", "never", "exec", "--ephemeral", "--skip-git-repo-check",
                      "--ignore-user-config", "--sandbox", "workspace-write", "--json", "-"],
@@ -73,11 +80,11 @@ class CodexWorkerTest(unittest.TestCase):
         self.assertIn("model unavailable", result.stderr_path.read_text())
 
     def test_empty_or_whitespace_stdout_and_retry_logs(self):
-        paths = set()
+        paths: set[Path] = set()
         for output in ("", " \n\t"):
             with self.subTest(output=output):
                 self.install_cli(f"import sys\nsys.stdout.write({output!r})\n"
-                                 "print('diagnostic', file=sys.stderr)\n")
+                                 + "print('diagnostic', file=sys.stderr)\n")
                 result = self.capture()
                 self.assertEqual((result.capture_status, result.returncode), ("empty_output", 0))
                 self.assertEqual(result.stdout_path.read_text(), output)
@@ -88,4 +95,4 @@ class CodexWorkerTest(unittest.TestCase):
     def test_timeout_raises_instead_of_returning_a_result(self):
         self.install_cli("import time\ntime.sleep(30)\n")
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.capture(timeout=0.1)
+            _ = self.capture(timeout=0.1)

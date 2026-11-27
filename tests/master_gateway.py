@@ -2,39 +2,43 @@
 
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
+from typing import cast
 
 import yaml
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from core.master_tool_guard import DEFAULT_POLICY, GATEWAY, check_tool_list, load_allowed_operations
-
+from core.documents import document
+from core.master_tool_guard import (
+    DEFAULT_POLICY,
+    GATEWAY,
+    check_tool_list,
+    load_allowed_operations,
+)
+from tests.workspace import WorkspaceTest
 
 MODULE = "tools.orchestrator_mcp.server"
 ROOT = DEFAULT_POLICY.parents[1]
 
 
-class MasterGatewayTest(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.policy = Path(temp.name) / "policy.yaml"
-        self.worker_home = Path(temp.name)
+class MasterGatewayTest(unittest.IsolatedAsyncioTestCase, WorkspaceTest):
+    @property
+    def policy(self) -> Path:
+        return self.root / "policy.yaml"
 
-    def configure(self, **overrides):
-        document = yaml.safe_load(DEFAULT_POLICY.read_text(encoding="utf-8"))
-        document["master_tools"].update(overrides)
-        self.policy.write_text(yaml.safe_dump(document), encoding="utf-8")
+    def configure(self, **overrides: object) -> None:
+        policy = document(cast(object, yaml.safe_load(DEFAULT_POLICY.read_text(encoding="utf-8"))))
+        document(policy["master_tools"]).update(overrides)
+        _ = self.policy.write_text(yaml.safe_dump(policy), encoding="utf-8")
 
     @asynccontextmanager
-    async def connect(self, policy):
+    async def connect(self, policy: Path):
         params = StdioServerParameters(command=sys.executable, cwd=ROOT, args=[
-            "-B", "-m", MODULE, "--config", str(policy), "--codex-home", str(self.worker_home),
+            "-B", "-m", MODULE, "--config", str(policy), "--codex-home", str(self.root),
         ])
         async with (
             stdio_client(params) as (reader, writer),
@@ -60,7 +64,7 @@ class MasterGatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.structuredContent, {"agents": [
                 {"id": "codex", "engine": "codex", "roles": ["engineer", "reviewer"]},
             ]})
-            self.assertNotIn(str(self.worker_home), str(result.content))
+            self.assertNotIn(str(self.root), str(result.content))
 
     async def test_direct_call_with_empty_allowlist_is_denied_before_discovery(self):
         self.configure(allowed_operations=[])
@@ -73,7 +77,7 @@ class MasterGatewayTest(unittest.IsolatedAsyncioTestCase):
     def test_missing_handler_prevents_startup(self):
         self.configure(allowed_operations=["list_agents", "submit_plan"])
         result = subprocess.run([sys.executable, "-B", "-m", MODULE, "--config", str(self.policy)],
-                                cwd=ROOT, input="", text=True, capture_output=True, timeout=15)
+                                cwd=ROOT, input="", text=True, capture_output=True, timeout=15, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertIn("submit_plan", result.stderr)
@@ -87,10 +91,10 @@ class MasterGatewayTest(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.configure(**overrides)
-                load_allowed_operations(self.policy)
-        self.policy.write_text(DEFAULT_POLICY.read_text() + "  allowed_operations: []\n")
+                _ = load_allowed_operations(self.policy)
+        _ = self.policy.write_text(DEFAULT_POLICY.read_text() + "  allowed_operations: []\n")
         with self.assertRaisesRegex(ValueError, "unique"):
-            load_allowed_operations(self.policy)
+            _ = load_allowed_operations(self.policy)
 
     def test_inventory_must_match_gateway_and_names_exactly(self):
         allowed = frozenset({"list_agents"})
