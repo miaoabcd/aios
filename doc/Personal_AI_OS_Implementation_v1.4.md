@@ -4,13 +4,19 @@
 
 ## 阶段一 · 在本地拿到补丁、测试结果和审核意见
 
-选一个能用一条测试复现的问题。手册提供了一个减法函数算错负数的例子，只需要 Git、Python、已认证的 Codex 和 Claude，以及不含真实业务数据的受限工作区。[CLI 安装与认证](Personal_AI_OS_Technical_Reference.md#ref-2) · [运行时隔离](Personal_AI_OS_Technical_Reference.md#ref-9-1)
+选一个能用一条测试复现的问题。手册以减法函数算错负数为例，需要 Python、已认证的 Codex 和 Claude，以及不含真实业务数据的受限工作区。技术参考中的手工命令使用 Git 生成补丁。[CLI 安装与认证](Personal_AI_OS_Technical_Reference.md#ref-2) · [运行时隔离](Personal_AI_OS_Technical_Reference.md#ref-9-1)
 
 1. 先跑测试，看到预期的失败。让 Codex 修复函数，只开放本次测试工作区的写权限。
 2. 人工用原测试复跑，保存补丁和测试输出。将同一版本交给只读的 Claude，取得独立审核意见。整个过程串行，直接使用两个 CLI。
 3. 核对三份成果是否对应同一次改动。空输出、测试失败或审核有未解决问题，都要如实记录。中断后由人检查已有成果再继续。
 
 **完成标志**是能打开补丁、看到测试从失败变为通过，并读到 Claude 对这份补丁的结论。到这里就可以用同样的方法处理下一个本地测试任务。
+
+本地 Python 回归任务也可以调用 [`run_local_fix`](../workflows/pipeline.py)。传入任务说明、项目目录、日志目录、要修改的源码文件和一份原始 `unittest` 测试，以及两个 CLI 各自的 HOME 和可信 PATH。在预先隔离的 Linux 环境中运行。流程在临时副本中工作，样例目录无需初始化 Git。每次运行独立保存补丁和前后测试日志，复测通过后才会发送审核。返回值的 `run_dir` 指向本次产物，`review_received` 表示已收到意见，是否采纳由人决定。
+
+在框架根目录执行 `python3 -B -m unittest tests.test_local_pipeline -v` 可复验这条流程。该测试模拟两个模型 CLI，减法用例由独立 Python 进程实际执行。
+
+**每个任务的分工（待实现）。** 当前入口固定由 Codex 实现、控制层独立复跑原测试、Claude 只读审核。创建任务时，用户将可以只为关心的岗位指定 Worker，其余岗位沿用默认分工。例如“这次让 Claude 写，Codex 审”只对本次任务生效。开始前，控制层会确认 Claude 能在任务副本中写入、Codex 能以只读方式审核。如果缺少所需能力，会向用户说明原因。[任务分工规则](Personal_AI_OS_Technical_Reference.md#ref-6-2a)
 
 ## 阶段二 · 从 Telegram 提交同一个任务，重启后继续
 

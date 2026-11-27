@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,22 +38,23 @@ def capture_command(
             raise ValueError("Worker PATH entries must be absolute and outside the task workspace")
 
     log_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    attempt = Path(tempfile.mkdtemp(prefix=f"{command[0]}-", dir=log_root))
+    attempt = Path(tempfile.mkdtemp(prefix=f"{Path(command[0]).name}-", dir=log_root))
     stdout_path = attempt / stdout_name
     stderr_path = attempt / "stderr.log"
     env = {"HOME": str(worker_home), "PATH": worker_path, "LANG": "C.UTF-8"}
-    with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
-        with subprocess.Popen(
+    with (
+        stdout_path.open("xb") as stdout,
+        stderr_path.open("xb") as stderr,
+        subprocess.Popen(
             command, cwd=workspace, env=env, stdin=subprocess.PIPE,
             stdout=stdout, stderr=stderr, start_new_session=True,
-        ) as process:
-            try:
-                process.communicate(prompt.encode("utf-8"), timeout=timeout)
-            except BaseException:
-                # The CLI can start tools of its own. Stop its process group too.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                raise
+        ) as process,
+    ):
+        try:
+            process.communicate(prompt.encode("utf-8"), timeout=timeout)
+        except BaseException:
+            # The CLI can start tools of its own. Stop its process group too.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
     return CommandOutput(process.returncode, stdout_path, stderr_path)
