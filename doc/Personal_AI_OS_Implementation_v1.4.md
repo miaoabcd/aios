@@ -40,6 +40,31 @@ uv pip install --python .venv/bin/python -r requirements-recovery.lock
 
 已有项目虚拟环境时，从安装依赖这一步开始。[恢复入口](../workflows/mongo_recovery.py) 用 `start(run_id, ...)` 创建任务，控制进程重启后用 `resume(run_id)` 继续。两个进程连接同一测试库，使用同一成果目录和 Worker 配置。MongoDB 保存 LangGraph checkpoint、执行状态和文件哈希，补丁、测试日志及审核材料保存在成果目录中。演练会在实现与验证记录已写入、图尚未进入审核时强制终止控制进程。恢复时校验原文件，审核者读取同一份材料。若记录只能证明 Worker 已启动，或文件缺失、校验失败，流程会停下等待核对。
 
+**复验 MCP 白名单。** 在仓库根目录用项目虚拟环境运行以下命令。测试用官方 MCP 客户端启动本地网关子进程，通过标准输入输出枚举和调用工具，可在接入 Hermes 前独立运行。
+
+```bash
+uv pip install --python .venv/bin/python -r requirements-gateway.lock
+.venv/bin/python -B -m unittest -v tests.master_gateway
+```
+
+[本地策略](../config/master_tools.yaml) 初始只开放 `list_agents`。它返回已登记的 Worker ID、引擎和角色。该清单只描述配置，运行健康状态另行验证。[网关入口](../tools/orchestrator_mcp/server.py) 可用 `.venv/bin/python -m tools.orchestrator_mcp.server` 启动，管理员可用 `--codex-home`、`--claude-home` 登记内置实例，两项均省略时清单为空。网关启动时核对策略与已绑定的处理函数，配置中出现缺少实现的操作即退出。管理员修改策略后重启子进程即可生效。Hermes 的 `multiagents` 配置已实测可枚举 Codex 和 Claude，两者均支持实现与审核。[工具白名单设计](Personal_AI_OS_Technical_Reference.md#ref-5b-3)
+
+**从本地提交计划。** 可信调用方为每条用户请求启动一个 stdio 网关，并在重试时使用原绑定。启动环境通过 `AIOS_MONGO_URI` 提供带数据库名的 MongoDB 连接串。启动参数在两个 Worker 的 HOME 之外增加 `--config config/submission_tools.yaml --request-context /path/to/request.json`。[提交策略](../config/submission_tools.yaml)
+
+绑定文件由控制层提供。以下路径应替换为本地测试项目和受信任的 CLI 目录。
+
+```json
+{
+  "request_id": "request-001", "principal_id": "local-operator", "project_id": "project-001",
+  "project": "/srv/aios/subtraction", "source_files": ["calculator.py"],
+  "test_file": "test_calculator.py", "worker_path": "/srv/aios/worker-bin"
+}
+```
+
+调用 `submit_plan` 时传入[结构化计划示例](Personal_AI_OS_Technical_Reference.md#ref-6-2a)。省略两个子任务的 `engine` 和 `worker_id` 时，默认由 Codex 实现、Claude 审核。每个岗位都可单独指定。返回的 `accepted` 表示已持久化，回执包含 `run_id`、`thread_id`、计划哈希与分工。同一绑定并发提交或重启后重试同一计划，均返回原回执。同一绑定换计划会被拒绝。执行由控制层使用原 `run_id` 单独调用 `resume`。[提交实现](../workflows/plans.py)
+
+安装上面的两个依赖锁文件后，运行 `.venv/bin/python -B -m unittest -v tests.mongo_submission tests.mongo_recovery`，可在临时认证数据库中复验并发去重、角色校验，以及受理后单独执行的流程。
+
 **完成标志**是从 Telegram 提交一次请求，中途重启一次，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
 
 ## 按需启用

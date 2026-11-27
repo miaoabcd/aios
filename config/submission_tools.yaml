@@ -1,0 +1,8 @@
+master_tools:
+  default: deny
+  allowed_gateway: aios-orchestrator
+  allowed_operations:
+    - list_agents
+    - submit_plan
+  native_tools: []
+  fail_closed: true

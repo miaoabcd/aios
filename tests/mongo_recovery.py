@@ -21,6 +21,7 @@ from pymongo.errors import OperationFailure
 from workers.reply import review_prompt
 from workflows.mongo_recovery import FixState, MongoFixWorkflow, RecoveryError
 from workflows.pipeline import LocalWorker
+from workflows.plans import LocalPlanSubmission, RequestContext
 
 DB = "aios_recovery_test"
 
@@ -56,7 +57,7 @@ def controller(uri, password, root, run_id, crash):
             (root / "outcome.json").write_text(json.dumps(result))
 
 
-class MongoRecoveryTests(unittest.TestCase):
+class AuthenticatedMongoTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="aios-recovery-", dir="/tmp")
@@ -92,6 +93,8 @@ class MongoRecoveryTests(unittest.TestCase):
         cls.mongo = client(cls.uri, username="controller", password=cls.password, authSource=DB)
         cls.addClassCleanup(cls.mongo.close)
 
+
+class MongoRecoveryTests(AuthenticatedMongoTestCase):
     def test_database_is_standalone_and_requires_scoped_credentials(self):
         self.assertNotIn("setName", self.mongo.admin.command("hello"))
         with client(self.uri) as anonymous, self.assertRaises(OperationFailure) as denied:
@@ -182,6 +185,25 @@ class MongoRecoveryTests(unittest.TestCase):
         for role in ("engineer", "reviewer"):
             self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
         self.assertEqual(self.db.executions.count_documents({"run_id": self.run_id, "state": "finished"}), 2)
+
+    def test_admitted_plan_can_run_via_existing_resume(self):
+        context = RequestContext(request_id="local-registration", principal_id="operator", project_id="sample",
+                                 project=self.root / "project", source_files=[Path("calculator.py")],
+                                 test_file=Path("test_calculator.py"), worker_path=str(self.root / "bin"))
+        workers = {"codex": LocalWorker("codex", self.root / "engineer", frozenset({"engineer"})),
+                   "claude": LocalWorker("claude", self.root / "reviewer", frozenset({"reviewer"}))}
+        submit = LocalPlanSubmission(self.db, context, workers).submit
+        plan = {"project_id": "sample", "objective": "Fix subtraction", "tasks": [
+            {"id": "T1", "role": "engineer", "objective": "Preserve signed results", "depends_on": []},
+            {"id": "T2", "role": "reviewer", "objective": "Check all subtraction cases", "depends_on": ["T1"]},
+        ]}
+        receipt = submit(**plan)
+        self.assertEqual(self.db.executions.count_documents({"run_id": receipt["run_id"]}), 0)
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=workers, worker_path=context.worker_path)
+        self.assertEqual(workflow.resume(receipt["run_id"]).get("status"), "review_received")
+        self.assertEqual(submit(**plan), receipt)
+        for directory in ("engineer", "reviewer"):
+            self.assertEqual((self.root / directory / "starts").read_text().splitlines(), ["start"])
 
     def test_changed_or_missing_artifact_blocks_review(self):
         run = self.crash_with_verified_files()

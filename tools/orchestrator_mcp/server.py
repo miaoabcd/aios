@@ -1,0 +1,88 @@
+"""Expose the authorized orchestration tools over a controller-owned stdio pipe."""
+
+import argparse
+import asyncio
+import os
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import Tool
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+from core.master_tool_guard import DEFAULT_POLICY, GATEWAY, check_tool_list, load_allowed_operations
+from workflows.pipeline import LocalWorker, Role
+from workflows.plans import FixPlan, LocalPlanSubmission, RequestContext
+
+
+def build_server(policy: Path, workers: Mapping[str, LocalWorker], submission: LocalPlanSubmission | None = None) -> Server:
+    allowed = load_allowed_operations(policy)
+    server = Server(GATEWAY)
+
+    def list_agents() -> dict:
+        return {"agents": [
+            {"id": name, "engine": worker.engine, "roles": sorted(worker.roles)}
+            for name, worker in sorted(workers.items())
+        ]}
+
+    agent_list = Tool(name="list_agents", description="List configured worker IDs, engines and roles.",
+                      inputSchema={"type": "object", "properties": {}, "additionalProperties": False})
+    handlers: dict[str, tuple[Tool, Callable[..., dict]]] = {agent_list.name: (agent_list, list_agents)}
+    if submission is not None:
+        submit = Tool(name="submit_plan", description="Register a one-round fix and review plan for the bound request.",
+                      inputSchema=FixPlan.model_json_schema())
+        handlers[submit.name] = (submit, submission.submit)
+    enabled = {name: entry for name, entry in handlers.items() if name in allowed}
+    check_tool_list(allowed, server.name, (tool.name for tool, _ in enabled.values()))
+
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        return [tool for tool, _ in enabled.values()]
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict) -> dict:
+        if name not in enabled:
+            raise ValueError("Operation is not authorized")
+        _, handler = enabled[name]
+        return await asyncio.to_thread(handler, **arguments)
+
+    return server
+
+
+async def serve(server: Server) -> None:
+    async with stdio_server() as (reader, writer):
+        await server.run(reader, writer, server.create_initialization_options())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_POLICY)
+    parser.add_argument("--codex-home", type=Path, help="Register the built-in Codex worker")
+    parser.add_argument("--claude-home", type=Path, help="Register the built-in Claude worker")
+    parser.add_argument("--request-context", type=Path, help="Controller-owned JSON binding for one local request")
+    args = parser.parse_args()
+    roles: frozenset[Role] = frozenset({"engineer", "reviewer"})
+    workers = {}
+    if args.codex_home is not None:
+        workers["codex"] = LocalWorker("codex", args.codex_home, roles)
+    if args.claude_home is not None:
+        workers["claude"] = LocalWorker("claude", args.claude_home, roles)
+    if args.request_context is None:
+        asyncio.run(serve(build_server(args.config, workers)))
+        return
+    context = RequestContext.model_validate_json(args.request_context.read_bytes())
+    uri = os.environ.get("AIOS_MONGO_URI")
+    if not uri:
+        parser.error("--request-context requires AIOS_MONGO_URI with an explicit database")
+    try:
+        with MongoClient(uri, serverSelectionTimeoutMS=5000, w=1, journal=True) as client:
+            submission = LocalPlanSubmission(client.get_default_database(), context, workers)
+            asyncio.run(serve(build_server(args.config, workers, submission)))
+    except PyMongoError:
+        parser.error("Invalid or unavailable submission database")
+
+
+if __name__ == "__main__":
+    main()

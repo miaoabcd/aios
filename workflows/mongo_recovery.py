@@ -14,6 +14,7 @@ from pymongo.errors import DuplicateKeyError
 from typing_extensions import Required, TypedDict
 
 from .pipeline import LocalWorker, _read_file, _request_review, _select_worker, run_local_fix
+from .plans import run_document
 
 
 class RecoveryError(RuntimeError):
@@ -53,9 +54,8 @@ class MongoFixWorkflow:
         _select_worker("engineer", engineer, self.workers, self.worker_path)
         _select_worker("reviewer", reviewer, self.workers, self.worker_path)
         try:
-            self.runs.insert_one({"_id": run_id, "task": prompt, "project": str(project.resolve()),
-                                  "sources": [str(name) for name in source_files], "test": str(test_file),
-                                  "engineer": engineer, "reviewer": reviewer})
+            self.runs.insert_one(run_document(run_id, prompt, project.resolve(), source_files,
+                                              test_file, engineer, reviewer))
         except DuplicateKeyError as exc:
             raise ValueError(f"Run {run_id!r} already exists; use resume") from exc
         return self.resume(run_id)
@@ -100,6 +100,11 @@ class MongoFixWorkflow:
         task = self.runs.find_one({"_id": run_id})
         if task is None:
             raise RecoveryError(f"{run_id}: missing task")
+        if "worker_engines" in task:
+            for role in ("engineer", "reviewer"):
+                worker = self.workers.get(task[role])
+                if worker is None or worker.engine != task["worker_engines"][role]:
+                    raise RecoveryError(f"{run_id}: registered {role} engine differs from the admitted plan")
         result = run_local_fix(
             task["task"], Path(task["project"]), self.log_root,
             source_files=[Path(name) for name in task["sources"]], test_file=Path(task["test"]),

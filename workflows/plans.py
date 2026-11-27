@@ -1,0 +1,136 @@
+"""Admit one fixed local pipeline plan for a controller-bound request."""
+
+import hashlib
+import json
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+from .pipeline import LocalWorker, Role, _select_worker
+
+
+Name = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$")]
+Objective = Annotated[str, Field(min_length=1, max_length=8192, pattern=r"\S")]
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class PlanTask(_StrictModel):
+    id: Name
+    role: Role
+    objective: Objective
+    depends_on: Annotated[list[Name], Field(max_length=1)]
+    engine: Literal["codex", "claude"] | None = None
+    worker_id: Name | None = None
+
+    def worker_name(self) -> str:
+        return self.worker_id or self.engine or ("codex" if self.role == "engineer" else "claude")
+
+
+class FixPlan(_StrictModel):
+    schema_version: Annotated[int, Field(ge=1, le=1)] = 1
+    project_id: Name
+    objective: Objective
+    mode: Literal["pipeline"] = "pipeline"
+    tasks: Annotated[list[PlanTask], Field(min_length=2, max_length=2)]
+    max_rounds: Annotated[int, Field(ge=1, le=1)] = 1
+
+
+class RequestContext(_StrictModel):
+    """Trusted launch metadata for one stdio session. Never accepted as tool arguments."""
+
+    request_id: Name
+    principal_id: Name
+    project_id: Name
+    project: Path
+    source_files: Annotated[list[Path], Field(min_length=1)]
+    test_file: Path
+    worker_path: str
+
+    def validate_paths(self) -> None:
+        files = [*self.source_files, self.test_file]
+        if (not self.project.is_absolute() or len(files) != len(set(files))
+                or any(path.is_absolute() or path == Path(".") or ".." in path.parts for path in files)):
+            raise ValueError("Expected an absolute project and distinct project-relative source and test files")
+        if any(not os.path.isabs(entry) for entry in self.worker_path.split(os.pathsep)):
+            raise ValueError("Worker PATH entries must be absolute")
+
+
+def run_document(run_id: str, prompt: str, project: Path, source_files: Sequence[Path], test_file: Path,
+                 engineer: str, reviewer: str) -> dict:
+    return {"_id": run_id, "task": prompt, "project": str(project),
+            "sources": [str(name) for name in source_files], "test": str(test_file),
+            "engineer": engineer, "reviewer": reviewer}
+
+
+def _digest(value: object) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class LocalPlanSubmission:
+    def __init__(self, db: Database, context: RequestContext, workers: Mapping[str, LocalWorker]):
+        context.validate_paths()
+        self.runs = db["workflow_runs"]
+        self.context = context
+        self.workers = workers
+
+    def submit(self, **arguments) -> dict:
+        plan = FixPlan.model_validate(arguments)
+        context = self.context
+        if plan.project_id != context.project_id:
+            raise ValueError("Project is outside the bound request")
+        steps = {task.role: task for task in plan.tasks}
+        if set(steps) != {"engineer", "reviewer"}:
+            raise ValueError("Expected one engineer and one reviewer")
+        writer, reader = steps["engineer"], steps["reviewer"]
+        if writer.id == reader.id or writer.depends_on or reader.depends_on != [writer.id]:
+            raise ValueError("The reviewer must depend on the independent engineer task")
+
+        run_id = "local-" + _digest([context.principal_id, context.project_id, context.request_id])
+        normalized = plan.model_dump()
+        normalized["tasks"] = [step.model_dump() for step in (writer, reader)]
+        plan_hash = _digest(normalized)
+        receipt = {"request_id": context.request_id, "run_id": run_id, "thread_id": run_id,
+                   "plan_revision": 1, "plan_sha256": plan_hash, "status": "accepted",
+                   "engineer": writer.worker_name(), "reviewer": reader.worker_name()}
+        prompt = f"{plan.objective}\n\nEngineer: {writer.objective}\nReviewer: {reader.objective}"
+        record = run_document(run_id, prompt, context.project, context.source_files, context.test_file,
+                              writer.worker_name(), reader.worker_name())
+        record.update(principal_id=context.principal_id, project_id=context.project_id,
+                      request_id=context.request_id, thread_id=run_id, plan=normalized, submission=receipt)
+
+        # Match only admission fields. Later execution metadata does not change this receipt.
+        def replay() -> dict | None:
+            existing = self.runs.find_one({"_id": run_id}, {key: 1 for key in record})
+            if existing is not None and existing != record:
+                raise ValueError("A different plan or project binding already exists for this request")
+            return existing["submission"] if existing is not None else None
+
+        try:
+            previous = replay()
+            if previous is not None:
+                return previous
+            worker_engines = {}
+            for step in (writer, reader):
+                worker = _select_worker(step.role, step.worker_name(), self.workers, context.worker_path)
+                if step.engine is not None and step.engine != worker.engine:
+                    raise ValueError(f"Worker engine differs from the requested engine for {step.role}")
+                worker_engines[step.role] = worker.engine
+            try:
+                self.runs.insert_one({**record, "worker_engines": worker_engines})
+            except DuplicateKeyError:
+                previous = replay()
+                if previous is None:
+                    raise ValueError("Could not confirm the existing submission") from None
+                return previous
+        except PyMongoError:
+            raise ValueError("Cannot confirm submission in MongoDB. Retry the same bound request.") from None
+        return receipt
