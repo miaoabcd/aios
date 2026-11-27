@@ -14,13 +14,13 @@ Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器�
 
 ### 一次任务怎样运行
 
-1. **提交与规划。** 从 `tools.team` 提交目标，可给每个角色指定 Worker 和允许的模型，也可让 Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交计划。控制器按用户、项目和请求绑定任务，检查角色能力、数据权限和预算。
+1. **提交与规划。** 本地终端、Web 控制台、API 和 Telegram 是系统设计中的四种任务入口。使用终端时，可通过 `tools.team` 指定角色、Worker 和模型，也可让 Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交计划。各入口共用任务控制器，由它核对用户、项目、角色权限和预算。
 2. **调度与执行。** 调度器领取任务租约并锁定所需资源，LangGraph 按依赖推进各阶段。Codex、Claude 和 Gemini 通过各自的 CLI 工作。每个 Worker 使用专用 HOME，每个协作阶段使用独立 Git 副本。获授权的操作员可使用 Playwright MCP 驱动 Chromium，或在私有 Xvfb/XFCE 桌面上截图、点击和输入。
 3. **验证与恢复。** 控制器保存 Worker 输出和补丁，在独立 Git worktree 中复跑工程任务的原始测试，并在读取完成结果时重新核对成果哈希。MongoDB 保存检查点、租约、角色消息和版本化项目记忆。重启后可用同一请求 ID 查询或恢复进度；执行结果不明的阶段会暂停，等待核对。
 
 **协作模式**包括单 Worker（Single）、按顺序交接（Pipeline）、独立并行后汇总（Parallel）、交叉质疑与仲裁（Debate），以及有轮数上限的审核与修复（Review & Repair）。例如，修复模式要求审核和 QA 均通过，达到轮数上限仍有问题时返回 `changes_required`。
 
-**当前进度。** 已完成至第 48 步的本地验收。测试使用实际安装的 CLI、Chromium 和临时认证 MongoDB，模型响应来自本机模拟服务或脚本化 Worker。第 49–52 步涵盖审批与账号发布、Web/API 与 Telegram、服务运维，以及常驻数据库和真实外部账号接入。[实施排期](doc/Personal_AI_OS_Implementation_v1.4.md#delivery-plan)
+**人工审批与发布。** 以发布一篇帖子为例，Worker 起草内容，审核者检查草稿，你确认发布账号、正文和附件。审批绑定这份草稿的具体版本，修改内容后需要重新确认。获准后，平台适配器执行发布并记录回执。[账号与发布设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
 
 <a id="en"></a>
 
@@ -34,13 +34,13 @@ Personal AI OS is a local multi-agent task controller for Linux. In one request,
 
 ### How a task runs
 
-1. **Submit and plan.** Submit an objective through `tools.team`. You can assign a worker and an allowed model to each role, or have Hermes discover eligible workers and submit a plan through a restricted Model Context Protocol (MCP) gateway. The controller binds the task to its user, project, and request, then checks capabilities, data permissions, and budgets.
+1. **Submit and plan.** The local CLI, web dashboard, API, and Telegram are the four task interfaces in the system design. From the CLI, use `tools.team` to assign roles, workers, and models, or ask Hermes to discover eligible workers and submit a plan through a restricted Model Context Protocol (MCP) gateway. All four interfaces share a controller that checks the user, project, role permissions, and budget.
 2. **Schedule and execute.** The scheduler claims a lease and reserves the required resources. LangGraph runs stages in dependency order. Codex, Claude, and Gemini use their native CLIs. Each worker has a dedicated home directory, and each collaboration stage gets its own Git clone. An authorized operator can drive Chromium through Playwright MCP or use screenshots, mouse, and keyboard on a private Xvfb/XFCE desktop.
 3. **Verify and recover.** The controller saves worker output and patches, runs the original engineering tests in a separate Git worktree, and rechecks artifact hashes whenever a completed result is read. MongoDB stores checkpoints, leases, role messages, and versioned project memory. The same request ID can retrieve or resume a run after restart. A stage with an uncertain outcome pauses for reconciliation.
 
 **Collaboration modes** include Single for one worker, Pipeline for ordered handoffs, Parallel for independent work followed by aggregation, Debate for competing analyses and arbitration, and Review & Repair for bounded revision cycles. A repair must pass both review and QA. Exhausting its rounds returns `changes_required`.
 
-**Project status.** Local acceptance is complete through step 48. Tests use installed CLIs, Chromium, and a temporary authenticated MongoDB instance, with model responses supplied by loopback services or scripted workers. Steps 49–52 cover approvals and account publishing, Web/API and Telegram interfaces, service operations, and integration with a persistent database and live external accounts. [Implementation roadmap (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#delivery-plan)
+**Human approval and publishing.** To publish a post, a worker drafts the content, a reviewer checks it, and you confirm the account, text, and attachments. Approval covers that specific revision. Editing the post requires fresh approval. Once approved, the platform adapter publishes it and records the receipt. [Account and publishing design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
 
 <a id="architecture"></a>
 
@@ -49,11 +49,15 @@ Personal AI OS is a local multi-agent task controller for Linux. In one request,
 ```mermaid
 flowchart TD
     CLI["本地终端 / Local CLI"] --> Controller["任务控制器 / Task controller"]
+    Channels["Web Dashboard / API / Telegram"] --> Controller
     CLI --> Hermes["Hermes · 可选规划 / Optional planner"]
     Hermes -->|MCP| Controller
     Controller --> Scheduler["调度器 / Scheduler"]
     Scheduler --> Graph["LangGraph"]
     Graph --> Workers["Codex · Claude · Gemini"]
+    Graph -->|草稿 / Draft| Approval["人工审批 / Human approval"]
+    Approval -->|已批准版本 / Approved revision| Publish["平台适配器 / Platform adapter"]
+    Publish -->|发布回执 / Receipt| DB
     Workers -->|Operator MCP| GUI["Chromium / Xvfb desktop"]
     Workers --> Verify["控制器验证 / Controller verification"]
     GUI -->|Tool receipts| Verify
