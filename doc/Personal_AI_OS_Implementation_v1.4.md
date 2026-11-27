@@ -18,6 +18,8 @@
 
 审核者可在 `review-input.json` 中对照两份测试快照。`baseline_test.content` 是启动实现者前保存的原测试，`baseline_test.sha256` 根据原始字节计算。`files[test_file]` 是从实现者的工作副本读回、用于复测的测试内容。控制层逐字节核对两份快照，一致后才复测。
 
+复测通过后，控制层重读 `fix.patch`，对磁盘补丁和审核材料中的补丁正文分别计算 SHA-256，并按 UTF-8 对基线和复测两份测试正文复算。每项的声明值、各来源实测值和比对结果都写入 `controller_sha256_checks`。摘要不符时流程停在审核前。审核者引用这份记录时注明“控制层实测”，单独给出对代码的静态判断。只有实际运行哈希工具才能报告独立复算值。
+
 **按任务指定 Worker。** `run_local_fix` 默认由 Codex 实现、Claude 只读审核。要让 Claude 写、Codex 审，在本次调用中传入 `engineer="claude", reviewer="codex"`。也可以只指定一个岗位，或通过 `workers` 传入本地实例表并按实例名选择。每次调用独立取默认值，控制层始终用原测试验证补丁。运行目录中的 `workers.json` 记录两个岗位实际选定的实例和引擎。[任务分工规则](Personal_AI_OS_Technical_Reference.md#ref-6-2a)
 
 ## 阶段二 · 从 Telegram 提交同一个任务，重启后继续

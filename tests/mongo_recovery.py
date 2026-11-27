@@ -167,6 +167,7 @@ class MongoRecoveryTests(unittest.TestCase):
         self.assertEqual((evidence["before"]["exit_code"], evidence["after"]["exit_code"]), (1, 0))
         patch_hash = hashlib.sha256((run / "fix.patch").read_bytes()).hexdigest()
         self.assertEqual(patch_hash, evidence["patch_sha256"])
+        self.assertEqual(evidence["controller_sha256_checks"]["patch"]["computed"]["saved_file"], patch_hash)
         # Resumption must work even when neither the original project nor the writer is available.
         (self.root / "project").rename(self.root / "archived")
         (self.root / "bin/codex").unlink()
@@ -195,6 +196,22 @@ class MongoRecoveryTests(unittest.TestCase):
         self.assertIn("unreadable artifact review-input.json", (self.root / "blocked").read_text())
         self.assertFalse((self.root / "reviewer/starts").exists())
         self.assertEqual((self.root / "engineer/starts").read_text().splitlines(), ["start"])
+
+    def test_saved_patch_must_also_match_the_review_materials(self):
+        run = self.crash_with_verified_files()
+        operation = {"_id": f"{self.run_id}/prepare"}
+        record = self.db.executions.find_one(operation)
+        if record is None:
+            self.fail("Missing prepare record")
+        # Model a patch changed after preparation but before the ledger hashes the files.
+        patch = run / "fix.patch"
+        patch.write_bytes(patch.read_bytes() + b"changed")
+        artifacts = record["result"]["artifacts"]
+        artifacts["fix.patch"] = hashlib.sha256(patch.read_bytes()).hexdigest()
+        self.db.executions.update_one(operation, {"$set": {"result.artifacts": artifacts}})
+        self.launch(crash=False)
+        self.assertFalse((self.root / "reviewer/starts").exists())
+        self.assertIn("patch_sha256", (self.root / "blocked").read_text())
 
     def test_unconfirmed_execution_requires_reconciliation(self):
         self.crash_with_verified_files()

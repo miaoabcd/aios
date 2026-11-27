@@ -144,7 +144,10 @@ class MongoFixWorkflow:
                 materials = data.decode("utf-8")
         if materials is None:
             raise RecoveryError(f"{run_id}: missing review input")
-        assignment = json.loads(materials)["workers"]["reviewer"]
+        evidence = json.loads(materials)
+        if saved["artifacts"].get("fix.patch") != evidence["patch_sha256"]:
+            raise RecoveryError(f"{run_id}: saved fix.patch does not match review input patch_sha256")
+        assignment = evidence["workers"]["reviewer"]
         reader = _select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
         if reader.engine != assignment["engine"]:
             raise RecoveryError(f"{run_id}: registered reviewer engine has changed")

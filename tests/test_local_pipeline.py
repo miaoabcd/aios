@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import patch as mock_patch
 
 from workflows.pipeline import LocalWorker, run_local_fix
 
@@ -80,7 +81,9 @@ class LocalPipelineTest(unittest.TestCase):
         self.assertTrue(all(path.is_relative_to(result.run_dir) for path in (
             result.before.stderr_path, result.after.stderr_path, result.review.output.stdout_path)))
         materials = (result.run_dir / "review-input.json").read_text(encoding="utf-8")
-        self.assertTrue(self.review_input.read_text(encoding="utf-8").endswith(materials))
+        prompt = self.review_input.read_text(encoding="utf-8")
+        self.assertTrue(prompt.endswith(materials))
+        self.assertIn("未独立复算", prompt.removesuffix(materials))
         evidence = json.loads(materials)
         self.assertEqual(evidence["workers"], {
             "engineer": {"id": "codex", "engine": "codex"},
@@ -93,6 +96,14 @@ class LocalPipelineTest(unittest.TestCase):
         self.assertEqual(baseline["content"].encode("utf-8"), test_bytes)
         self.assertEqual(baseline["sha256"], hashlib.sha256(test_bytes).hexdigest())
         self.assertEqual(evidence["files"][evidence["test_file"]].encode("utf-8"), test_bytes)
+        patch_digest = hashlib.sha256(patch).hexdigest()
+        test_digest = hashlib.sha256(test_bytes).hexdigest()
+        self.assertEqual(evidence["controller_sha256_checks"], {
+            "patch": {"declared": patch_digest, "computed": {
+                "saved_file": patch_digest, "review_text_utf8": patch_digest}, "matched": True},
+            "baseline_test": {"declared": test_digest, "computed": {
+                "baseline_text_utf8": test_digest, "retest_text_utf8": test_digest}, "matched": True},
+        })
         self.assertEqual((evidence["before"]["exit_code"], evidence["after"]["exit_code"]), (1, 0))
         self.assertIn("AssertionError", evidence["before"]["stderr"])
         self.assertIn("checking the original regression", evidence["after"]["stdout"])
@@ -107,6 +118,22 @@ class LocalPipelineTest(unittest.TestCase):
             self.fail("Missing test failure evidence")
         self.assertIn("AssertionError", result.after.stderr_path.read_text())
         self.assertTrue(result.patch_path.is_file())
+        self.assertFalse(self.review_input.exists())
+
+    def test_changed_patch_after_write_blocks_review_despite_passing_tests(self):
+        self.install_codex(self.fixed)
+        write_bytes = Path.write_bytes
+
+        def changed_write(path, data):
+            return write_bytes(path, data + b"changed" if path.name == "fix.patch" else data)
+
+        with mock_patch.object(Path, "write_bytes", changed_write):
+            result = self.run_fix()
+        self.assertEqual(result.status, "verification_failed")
+        if result.after is None or result.error is None:
+            self.fail("Missing test result or integrity failure")
+        self.assertEqual(result.after.returncode, 0)
+        self.assertIn("patch", result.error)
         self.assertFalse(self.review_input.exists())
 
     def test_modifying_the_test_cannot_make_the_fix_pass(self):
@@ -193,7 +220,11 @@ class LocalPipelineTest(unittest.TestCase):
         self.assertEqual(reader["files"], [])
         materials = (result.run_dir / "review-input.json").read_text()
         self.assertTrue(reader["prompt"].endswith(materials))
+        self.assertIn("未独立复算", reader["prompt"].removesuffix(materials))
         evidence = json.loads(materials)
+        checks = evidence["controller_sha256_checks"]
+        self.assertEqual(checks["patch"]["computed"]["saved_file"], evidence["patch_sha256"])
+        self.assertEqual(checks["baseline_test"]["computed"]["retest_text_utf8"], evidence["baseline_test"]["sha256"])
         self.assertEqual(evidence["baseline_test"]["content"], evidence["files"][evidence["test_file"]])
         self.assertEqual(evidence["workers"], {
             "engineer": {"id": "claude", "engine": "claude"},

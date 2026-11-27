@@ -54,7 +54,7 @@ def _select_worker(
 @dataclass(frozen=True)
 class LocalFixResult:
     status: Literal["baseline_failed_to_reproduce", "implementation_failed", "tests_failed",
-                    "ready_for_review", "review_failed", "review_received"]
+                    "verification_failed", "ready_for_review", "review_failed", "review_received"]
     run_dir: Path
     before: CommandOutput
     patch_path: Path | None = None
@@ -113,6 +113,16 @@ def _test_record(output: CommandOutput) -> dict:
     return {"exit_code": output.returncode,
             "stdout": output.stdout_path.read_text(encoding="utf-8", errors="replace"),
             "stderr": output.stderr_path.read_text(encoding="utf-8", errors="replace")}
+
+
+def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> dict:
+    computed = {}
+    for source, data in sources.items():
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != declared:
+            raise ValueError(f"{artifact}: SHA-256 mismatch for {source} (expected {declared}, got {digest})")
+        computed[source] = digest
+    return {"declared": declared, "computed": computed, "matched": True}
 
 
 def _request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
@@ -200,7 +210,7 @@ def run_local_fix(
         return LocalFixResult("tests_failed", run_dir, before, patch_path, after,
                               error=f"No confirmed passing result from the original test (exit {after.returncode})")
 
-    evidence = {
+    evidence: dict = {
         "workers": assignments,
         "task": prompt, "patch": patch.decode(), "patch_sha256": hashlib.sha256(patch).hexdigest(),
         "baseline_test": {"content": baseline_test.decode("utf-8"),
@@ -208,6 +218,20 @@ def run_local_fix(
         "test_file": str(test_file), "files": {str(k): v.decode() for k, v in candidate.items()},
         "before": _test_record(before), "after": _test_record(after),
     }
+    try:
+        evidence["controller_sha256_checks"] = {
+            "patch": _checked_sha256(
+                "patch", evidence["patch_sha256"], saved_file=_read_file(run_dir, Path("fix.patch")),
+                review_text_utf8=evidence["patch"].encode("utf-8"),
+            ),
+            "baseline_test": _checked_sha256(
+                "baseline_test", evidence["baseline_test"]["sha256"],
+                baseline_text_utf8=evidence["baseline_test"]["content"].encode("utf-8"),
+                retest_text_utf8=evidence["files"][evidence["test_file"]].encode("utf-8"),
+            ),
+        }
+    except (OSError, ValueError, RuntimeError) as exc:
+        return LocalFixResult("verification_failed", run_dir, before, patch_path, after, error=str(exc))
     materials = json.dumps(evidence, ensure_ascii=False, indent=2)
     (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
     if defer_review:
