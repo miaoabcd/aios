@@ -17,6 +17,7 @@ from typing_extensions import NotRequired, Required, TypedDict
 
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import Document, document
+from core.emergency import stopped
 from workers.mcp import StdioTool
 from workers.session import NativeSession
 
@@ -127,14 +128,18 @@ class MongoFixWorkflow:
         return state
 
     def _check_cancel(self, run_id: str) -> None:
+        if stopped():
+            raise TaskCancelled()
         try:
             if self.lease is not None:
                 self.lease.check()
-            stopped = self.runs.find_one({"_id": run_id, "decision": {"$in": ["cancel_requested", "cancelled"]}},
-                                         {"_id": 1})
+            decision = self.runs.find_one(
+                {"_id": run_id, "decision": {"$in": ["cancel_requested", "cancelled"]}},
+                {"_id": 1},
+            )
         except PyMongoError as exc:
             raise RecoveryError(f"{run_id}: cannot read cancellation decision") from exc
-        if stopped is not None:
+        if decision is not None:
             raise TaskCancelled()
 
     def _once(self, run_id: str, stage: str, execute: Callable[[], Document]) -> Document:

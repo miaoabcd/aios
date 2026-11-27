@@ -116,6 +116,25 @@ class CredentialVault:
         """For a trusted handler after its authorization checks. Never a model tool."""
         return self._open(self._active())
 
+    def replace_secret(self, secret: SecretStr, expected: SecretStr) -> None:
+        row = self._active()
+        if self._open(row) != expected:
+            raise ValueError("Credential has changed")
+        version, revision = row["key_version"], row["revision"]
+        if type(version) is not int or type(revision) is not int:
+            raise ValueError("Invalid credential revision")
+        new = self._seal(secret, version, revision + 1)
+        if not self.db.credentials.update_one(
+            {
+                **self.scope,
+                "status": "ACTIVE",
+                "revision": revision,
+                "encrypted_payload": row["encrypted_payload"],
+            },
+            {"$set": {"encrypted_payload": new}, "$inc": {"revision": 1}},
+        ).matched_count:
+            raise ValueError("Credential changed during replacement")
+
     def rotate(self, version: int) -> Document:
         row = self._active()
         secret = self._open(row)

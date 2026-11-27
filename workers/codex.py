@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ._process import CommandOutput, capture_command
+from ._process import CommandOutput, capture_command, engineering_runtime
 from .mcp import StdioTool, cli_tool_args
 from .reply import WorkerReply, review_prompt
 from .result_parser import CodexTurn, parse_codex_turn
@@ -49,16 +49,36 @@ def run_codex(
         "--ignore-rules", "--disable", "shell_tool", "--disable", "unified_exec",
         "--disable", "apps", "--disable", "plugins", "-c", 'web_search="disabled"',
     ] if read_only else []
-    command = [
-        "codex", "--ask-for-approval", "never", "exec",
-        *(["--ephemeral"] if session is None else []), "--skip-git-repo-check", "--ignore-user-config",
-        *(["--model", model] if model else []), *restrictions, *cli_tool_args("codex", servers), "--sandbox", "read-only" if read_only else "workspace-write", "--json",
-        *(["resume", session.previous] if session and session.previous else []), "-",
-    ]
-    output = capture_command(
-        command, prompt, workspace, log_root, worker_home=worker_home,
-        worker_path=worker_path, timeout=timeout, stdout_name="stdout.jsonl",
-    )
+    with engineering_runtime(
+        "codex", worker_home, workspace, worker_path, servers, timeout, read_only
+    ) as bound:
+        command = [
+            "codex",
+            "--ask-for-approval",
+            "never",
+            "exec",
+            *(["--ephemeral"] if session is None else []),
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            *(["--model", model] if model else []),
+            *restrictions,
+            *cli_tool_args("codex", bound),
+            "--sandbox",
+            "read-only" if read_only else "workspace-write",
+            "--json",
+            *(["resume", session.previous] if session and session.previous else []),
+            "-",
+        ]
+        output = capture_command(
+            command,
+            prompt,
+            workspace,
+            log_root,
+            worker_home=worker_home,
+            worker_path=worker_path,
+            timeout=timeout,
+            stdout_name="stdout.jsonl",
+        )
     status: CaptureStatus
     if output.returncode != 0:
         status = "process_failed"

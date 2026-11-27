@@ -68,6 +68,9 @@ class DesktopBinding(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     root: Path
     grant_file: Path
+    viewer_password_file: Path | None = None
+    web_port: int | None = Field(default=None, ge=1024, le=65535)
+    rfb_port: int | None = Field(default=None, ge=1024, le=65535)
 
     def args(self, name: str) -> list[str]:
         return [
@@ -115,6 +118,8 @@ class Config(BaseModel):
                     "PATH": os.environ["PATH"],
                     "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
                 }
+                if "AIOS_STATE_DIR" in os.environ:
+                    env["AIOS_STATE_DIR"] = os.environ["AIOS_STATE_DIR"]
                 servers[key] = StdioTool(
                     sys.executable,
                     (

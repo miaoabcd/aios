@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import shutil
-import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ try:
 except ImportError:  # The standalone worker pipeline also runs with the Python 3.10 standard library.
     from typing import TypedDict
 
+from tools.linux_runtime import isolated_command
 from workers._process import CommandOutput, capture_command
 from workers.claude import run_claude, run_claude_review
 from workers.codex import run_codex, run_codex_review
@@ -147,11 +147,31 @@ def _run_tests(files: dict[Path, bytes], test_file: Path, run_dir: Path,
         _write_files(workspace, files)
         # Use the control interpreter, an empty HOME and the original unittest module.
         runner = Path(__file__).with_name("_run_regression.py")
-        receipt = root / "test-result"
+        receipt = home / "test-result"
         output = capture_command(
-            [sys.executable, "-I", "-B", str(runner.resolve()), str(test_file), str(receipt)], "",
-            workspace, run_dir, worker_home=home, worker_path="/usr/bin:/bin",
-            timeout=timeout, stdout_name="stdout.log",
+            isolated_command(home, cwd="/work")
+            + [
+                "--bind",
+                str(workspace),
+                "/work",
+                "--ro-bind",
+                str(runner.resolve()),
+                "/run/regression.py",
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                "/run/regression.py",
+                str(test_file),
+                "/home/desktop/test-result",
+            ],
+            "",
+            workspace,
+            run_dir,
+            worker_home=home,
+            worker_path="/usr/bin:/bin",
+            timeout=timeout,
+            stdout_name="stdout.log",
         )
         completed = receipt.is_file() and receipt.read_bytes() == str(output.returncode).encode()
         return output, completed

@@ -1,0 +1,212 @@
+@import "tailwindcss";
+:root {
+  color: #192d30;
+  background: #f6f7f3;
+  font:
+    15px/1.55 Inter,
+    "Noto Sans CJK SC",
+    sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+}
+button,
+summary,
+select {
+  cursor: pointer;
+}
+button {
+  padding: 0.55rem 1rem;
+  border: 1px solid #b8c6bd;
+  border-radius: 0.45rem;
+  background: white;
+}
+button:hover,
+button:focus-visible {
+  border-color: #277a69;
+}
+button:disabled {
+  opacity: 0.5;
+}
+.shell {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  min-height: 100vh;
+}
+aside {
+  padding: 1.6rem 1rem;
+  background: #e4ede6;
+  border-right: 1px solid #c5d2c8;
+}
+label {
+  display: grid;
+  gap: 0.4rem;
+}
+aside label {
+  margin-top: 2rem;
+  color: #385249;
+}
+nav {
+  display: grid;
+  gap: 0.12rem;
+  margin: 1.2rem 0;
+}
+nav button {
+  text-align: left;
+  border-color: transparent;
+  background: transparent;
+}
+.sel {
+  background: #c5dacd;
+  color: #164d41;
+  font-weight: 650;
+}
+main {
+  padding: 2.5rem 5vw;
+  max-width: 1400px;
+  width: 100%;
+}
+.brand {
+  font-weight: 750;
+  letter-spacing: -0.04em;
+  font-size: 1.4rem;
+}
+header,
+.actions,
+form,
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+header {
+  margin-bottom: 1.5rem;
+}
+.actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+.status,
+small {
+  color: #486654;
+}
+h1 {
+  font-size: 2.35rem;
+  letter-spacing: -0.07em;
+  margin: 0.2rem 0;
+  font-weight: 700;
+}
+h2 {
+  font-weight: bold;
+  margin: 0.8rem 0;
+}
+.danger,
+[role="alert"] {
+  color: #982e22;
+}
+.task,
+article,
+details,
+section,
+.login form {
+  padding: 1.2rem;
+  background: white;
+  border: 1px solid #d2dad2;
+  border-radius: 0.65rem;
+  margin-bottom: 1rem;
+}
+details form {
+  margin-top: 0.8rem;
+}
+.task {
+  align-items: flex-end;
+}
+.task label {
+  flex: 1;
+}
+input,
+select,
+textarea {
+  padding: 0.55rem;
+  border: 1px solid #b7c5bc;
+  border-radius: 0.35rem;
+  background: #fcfdfb;
+  min-width: 0;
+}
+textarea {
+  min-height: 5rem;
+}
+.row {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid #d9dfd8;
+  border-radius: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.empty {
+  color: #607569;
+  padding: 1.2rem 0;
+}
+.close {
+  float: right;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    13px/1.6 "IBM Plex Mono",
+    monospace;
+  padding: 1rem;
+  background: #f4f6f2;
+  margin: 0.8rem 0;
+}
+.login {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+}
+.login form {
+  width: min(100%, 25rem);
+  padding: 2.2rem;
+  align-items: stretch;
+  flex-direction: column;
+  gap: 1rem;
+}
+@media (max-width: 760px) {
+  .shell {
+    display: block;
+  }
+  aside {
+    padding: 1rem;
+  }
+  aside label {
+    margin-top: 0.5rem;
+  }
+  nav {
+    display: flex;
+    overflow: auto;
+    margin: 0.5rem 0;
+  }
+  nav button {
+    white-space: nowrap;
+  }
+  main {
+    padding: 1rem;
+  }
+  header,
+  .task {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .task label {
+    width: 100%;
+  }
+}

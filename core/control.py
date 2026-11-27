@@ -1,0 +1,324 @@
+"""Project and identity bindings shared by the dashboard, Bot and trusted admin services."""
+
+import hashlib
+import hmac
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from pydantic import Field
+from pymongo.database import Database
+
+from core.accounts import Accounts
+from core.approvals import Approval
+from core.controller_config import Config
+from core.documents import Document, string_field
+from core.emergency import action_window, private_state_dir, stop_jobs
+from core.identifiers import Name
+from core.locks import locked
+from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
+from tools.team import Arguments, execute
+from workflows.collaboration import Collaboration
+from workflows.plans import ProjectBinding, RequestContext
+from workflows.publishing import Publishing
+
+
+class Identity(PolicyModel):
+    principal: Name
+    projects: frozenset[Name] = frozenset()
+    admin: bool = False
+    service: bool = False
+
+
+class Access(PolicyModel):
+    tokens: dict[str, Identity]
+    telegram: dict[str, Identity] = Field(default_factory=dict)
+    bot_id: int | None = None
+
+    def authenticate(self, token: str) -> Identity:
+        sha = hashlib.sha256(token.encode()).hexdigest()
+        for key, actor in self.tokens.items():
+            if hmac.compare_digest(key, sha) and len(token) >= 32:
+                return actor
+        raise PermissionError("Authentication required")
+
+
+def private_file(path: Path) -> bytes:
+    if (
+        path.resolve() != path
+        or not path.is_file()
+        or path.stat().st_uid != os.getuid()
+        or path.stat().st_mode & 0o077
+    ):
+        raise ValueError("Expected private controller-owned file")
+    return path.read_bytes()
+
+
+class Control:
+    def __init__(
+        self, db: Database[Document], cfg: Config, policy: Management, actor: Identity
+    ):
+        self.db: Database[Document] = db
+        self.cfg: Config = cfg.model_copy(update={"principal_id": actor.principal})
+        self.policy: Management = policy
+        self.actor: Identity = actor
+
+    def admin(self) -> None:
+        if not self.actor.admin or self.actor.service:
+            raise PermissionError("Administrator required")
+
+    def human(self) -> None:
+        if self.actor.service:
+            raise PermissionError("Human operator required")
+
+    def projects(self) -> list[str]:
+        dynamic = self.db.control_projects.find(
+            {"principal_id": self.actor.principal}, {"name": 1}
+        )
+        return sorted(
+            set(self.actor.projects & self.cfg.projects.keys())
+            | {string_field(row, "name") for row in dynamic}
+        )
+
+    def create(self, name: str) -> Document:
+        self.human()
+        name = safe_name(name)
+        if name in self.cfg.projects:
+            if name not in self.actor.projects:
+                raise PermissionError("Project unavailable")
+            return {"project_id": name}
+        key = digest([self.actor.principal, name])
+        base = private_state_dir() / "projects" / key
+        base.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with action_window(), locked(base / "init.lock"):
+            path = base / "workspace"
+            path.mkdir(mode=0o700, exist_ok=True)
+            if not (path / ".git").exists():
+                _ = subprocess.run(
+                    ["git", "init", "-q", "-b", "main", str(path)], check=True
+                )
+            head = subprocess.run(
+                ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
+                capture_output=True,
+                check=False,
+            )
+            if head.returncode:
+                _ = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(path),
+                        "-c",
+                        "user.name=Controller",
+                        "-c",
+                        "user.email=controller@localhost",
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "Initialize project",
+                    ],
+                    check=True,
+                )
+            binding = {
+                "project": str(path),
+                "artifact_root": str(base / "artifacts"),
+                "project_id": name,
+                "worker_path": os.environ["PATH"],
+            }
+            _ = self.db.control_projects.update_one(
+                {"_id": key},
+                {
+                    "$setOnInsert": {
+                        "principal_id": self.actor.principal,
+                        "name": name,
+                        "binding": binding,
+                    }
+                },
+                upsert=True,
+            )
+        return {"project_id": name}
+
+    def config(self, project: str) -> Config:
+        name = safe_name(project)
+        if name in self.actor.projects and name in self.cfg.projects:
+            return self.cfg
+        row = self.db.control_projects.find_one(
+            {"principal_id": self.actor.principal, "name": name}
+        )
+        if not row:
+            raise PermissionError("Project unavailable")
+        binding = ProjectBinding.model_validate_json(json.dumps(row["binding"]))
+        return self.cfg.model_copy(
+            update={"projects": {**self.cfg.projects, name: binding}}
+        )
+
+    def context(self, project: str, request: str = "control") -> RequestContext:
+        return self.config(project).context(project, request)
+
+    def scope(self, project: str) -> Document:
+        ctx = self.context(project)
+        return {"principal_id": ctx.principal_id, "project_id": ctx.project_id}
+
+    def team(self, project: str, request: str) -> Collaboration:
+        cfg = self.config(project)
+        return Collaboration(
+            self.db, cfg.context(project, request), self.policy, cfg.timeout
+        )
+
+    def submit(
+        self, project: str, request: str, task: TeamRequest, *, planned: bool = False
+    ) -> Document:
+        team = self.team(project, request)
+        config = self.config(project)
+        kind = task.task_kind()
+        if not task.resources and kind in ("browser", "desktop"):
+            matches = [
+                k
+                for k in config.project_tools.get(project, {})
+                if k.startswith(kind + ":")
+            ]
+            if len(matches) == 1:
+                task = task.model_copy(update={"resources": tuple(matches)})
+        team.intent(task)
+        if not planned and self.policy.primary:
+            from tools.hermes_team import plan_with_hermes
+
+            # The isolated management MCP reopens these exact request and actor bindings.
+            with tempfile.TemporaryDirectory(dir=private_state_dir()) as folder:
+                root = Path(folder)
+                for name, payload in (
+                    ("controller", config.model_dump_json()),
+                    ("policy", self.policy.model_dump_json()),
+                    ("task", task.model_dump_json()),
+                ):
+                    _ = (root / name).write_text(payload)
+                return plan_with_hermes(
+                    team, task, root / "controller", root / "policy", root / "task"
+                )
+        return team.submit(task, config.tool_servers().get(project, {}))
+
+    def tasks(self, project: str) -> list[Document]:
+        scope = self.scope(project)
+        runs = list(
+            self.db.workflow_runs.find(
+                scope,
+                {
+                    "_id": 1,
+                    "request_id": 1,
+                    "queue.state": 1,
+                    "queue.outcome": 1,
+                    "mode": 1,
+                    "kind": 1,
+                },
+            ).limit(250)
+        )
+        present = {row["_id"] for row in runs}
+        return runs + [
+            row
+            for row in self.db.team_requests.find(
+                scope, {"_id": 1, "request_id": 1, "status": 1}
+            ).limit(250)
+            if row["_id"] not in present
+        ]
+
+    def task(self, project: str, run: str, command: str) -> Document:
+        scope = self.scope(project)
+        row = self.db.workflow_runs.find_one({**scope, "_id": run})
+        if row is None:
+            pending = self.db.team_requests.find_one({**scope, "_id": run})
+            if not pending:
+                raise ValueError("Task unavailable")
+            request = string_field(pending, "request_id")
+            team = self.team(project, request)
+            if command == "cancel" and team.cancel_pending():
+                return team.status()
+            if command in ("status", "result") or pending.get("status") == "cancelled":
+                return team.status()
+            if command in ("run", "resume"):
+                return self.submit(
+                    project, request, TeamRequest.model_validate(pending["input"])
+                )
+            row = self.db.workflow_runs.find_one({**scope, "_id": run})
+            if row is None:
+                raise ValueError("Task unavailable")
+        request = string_field(row, "request_id")
+        cfg = self.config(project)
+        if row.get("kind") == "team":
+            args = Arguments(project=project, request=request, command=command)
+            return execute(self.db, cfg, self.policy, args)
+        from tools.local_tasks import Arguments as LocalArguments
+        from tools.local_tasks import execute as local
+
+        return local(
+            self.db, cfg, LocalArguments(project=project, run_id=run, action=command)
+        )
+
+    def approval(self, project: str, ref: str) -> Approval:
+        kind, _, key = ref.partition(":")
+        rows = self.db.platform_actions if kind == "platform" else self.db.approvals
+        row = rows.find_one(
+            {**self.scope(project), "_id": safe_name(key)}, {"request_id": 1}
+        )
+        if row is None:
+            raise ValueError("Approval unavailable")
+        return Approval(
+            self.db,
+            self.context(project, string_field(row, "request_id")),
+            self.policy,
+            ref,
+        )
+
+    def pending(self, project: str) -> list[Document]:
+        items: list[Document] = []
+        for rows in (self.db.approvals, self.db.platform_actions):
+            for row in rows.find(
+                {**self.scope(project), "status": "WAITING_APPROVAL"}, {"reference": 1}
+            ).limit(100):
+                detail = self.approval(project, string_field(row, "reference")).show()
+                if detail["status"] == "WAITING_APPROVAL":
+                    items.append(detail)
+        return items
+
+    def publishing(self, project: str, request: str = "control") -> Publishing:
+        return Publishing(
+            Accounts(self.db, self.context(project, request), self.policy)
+        )
+
+    def events(self, project: str) -> list[Document]:
+        items: list[Document] = []
+        for collection, fields in (
+            ("executions", ["run_id", "stage", "state"]),
+            (
+                "account_audit_logs",
+                ["run_id", "account_id", "operation", "result", "created_at"],
+            ),
+            ("platform_actions", ["run_id", "reference", "status"]),
+            ("approvals", ["run_id", "reference", "status"]),
+        ):
+            for row in (
+                self.db[collection]
+                .find(self.scope(project), {k: 1 for k in fields})
+                .sort("_id", -1)
+                .limit(100)
+            ):
+                items.append(
+                    {"source": collection, **{k: row[k] for k in fields if k in row}}
+                )
+        return items
+
+    def stop(self) -> Document:
+        self.admin()
+        stop_jobs(self.db)
+        from core.controller_config import DesktopBinding
+        from tools.computer_use.policy import Policy
+
+        for bindings in self.cfg.project_tools.values():
+            for item in bindings.values():
+                if isinstance(item, DesktopBinding):
+                    display = next(k for k, v in bindings.items() if v is item)
+                    gate = Policy(item.root, int(display.split(":")[1]))
+                    gate.change_mode("idle", end_takeover=True)
+        return {"stopped": True}

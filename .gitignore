@@ -25,3 +25,7 @@ __pycache__/
 /browser_profiles/
 *.mongoarchive*
 *.db
+
+# Dashboard build
+/dashboard/node_modules/
+/dashboard/dist/

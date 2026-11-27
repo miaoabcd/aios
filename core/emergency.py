@@ -1,0 +1,136 @@
+"""A host-wide stop survives controller restarts and remains readable with MongoDB offline."""
+
+import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+from pymongo.database import Database
+
+from core.documents import Document
+from core.locks import locked
+
+
+class EmergencyStop(ValueError):
+    """An administrator must explicitly reopen the controller."""
+
+
+def state_dir() -> Path:
+    directory = Path(
+        os.environ.get(
+            "AIOS_STATE_DIR", Path.home() / ".local/state/multiagents/control"
+        )
+    )
+    if not directory.is_absolute() or directory.resolve() != directory:
+        raise ValueError("Expected an absolute controller state directory")
+    return directory
+
+
+def stopped() -> bool:
+    return (state_dir() / "STOPPED").exists()
+
+
+def epoch() -> int:
+    try:
+        return (state_dir() / "stop-epoch").stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+def check_running() -> None:
+    if stopped():
+        raise EmergencyStop("Emergency stop is active")
+    if (state_dir() / "MAINTENANCE").exists():
+        raise EmergencyStop("Scheduled backup is draining writers")
+
+
+def private_state_dir() -> Path:
+    root = state_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = root.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("Controller state must be private")
+    return root
+
+
+@contextmanager
+def action_window() -> Generator[None, None, None]:
+    with locked(private_state_dir() / "actions.lock", shared=True):
+        check_running()
+        yield
+
+
+def mark_stopped() -> None:
+    root = private_state_dir()
+    (root / "STOPPED").touch(mode=0o600)
+    (root / "stop-epoch").touch(mode=0o600)
+    directory = os.open(root, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def stop_jobs(db: Database[Document]) -> None:
+    mark_stopped()
+    with locked(private_state_dir() / "actions.lock"):
+        _invalidate(db)
+
+
+def _invalidate(db: Database[Document]) -> None:
+    _ = db.team_requests.update_many(
+        {"status": {"$in": ["received", "waiting_worker", "waiting_master"]}},
+        {"$set": {"status": "cancelled"}},
+    )
+    _ = db.workflow_runs.update_many(
+        {
+            "queue.state": {
+                "$in": ["queued", "paused", "waiting_worker", "waiting_master"]
+            }
+        },
+        {
+            "$set": {
+                "queue.state": "done",
+                "queue.outcome": "cancelled",
+                "decision": "cancelled",
+            }
+        },
+    )
+    _ = db.workflow_runs.update_many(
+        {"queue.state": "running"}, {"$set": {"decision": "cancel_requested"}}
+    )
+    for name in ("approvals", "platform_actions"):
+        _ = db[name].update_many(
+            {"status": {"$in": ["WAITING_APPROVAL", "APPROVED"]}},
+            {
+                "$set": {
+                    "status": "INVALIDATED",
+                    "active": False,
+                    "closed_by": "emergency-stop",
+                }
+            },
+        )
+
+
+def resume(db: Database[Document]) -> None:
+    with locked(private_state_dir() / "actions.lock"):
+        if (state_dir() / "RESTORING").exists():
+            raise ValueError("Complete the database restore before resuming")
+        if not stopped():
+            return
+        _invalidate(db)
+        if db.workflow_runs.find_one({"queue.state": "running"}, {"_id": 1}):
+            raise ValueError("Reconcile running jobs before resuming")
+        if db.platform_actions.find_one({"status": "EXECUTING"}, {"_id": 1}):
+            raise ValueError("Reconcile executing publications before resuming")
+        (state_dir() / "STOPPED").unlink(missing_ok=True)
+
+
+@contextmanager
+def writer_session() -> Generator[None, None, None]:
+    # Deployment CLI sessions share this barrier with the service units and backup.
+    if "AIOS_STATE_DIR" not in os.environ and "AIOS_CONTROL_CONFIG" not in os.environ:
+        yield
+        return
+    with locked(private_state_dir() / "writers.lock", shared=True, wait=False):
+        yield

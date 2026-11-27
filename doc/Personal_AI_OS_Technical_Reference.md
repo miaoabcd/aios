@@ -1382,7 +1382,7 @@ mongorestore --host 127.0.0.1 --port 27018 \
 
 #### 最终验收清单（实际测试后勾选）
 
-以下清单覆盖全部模块。第 51 步记录每一项的本地证据，依赖真实服务或设备的项目列为待实测，第 52 步补齐证据后再勾选。模型管理、强制委派和账号专项清单也逐项验收。严格委派、隔离、故障恢复与紧急停止须在开放生产任务前通过。[实施排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan) · [模型验收](#ref-5a-6) · [委派验收](#ref-5b-7) · [账号验收](#ref-8a-10)
+逐项复验时使用[本地证据与真实环境复验表](Local_Acceptance_and_Deployment.md#验收证据)。以下清单覆盖全部模块。第 51 步记录每一项的本地证据，依赖真实服务或设备的项目列为待实测，第 52 步补齐证据后再勾选。模型管理、强制委派和账号专项清单也逐项验收。严格委派、隔离、故障恢复与紧急停止须在开放生产任务前通过。[实施排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan) · [模型验收](#ref-5a-6) · [委派验收](#ref-5b-7) · [账号验收](#ref-8a-10)
 
 ##### 基础能力
 - [ ] Codex CLI 非交互执行
@@ -1804,12 +1804,10 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | POST | /plans | 提交结构化计划（Master 服务身份） |
 | POST | /admin/models/{id}/select | 管理员选择已验证 profile（如支持） |
 
-API 开发完成后测试启动：
+在已载入控制器私有环境的仓库根目录启动 API。
 
 ```bash
-cd ~/aios
-source .venv/bin/activate
-uvicorn api.main:app --host 127.0.0.1 --port 8080
+.venv/bin/python -B -m tools.services run api
 ```
 
 必须验证身份认证及授权，即使监听 loopback。Worker 不得访问审批 API。生产建议使用独立 Unix socket 权限或认证的内部服务、HTTPS/SSH/VPN、CSRF 防护及日志脱敏。
@@ -2182,7 +2180,7 @@ Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`
 - [ ] 浏览器和 Computer Use 无法旁路真实账号写入审批；否则只开放人工操作。
 - [ ] 密文备份及密钥恢复测试通过；MongoDB 停止后新授权失败关闭。
 
-先使用本地模拟网站和 mock X API，无需真实账号或实际发帖；测试通过后由用户单独授权真实账号。账号模块属于待开发设计，不是已经存在的 Hermes/LangGraph 原生功能。
+账号模块在控制器中实现。模拟网站和回环平台的验收记录、真实 OAuth 与发帖所需的单独授权见[本地验收与真实接入](Local_Acceptance_and_Deployment.md)。
 
 ## 完整架构
 

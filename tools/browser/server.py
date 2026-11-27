@@ -21,6 +21,7 @@ from mcp.server.lowlevel import Server
 from mcp.types import CallToolResult, Tool
 
 from core.documents import Document
+from core.emergency import check_running, epoch
 from core.locks import locked
 from core.resources import default_resource_root, use_resource
 from core.tool_receipts import record
@@ -67,6 +68,7 @@ async def gateway(
     validate_owner: Callable[[], None],
     audit: Path | None = None,
 ) -> None:
+    started_epoch = epoch()
     registry = {
         t.name: t for t in (await client.list_tools()).tools if t.name in ALLOWED
     }
@@ -82,6 +84,9 @@ async def gateway(
 
     @server.call_tool()
     async def call_tool(name: str, arguments: Document) -> CallToolResult:
+        check_running()
+        if started_epoch != epoch():
+            raise ValueError("Browser session predates emergency stop")
         validate_owner()
         if name not in registry:
             raise ValueError("Browser operation outside the allowed set")

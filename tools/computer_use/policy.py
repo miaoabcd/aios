@@ -11,6 +11,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from core.documents import Document
+from core.emergency import check_running, epoch
 from core.locks import locked
 
 
@@ -19,6 +20,7 @@ class Grant(BaseModel):
     token: str = ""
     expires: float = 0
     remaining: int = 0
+    stop_epoch: int = 0
 
 
 class Policy:
@@ -62,6 +64,7 @@ class Policy:
             _ = stream.write(json.dumps(event) + "\n")
 
     def grant(self, seconds: int, actions: int) -> str:
+        check_running()
         if not 1 <= seconds <= 86400 or not 1 <= actions <= 100000:
             raise ValueError("Invalid grant duration or action limit")
         with locked(self.directory / "gate"):
@@ -74,6 +77,7 @@ class Policy:
             self._save(
                 Grant(
                     mode="worker",
+                    stop_epoch=epoch(),
                     token=token,
                     expires=time.time() + seconds,
                     remaining=actions,
@@ -90,9 +94,11 @@ class Policy:
             self.record(mode, "allowed")
 
     def _check(self, token: str) -> Grant:
+        check_running()
         state = self._read()
         if (
             state.mode != "worker"
+            or state.stop_epoch != epoch()
             or not secrets.compare_digest(token, state.token)
             or state.expires <= time.time()
         ):

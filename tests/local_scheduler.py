@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import patch
 from urllib.parse import quote
 
 from core.documents import Document, document, load_document, string_field
@@ -18,7 +19,7 @@ from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
 from tests.workspace import override
 from tools.local_tasks import Config
 from workflows.scheduling import Scheduler
-from workflows.verification import RecoveryError
+from workflows.verification import RecoveryError, VerifierError
 
 
 class LocalSchedulerTests(AuthenticatedMongoTestCase):
@@ -146,6 +147,82 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             self.cli("submit", "--task", "Fix value", "--request", name, *args),
             "run_id",
         )
+
+    def test_verified_bot_transport_and_redelivery(self):
+        from core.control import Access
+        from core.team_policy import Management
+        from tests.control_runtime import platform
+        from tools.local_tasks import Arguments, execute
+        from tools.telegram_bot import Bot, Gateway
+
+        chat = 2881
+        actor = {"principal": f"telegram-{chat}", "projects": [self.project]}
+        access = Access.model_validate(
+            {"tokens": {}, "bot_id": 556, "telegram": {str(chat): actor}}
+        )
+        cfg = self.config.model_copy(update={"principal_id": actor["principal"]})
+        policy = Management.model_validate({"version": "bot", "agents": {}})
+
+        def message(n: int, command: str) -> Document:
+            return {
+                "update_id": n,
+                "message": {
+                    "text": command,
+                    "chat": {"id": chat, "type": "private"},
+                    "from": {"id": chat, "is_bot": False},
+                    "message_id": n,
+                },
+            }
+
+        with platform() as (origin, _, calls):
+            gateway = Gateway(self.db, cfg, policy, access, Bot("fixture", origin))
+            submit = message(1, "/fix repair calculation")
+            gateway.message(submit)
+            gateway.message(submit)
+            self.assertEqual(
+                [c["method"] for c in calls], ["sendMessage", "sendMessageDraft"]
+            )
+            gateway.refresh()
+            self.assertEqual(calls[-1]["method"], "editMessageText")
+            self.assertEqual(calls[-1]["message_id"], 1)
+            run = cfg.context(self.project, f"tg-556-{chat}-1").run_id
+            outcome = execute(
+                self.db, cfg, Arguments(action="run", project=self.project, run_id=run)
+            )
+            self.assertEqual(outcome["status"], "review_received")
+            gateway.refresh()
+            gateway.refresh()
+            self.assertEqual([c["method"] for c in calls].count("sendDocument"), 1)
+            self.assertEqual(str(calls[-1]["chat_id"]), str(chat))
+            report = load_document(string_field(calls[-1], "document"))
+            self.assertEqual(report["run_id"], run)
+            self.assertIn("return 1", string_field(report, "patch"))
+            self.assertEqual(
+                load_document(string_field(calls[-1], "reply_parameters")),
+                {"message_id": 1},
+            )
+            gateway.message(message(2, "/fix cancel this"))
+            run2 = cfg.context(self.project, f"tg-556-{chat}-2").run_id
+            gateway.message(message(3, "/stop " + run2))
+            gateway.refresh()
+            self.assertIn("已取消", string_field(calls[-1], "text"))
+            self.assertEqual([c["method"] for c in calls].count("sendDocument"), 1)
+            gateway.message(message(4, "/fix verifier failure"))
+            with patch(
+                "tools.telegram_reply.LocalPlanSubmission.get_task_result",
+                side_effect=VerifierError(self.root / "TEST_ONLY"),
+            ):
+                gateway.refresh()
+            self.assertIn("暂缓交付", string_field(calls[-1], "text"))
+            self.assertNotIn("TEST_ONLY", str(calls))
+            self.assertEqual([c["method"] for c in calls].count("sendDocument"), 1)
+            # Force an unavailable worker through the same admitted configuration path.
+            missing = cfg.model_copy(update={"workers": {}})
+            offline = Gateway(self.db, missing, policy, access, Bot("fixture", origin))
+            offline.message(message(6, "/fix unavailable"))
+            offline.refresh()
+            self.assertIn("未注册", string_field(calls[-1], "text"))
+            self.assertEqual([c["method"] for c in calls].count("sendDocument"), 1)
 
     def test_cli_priority_dependencies_and_results(self):
         first = self.submit("first", "--priority", "-5")

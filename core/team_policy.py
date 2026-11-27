@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from workflows.plans import Name, Objective
+from core.identifiers import Name, Objective
 
 Mode = Literal["single", "pipeline", "parallel", "debate", "review_repair"]
 Role = Literal[
@@ -228,6 +228,7 @@ class TeamRequest(PolicyModel):
     objective: Objective
     kind: Kind | None = None
     single_role: Role | None = None
+    account_reads: dict[Role, tuple[Name, ...]] = Field(default_factory=dict)
     mode: Mode | None = None
     data_class: DataClass = "internal"
     assignments: dict[Role, Name] = Field(default_factory=dict)

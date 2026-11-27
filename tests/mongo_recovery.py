@@ -74,6 +74,7 @@ def controller(uri: str, password: str, root: Path, run_id: str, crash: bool) ->
 
 
 class AuthenticatedMongoTestCase(WorkspaceTest):
+    database_name: ClassVar[str] = DB
     uri: ClassVar[str]
     password: ClassVar[str]
     reader_password: ClassVar[str]
@@ -81,7 +82,7 @@ class AuthenticatedMongoTestCase(WorkspaceTest):
 
     @property
     def db(self) -> Database[Document]:
-        return self.mongo[DB]
+        return self.mongo[self.database_name]
 
     @classmethod
     @override
@@ -116,9 +117,18 @@ class AuthenticatedMongoTestCase(WorkspaceTest):
         with client(cls.uri) as bootstrap:
             _ = bootstrap.admin.command("createUser", "bootstrap", pwd=admin_password, roles=["userAdminAnyDatabase"])
         with client(cls.uri, username="bootstrap", password=admin_password, authSource="admin") as admin:
-            _ = admin[DB].command("createUser", "controller", pwd=cls.password, roles=["readWrite"])
-            _ = admin[DB].command("createUser", "reader", pwd=cls.reader_password, roles=["read"])
-        cls.mongo = client(cls.uri, username="controller", password=cls.password, authSource=DB)
+            _ = admin[cls.database_name].command(
+                "createUser", "controller", pwd=cls.password, roles=["readWrite"]
+            )
+            _ = admin[cls.database_name].command(
+                "createUser", "reader", pwd=cls.reader_password, roles=["read"]
+            )
+        cls.mongo = client(
+            cls.uri,
+            username="controller",
+            password=cls.password,
+            authSource=cls.database_name,
+        )
         cls.addClassCleanup(cls.mongo.close)
 
 
@@ -274,13 +284,16 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
         submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
         run_id = receipt["run_id"]
         stop = self.stop_message(run_id, 51)
-        self.install("codex", """
+        self.install(
+            "codex",
+            """
             import os, signal, subprocess, sys, time
             signal.signal(signal.SIGCHLD, signal.SIG_IGN)
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
-            (Path.home() / "pids").write_text(f"{os.getpid()} {child.pid}")
+            (Path.home() / "pids").write_text(f"{os.readlink('/proc/self/ns/pid')} {os.getpid()} {child.pid}")
             time.sleep(10)
-        """)
+        """,
+        )
         workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
                                     worker_path=submission.context.worker_path, timeout=12)
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -291,13 +304,27 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
                 time.sleep(0.02)
             self.assertTrue(pids.exists(), "Worker did not start")
             self.assertEqual(submission.get_task_status()["status"], "prepare_started")
+            namespace, *inside = pids.read_text().split()
+            host_pids: list[Path] = []
+            for ns in Path("/proc").glob("[0-9]*/ns/pid"):
+                try:
+                    proc = ns.parents[1]
+                    if os.readlink(ns) == namespace and any(
+                        line.split()[-1] in inside
+                        for line in (proc / "status").read_text().splitlines()
+                        if line.startswith("NSpid:")
+                    ):
+                        host_pids.append(proc)
+                except (FileNotFoundError, PermissionError, ProcessLookupError):
+                    continue
+            self.assertEqual(len(host_pids), 2)
             stop_receipt = receive_update(self.db, routes, stop)
             self.assertEqual(stop_receipt["request_id"], request)
             self.assertIn(stop_receipt["status"], {"cancel_requested", "cancelled"})
             self.assertEqual(result.result(timeout=4).get("status"), "cancelled")
 
-        for pid in pids.read_text().split():
-            stat = Path(f"/proc/{int(pid)}/stat")
+        for proc in host_pids:
+            stat = proc / "stat"
             if stat.exists():
                 self.assertEqual(stat.read_text().split(") ")[1].split()[0], "Z")
         self.assertEqual(receive_update(self.db, routes, stop)["status"], "cancelled")
@@ -358,20 +385,17 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
         routes, request = self.telegram_request(41)
         submission, _, receipt = self.admit_fix(load_telegram_context(self.db, request))
         run_id = receipt["run_id"]
-        # Start the real verifier for the baseline, then make its retest process time out.
-        launcher = self.root / "verify-python"
-        _ = launcher.write_text(f"#!{sys.executable}\n" + dedent(f"""\
-            import os, sys, time
-            from pathlib import Path
-            if 'return a - b' in Path('calculator.py').read_text():
-                time.sleep(30)
-            os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])
-        """))
-        launcher.chmod(0o700)
+        # The original test fails on the baseline, then times out inside the real sandbox on the fix.
+        test = self.root / "project/test_calculator.py"
+        _ = test.write_text(
+            test.read_text().replace(
+                "self.assertEqual(subtract(2, 5), -3)",
+                "if subtract(2, 5) == -3: __import__('time').sleep(30)\n        self.assertEqual(subtract(2, 5), -3)",
+            )
+        )
         workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
                                     worker_path=submission.context.worker_path, timeout=2)
-        with mock_patch.object(sys, "executable", str(launcher)):
-            state = workflow.resume(run_id)
+        state = workflow.resume(run_id)
         self.assertEqual(state.get("status"), "verifier_error")
         self.assertEqual(submission.get_task_result(), {"run_id": run_id, "request_id": request, "status": "verifier_error"})
         self.assertEqual(build_reply(self.db, routes, request), {"method": "sendMessage", "chat_id": 101,

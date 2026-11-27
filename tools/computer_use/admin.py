@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import NoReturn
 
+from core.emergency import check_running, epoch
 from core.locks import locked
 
 from .desktop import Desktop
@@ -54,7 +55,11 @@ def child(
 
 
 def supervise(processes: list[subprocess.Popen[bytes]]) -> NoReturn:
+    started_epoch = epoch()
     while all(process.poll() is None for process in processes):
+        check_running()
+        if started_epoch != epoch():
+            raise RuntimeError("Desktop lease predates emergency stop")
         time.sleep(0.2)
     raise RuntimeError("A desktop service exited")
 

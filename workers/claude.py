@@ -6,7 +6,7 @@ from typing import Literal
 
 from core.documents import is_document, load_json
 
-from ._process import CommandOutput, capture_command
+from ._process import CommandOutput, capture_command, engineering_runtime
 from .mcp import StdioTool, cli_tool_args
 from .reply import WorkerReply, review_prompt
 from .session import NativeSession, turn_workspace
@@ -59,10 +59,32 @@ def run_claude(
         "--tools", "Read,Edit", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
     ]
     persistence = ["--no-session-persistence"] if session is None else (["--resume", session.previous] if session.previous else [])
-    command = ["claude", "-p", *(["--model", model] if model else []), "--restricted" if servers else "--safe-mode", *tools, "--strict-mcp-config", *cli_tool_args("claude", servers),
-               "--disable-slash-commands", *persistence, "--output-format", "json"]
-    output = capture_command(command, prompt, workspace, log_root, worker_home=worker_home,
-                             worker_path=worker_path, timeout=timeout, stdout_name="stdout.json")
+    with engineering_runtime(
+        "claude", worker_home, workspace, worker_path, servers, timeout, read_only
+    ) as bound:
+        command = [
+            "claude",
+            "-p",
+            *(["--model", model] if model else []),
+            "--restricted" if servers else "--safe-mode",
+            *tools,
+            "--strict-mcp-config",
+            *cli_tool_args("claude", bound),
+            "--disable-slash-commands",
+            *persistence,
+            "--output-format",
+            "json",
+        ]
+        output = capture_command(
+            command,
+            prompt,
+            workspace,
+            log_root,
+            worker_home=worker_home,
+            worker_path=worker_path,
+            timeout=timeout,
+            stdout_name="stdout.json",
+        )
     reply = _parse_claude_reply(output, "review_received" if read_only else "completed")
     if session is not None and reply.status in ("completed", "review_received"):
         session.completed(output.stdout_path, "claude")

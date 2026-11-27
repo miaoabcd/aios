@@ -14,6 +14,8 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from core.documents import Document, document, is_document, string_field
+from core.emergency import action_window
+from core.identifiers import Name, Objective
 
 from .artifacts import verified_task_result
 from .pipeline import (
@@ -24,9 +26,6 @@ from .pipeline import (
     select_worker,
 )
 from .verification import RecoveryError, running_verifier
-
-Name = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$")]
-Objective = Annotated[str, Field(min_length=1, max_length=8192, pattern=r"\S")]
 
 
 class _StrictModel(BaseModel):
@@ -261,6 +260,7 @@ class LocalPlanSubmission:
             raise ResultVerificationError("Task result evidence could not be verified") from None
         return {**progress, **result}
 
+    @action_window()
     def submit(self, **arguments: object) -> SubmissionReceipt:
         plan = FixPlan.model_validate(arguments)
         context = self.context

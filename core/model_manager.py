@@ -119,11 +119,23 @@ class ModelManager:
         history: list[Document] | None = None,
     ) -> T:
         plan = self.policy
-        primary = plan.profiles.get(plan.primary or "")
+        selected = self.db.model_selection.find_one({"_id": plan.fingerprint()}) or {}
+        first = str(selected.get("profile", plan.primary or "")) or None
+        if first not in (plan.primary, plan.approved_fallback):
+            raise WaitingMaster("Master selection is outside the approved policy")
+        order = list(
+            dict.fromkeys(
+                (
+                    first,
+                    plan.approved_fallback if first == plan.primary else plan.primary,
+                )
+            )
+        )
+        primary = plan.profiles.get(first or "")
         shared_limited = False
         if probe is not None and probe not in plan.profiles:
             raise ValueError("Unknown profile")
-        for name in (probe,) if probe else (plan.primary, plan.approved_fallback):
+        for name in (probe,) if probe else order:
             if name is None:
                 continue
             p = plan.profiles[name]
@@ -141,7 +153,7 @@ class ModelManager:
                 not p.enabled
                 or data_class not in p.classes
                 or (
-                    name != plan.primary
+                    name != first
                     and shared_limited
                     and primary
                     and primary.quota_group == p.quota_group
@@ -156,12 +168,13 @@ class ModelManager:
                     "run_id": run_id,
                     "profile": name,
                     "provider": p.provider,
+                    "quota_group": p.quota_group,
                     "model": p.model,
                     "policy_version": plan.version,
-                    "fallback": name != plan.primary,
+                    "fallback": name != first,
                     "selection_reason": "health probe"
                     if probe
-                    else ("approved fallback" if name != plan.primary else "primary"),
+                    else ("approved fallback" if name != first else "primary"),
                     "attempt": attempt + 1,
                     "started": time.time(),
                 }

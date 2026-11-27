@@ -106,8 +106,9 @@ flowchart TD
 
 | 组件 / Component | 源码与设计 / Source and design |
 | --- | --- |
-| Telegram 请求绑定与结果回复 / Request binding and replies | [Ingress](tools/telegram_ingress.py) · [Reply verification](tools/telegram_reply.py) · [Telegram commands](doc/Personal_AI_OS_Technical_Reference.md#ref-8-3) |
-| Web、API 与审批 / Dashboard, API, and approvals | [API](doc/Personal_AI_OS_Technical_Reference.md#ref-8-1) · [Dashboard](doc/Personal_AI_OS_Technical_Reference.md#ref-8-2) · [Approvals](doc/Personal_AI_OS_Technical_Reference.md#ref-8-5) |
+| Telegram 请求绑定与结果回复 / Request binding and replies | [Bot API gateway](tools/telegram_bot.py) · [Ingress](tools/telegram_ingress.py) · [Reply verification](tools/telegram_reply.py) · [Telegram commands](doc/Personal_AI_OS_Technical_Reference.md#ref-8-3) |
+| Web、API 与审批 / Dashboard, API, and approvals | [FastAPI](api/main.py) · [Dashboard](dashboard/src/App.tsx) · [Approvals](core/approvals.py) |
+| 外部账号与运维 / Accounts and operations | [Account policies](core/accounts.py) · [Publishing](workflows/publishing.py) · [Services](tools/services.py) · [Backup and restore](tools/operations.py) |
 | 任务入口与 Hermes / Task entry and planning | [CLI](tools/team.py) · [Hermes integration](tools/hermes_team.py) · [MCP gateway](tools/team_gateway.py) |
 | Worker 能力与模型预算 / Capabilities and budgets | [Agent registry](core/agent_registry.py) · [Model manager](core/model_manager.py) |
 | 调度、工作流与记忆 / Scheduling, workflows, and memory | [Scheduler](workflows/scheduling.py) · [Collaboration](workflows/collaboration.py) · [Project store](workflows/team_store.py) |
@@ -123,7 +124,9 @@ From the repository root on Linux, create the Python 3.10 environment, install t
 
 ```bash
 python3.10 -m venv .venv
-.venv/bin/python -m pip install -r requirements-recovery.lock -r requirements-gateway.lock
+.venv/bin/python -m pip install -r requirements-control.lock
+npm --prefix dashboard ci
+npm --prefix dashboard run build
 .venv/bin/python -B -m tools.team --help
 .venv/bin/python -B -m unittest discover
 ```
@@ -131,3 +134,7 @@ python3.10 -m venv .venv
 运行实际任务需要 Git、Bubblewrap、所选 Worker CLI 和经过认证的 MongoDB 连接。将包含数据库名的 URI 放入控制器环境变量 `AIOS_MONGO_URI`，在项目配置中指定工作目录、Worker 专用 HOME 和成果目录。手册中的 `demo` 示例演示如何依次执行 `submit`、`run` 和 `result`。[控制器配置](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [团队策略示例](config/team.example.json) · [完整任务示例](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
 
 To run a task, install Git, Bubblewrap, and the selected worker CLI. Set `AIOS_MONGO_URI` in the controller environment to an authenticated MongoDB URI with a database name. Configure the project workspace, dedicated worker homes, and artifact directory. The guide's `demo` project walks through `submit`, `run`, and `result`. [Controller setup (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [Example team policy](config/team.example.json) · [Worked example (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
+
+本机部署、Web 登录、Telegram 身份绑定、审批、急停和灾难恢复的操作说明见[部署手册](doc/Local_Acceptance_and_Deployment.md)。
+
+For local deployment, console access, Telegram identity binding, approvals, emergency stop and disaster recovery, see the [operations guide (Chinese)](doc/Local_Acceptance_and_Deployment.md).

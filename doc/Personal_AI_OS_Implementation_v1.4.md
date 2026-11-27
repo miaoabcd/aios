@@ -6,7 +6,7 @@
 
 ## 实施排期
 
-按一人串行开发估算，以工作日计。表中保留各步最初估算。第 44–48 步已完成本地验收。第 49–51 步预计还需 **16–26 个工作日**，第 52 步预计 **3–6 个工作日**。估算包含实现、测试和文档，用户确认、账号开通及外部服务等待时间另计。每步报告验收结果，由用户确认后进入下一步。代码与验收沿用仓库的 Ruff、BasedPyright 和提交前检查规则。
+表中保留最初的工作日估算。第 44–51 步的本地交付和第 52 步的项目专用数据库准备详见[运行手册与验收证据](Local_Acceptance_and_Deployment.md)。真实主机开机、MacBook、授权模型、Telegram 及平台账号按第二阶段复验。
 
 ### 第一阶段 · 本地完成全部功能
 
@@ -384,8 +384,12 @@ binding=(--config secrets/controller.json --project demo --account A --reference
 
 **备份与恢复。** 随 MongoDB 备份保留 `credentials`，将对应版本的密钥存入独立的加密备份。恢复到隔离环境后，先恢复密文，再以原版本名和权限恢复密钥，运行 `verify`。旧数据库备份反映备份时的状态，恢复后应核对其后的撤销记录再启用账号。
 
-以下集成测试在独立目录生成测试密钥，使用认证 MongoDB 及 `mongodump`、`mongorestore` 复验恢复，并从协作 Worker 的 Bubblewrap 环境检查密钥和数据库连接信息的可见性。隔离验收覆盖 `workers.native_runtime` 路径。旧版补丁流水线的独立进程未纳入此次隔离验收。真实平台账号的接入和验收安排在第 52 步。
+以下集成测试在独立目录生成测试密钥，使用认证 MongoDB 及 `mongodump`、`mongorestore` 复验恢复，并从协作 Worker 的 Bubblewrap 环境检查密钥和数据库连接信息的可见性。固定补丁流水线和协作 Worker 均使用 `workers.native_runtime` 的隔离挂载。真实平台账号的接入和验收安排在第 52 步。
 
 ```bash
 .venv/bin/python -B -m unittest -v tests.vault_runtime
 ```
+
+### 第 49.3–52 步 · 账号、管理界面与部署
+
+账号登记、审核发布、Web 与 Telegram 入口、systemd、急停、备份还原和真实接入顺序见[本地验收与真实接入](Local_Acceptance_and_Deployment.md)。

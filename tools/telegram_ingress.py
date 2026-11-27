@@ -13,9 +13,9 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from core.documents import Document, string_field
+from core.identifiers import Objective
 from workflows.plans import (
     LocalPlanSubmission,
-    Objective,
     ProjectBinding,
     RequestContext,
 )
@@ -92,6 +92,9 @@ def receive_update(db: Database[Document], routes: TelegramRoutes, update: objec
             raise ValueError("Unknown task for this private chat")
         _record_message(db, context, {"source": "telegram_stop", "target_run_id": run_id})
         return LocalPlanSubmission(db, target, {}).cancel(run_id)
+    from core.emergency import check_running
+
+    check_running()
     objective = _OBJECTIVE.validate_python(parts[1].strip())
     _record_message(db, context, {"source": "telegram", "objective": objective})
     return {"status": "received", "request_id": context.request_id, "project_id": context.project_id,
@@ -149,4 +152,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from core.emergency import writer_session
+
+    with writer_session():
+        main()

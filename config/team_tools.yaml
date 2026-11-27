@@ -1,6 +1,6 @@
 master_tools:
   default: deny
   allowed_gateway: aios-orchestrator
-  allowed_operations: [list_agents, submit_plan, get_task_status, get_task_result, list_artifacts, get_project_context]
+  allowed_operations: [list_agents, submit_plan, get_task_status, get_task_result, list_artifacts, get_project_context, list_accounts, list_drafts, request_publish]
   native_tools: []
   fail_closed: true

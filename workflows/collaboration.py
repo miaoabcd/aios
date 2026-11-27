@@ -28,6 +28,8 @@ from core.documents import (
     is_string_list,
     string_field,
 )
+from core.emergency import action_window, private_state_dir
+from core.locks import locked
 from core.model_manager import ModelManager
 from core.team_policy import (
     ROLE_GUIDES,
@@ -113,6 +115,7 @@ class Collaboration:
         )
         self.heartbeat: threading.Lock = threading.Lock()
 
+    @action_window()
     def intent(self, req: TeamRequest) -> None:
         source = {
             **self.scope,
@@ -127,7 +130,10 @@ class Collaboration:
             raise ValueError("Request already binds different instructions") from None
 
     def waiting(self, reason: str) -> Document:
-        _ = self.db.team_requests.update_one(self.scope, {"$set": {"status": reason}})
+        if not self.db.team_requests.update_one(
+            {**self.scope, "status": {"$ne": "cancelled"}}, {"$set": {"status": reason}}
+        ).matched_count:
+            return self.status()
         return {
             "run_id": self.ctx.run_id,
             "request_id": self.ctx.request_id,
@@ -171,7 +177,9 @@ class Collaboration:
             ]
         if mode == "pipeline" and ("pm" in req.assignments or "pm" in req.models):
             roles.insert(0, "pm")
-        if set(req.assignments) - set(roles) or set(req.models) - set(roles):
+        if (set(req.assignments) | set(req.models) | set(req.account_reads)) - set(
+            roles
+        ):
             raise ValueError("Override outside the selected workflow")
         candidates: dict[Role, list[str]] = {}
         for role in roles:
@@ -227,6 +235,7 @@ class Collaboration:
             raise WorkerBlocked("No eligible independent worker assignment")
         return chosen
 
+    @action_window()
     def submit(self, req: TeamRequest, tools: Mapping[str, StdioTool]) -> Document:
         mode = req.mode or ROUTES[req.task_kind()]
         if req.rounds > self.policy.max_rounds:
@@ -274,12 +283,27 @@ class Collaboration:
             "queue_spec": QueueSpec(resources=req.resources).model_dump(mode="json"),
             "queue": {"state": "queued", "created": time.time()},
         }
-        try:
-            _ = self.db.workflow_runs.insert_one(row)
-        except DuplicateKeyError:
-            if not self.db.workflow_runs.find_one({**self.scope, **immutable}):
-                raise ValueError("Conflicting request") from None
+        with locked(private_state_dir() / "team-admission.lock"):
+            if self.db.team_requests.find_one(
+                {**self.scope, "status": "cancelled"}, {"_id": 1}
+            ):
+                return self.status()
+            try:
+                _ = self.db.workflow_runs.insert_one(row)
+            except DuplicateKeyError:
+                if not self.db.workflow_runs.find_one({**self.scope, **immutable}):
+                    raise ValueError("Conflicting request") from None
         return self.status()
+
+    def cancel_pending(self) -> bool:
+        with locked(private_state_dir() / "team-admission.lock"):
+            if self.db.workflow_runs.find_one(self.scope, {"_id": 1}):
+                return False
+            return bool(
+                self.db.team_requests.update_one(
+                    self.scope, {"$set": {"status": "cancelled"}}
+                ).matched_count
+            )
 
     def record(self) -> Document:
         row = self.db.workflow_runs.find_one(self.scope)
@@ -490,6 +514,15 @@ class Collaboration:
             else [],
             "acceptance": "Return one JSON object with text, verdict (pass/revise/information), and files (replacement text keyed by editable filename). Review and QA require pass or revise. Cite evidence and preserve disagreements. Optionally send messages to assigned roles using messages: [{recipient,type,content}].",
         }
+        if accounts := req.account_reads.get(role):
+            from core.accounts import Accounts
+            from workflows.publishing import Publishing
+
+            handler = Publishing(Accounts(self.db, self.ctx, self.policy))
+            material["account_observations"] = {
+                account: handler.read(account, role)
+                for account in dict.fromkeys(accounts)
+            }
         if role == "qa" and self.ctx.test_file is not None:
             material["controller_test"] = self.verify_sources(rev, stage)
         from tools.team_skills import ROOT

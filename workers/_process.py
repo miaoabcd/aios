@@ -4,14 +4,16 @@ import os
 import signal
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from core.cancellation import cancellation_check
+from workers.mcp import StdioTool
 
 command_wrapper = ContextVar[Callable[[list[str]], list[str]] | None](
     "command_wrapper", default=None
@@ -89,3 +91,43 @@ def capture_command(
                 os.killpg(process.pid, signal.SIGKILL)
             raise
     return CommandOutput(process.returncode, stdout_path, stderr_path)
+
+
+@contextmanager
+def engineering_runtime(
+    engine: Literal["codex", "claude"],
+    home: Path,
+    workspace: Path,
+    path: str,
+    servers: Mapping[str, StdioTool] | None,
+    timeout: float,
+    read_only: bool,
+) -> Generator[Mapping[str, StdioTool] | None, None, None]:
+    if command_wrapper.get() is not None:
+        yield servers
+        return
+    from core.team_policy import Agent
+    from workers.native_runtime import native_runtime
+
+    agent = Agent.model_validate(
+        {
+            "engine": engine,
+            "home": home,
+            "roles": ["reviewer" if read_only else "engineer"],
+            "model_origin": os.environ.get("AIOS_" + engine.upper() + "_MODEL_ORIGIN"),
+        }
+    )
+    with native_runtime(
+        agent,
+        workspace,
+        path,
+        servers,
+        timeout,
+        preserve_paths=True,
+        writable=not read_only,
+    ) as (wrap, bound):
+        token = command_wrapper.set(wrap)
+        try:
+            yield bound
+        finally:
+            command_wrapper.reset(token)

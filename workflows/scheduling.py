@@ -19,6 +19,7 @@ from pymongo.errors import DuplicateKeyError
 from core.agent_registry import WorkerBlocked
 from core.cancellation import TaskCancelled
 from core.documents import Document, document, string_field
+from core.emergency import action_window, stopped
 from core.locks import ResourceBusy
 from core.model_manager import WaitingMaster
 from core.resources import default_resource_root, reserve_resources
@@ -160,6 +161,8 @@ class Lease:
         }
 
     def check(self, *, boundary: bool = False) -> None:
+        if stopped():
+            raise TaskCancelled()
         if time.monotonic() < self.next_renewal and not boundary:
             return
         expiry = time.time() + self.ttl
@@ -336,6 +339,7 @@ class Scheduler:
         if not update.matched_count:
             raise ValueError("Task has already been scheduled or finished")
 
+    @action_window()
     def claim(self, context: RequestContext) -> Lease | None:
         run_id = context.run_id
         scope: Document = {

@@ -1,6 +1,7 @@
 """Expose a single native client, its own HOME, and explicitly bound transports."""
 
 import ipaddress
+import os
 import selectors
 import shutil
 import socket
@@ -14,6 +15,7 @@ from urllib.parse import urlsplit
 
 from typing_extensions import override
 
+from core.emergency import state_dir
 from core.team_policy import Agent
 from core.vault_keys import vault_directory
 from tools.linux_runtime import isolated_command
@@ -30,6 +32,9 @@ def native_runtime(
     path: str,
     tools: Mapping[str, StdioTool] | None,
     timeout: float,
+    *,
+    preserve_paths: bool = False,
+    writable: bool = False,
 ) -> Generator[
     tuple[Callable[[list[str]], list[str]], dict[str, StdioTool]], None, None
 ]:
@@ -37,10 +42,13 @@ def native_runtime(
     if not native:
         raise ValueError("Native executable missing: " + agent.engine)
     exe = Path(native).resolve(strict=True)
-    inside = "/job/" + workspace.name
+    inside = str(workspace.resolve()) if preserve_paths else "/job/" + workspace.name
     args = isolated_command(agent.home, cwd=inside)
+    if preserve_paths:
+        home = str(agent.home.resolve())
+        args += ["--bind", home, home, "--setenv", "HOME", home]
     args += [
-        "--ro-bind",
+        "--bind" if writable else "--ro-bind",
         str(workspace),
         inside,
         "--dir",
@@ -79,6 +87,12 @@ def native_runtime(
             if header.startswith(b"#!") and b"python" in header
             else [entry]
         )
+    if header.startswith(b"#!") and b"python" in header:
+        interpreter_path = Path(os.fsdecode(header[2:].strip().split()[0]))
+        environment = interpreter_path.parent.parent
+        if interpreter_path.is_absolute() and (environment / "pyvenv.cfg").is_file():
+            args += ["--ro-bind", str(environment), "/opt/worker-venv"]
+            runner = ["/opt/worker-venv/bin/python", entry]
     if agent.engine == "gemini":
         args += ["--ro-bind", str(ROOT / "tools/native_env.py"), "/opt/native-env.py"]
         runner = [
@@ -172,11 +186,30 @@ def native_runtime(
                 *runner,
             ]
 
-        protected = vault_directory().resolve()
+        protected = [
+            vault_directory().resolve(),
+            state_dir() / "profiles",
+            ROOT / "secrets",
+            ROOT / "data/local/socket",
+            ROOT / "backups",
+        ]
+        protected.extend(
+            Path(os.environ[key]).resolve()
+            for key in (
+                "AIOS_CONTROL_CONFIG",
+                "AIOS_ACCESS_FILE",
+                "AIOS_BOT_TOKEN_FILE",
+                "AIOS_TEAM_POLICY",
+            )
+            if key in os.environ
+        )
         for index, flag in enumerate(args):
             if flag in ("--bind", "--ro-bind"):
                 mount = Path(args[index + 1]).resolve()
-                if protected.is_relative_to(mount) or mount.is_relative_to(protected):
+                if any(
+                    item.is_relative_to(mount) or mount.is_relative_to(item)
+                    for item in protected
+                ):
                     raise ValueError(
                         "Worker mount overlaps the controller credential vault"
                     )

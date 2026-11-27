@@ -17,8 +17,10 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document, string_field
+from core.emergency import action_window
+from core.identifiers import Name
 from core.team_policy import Management, PolicyModel, digest
-from workflows.plans import Name, RequestContext
+from workflows.plans import RequestContext
 
 # Leave room in MongoDB's single-document limit for the snapshot and decision.
 MEDIA_BYTES = 8 * 1024 * 1024
@@ -146,6 +148,9 @@ class Approval:
             )
         return {**draft.model_dump(exclude={"media"}), "media": media}, blobs
 
+    def snapshot(self, raw: bytes) -> Document:
+        return self._freeze(raw)[0]
+
     def _hash(self, snapshot: Document, ttl: int) -> str:
         return digest(
             [self.reference, self.scope, self.policy, "operator", ttl, snapshot]
@@ -161,6 +166,7 @@ class Approval:
             {"$set": {"status": "EXPIRED", "active": False}},
         )
 
+    @action_window()
     def request(self, raw: bytes, ttl: int) -> Document:
         self._check_run()
         if not 1 <= ttl <= 86400:
@@ -275,16 +281,17 @@ class Approval:
             "action_hash": expected_hash,
         }
         if command == "approve":
-            return self._transition(
-                {**conditions, **self.policy},
-                {
-                    "status": "APPROVED",
-                    "approved_by": self.ctx.principal_id,
-                    "approved_hash": expected_hash,
-                    "nonce": secrets.token_urlsafe(32),
-                },
-                "approved_at",
-            )
+            with action_window():
+                return self._transition(
+                    {**conditions, **self.policy},
+                    {
+                        "status": "APPROVED",
+                        "approved_by": self.ctx.principal_id,
+                        "approved_hash": expected_hash,
+                        "nonce": secrets.token_urlsafe(32),
+                    },
+                    "approved_at",
+                )
         if command == "invalidate":
             conditions["status"] = {"$in": ["APPROVED", "WAITING_APPROVAL"]}
         return self._transition(
@@ -297,6 +304,7 @@ class Approval:
             "closed_at",
         )
 
+    @action_window()
     def claim(self, raw: bytes) -> Document:
         self._check_run()
         snapshot, _ = self._freeze(raw)

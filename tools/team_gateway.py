@@ -9,11 +9,13 @@ from typing import cast
 from mcp.server.lowlevel import Server
 from mcp.types import Tool
 
-from core.documents import Document, document
+from core.accounts import Accounts
+from core.documents import Document, document, string_field
 from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
 from core.team_policy import Proposal, TeamRequest
 from workers.mcp import StdioTool
 from workflows.collaboration import Collaboration
+from workflows.publishing import Publishing
 
 TEAM_TOOLS = Path(__file__).resolve().parents[1] / "config/team_tools.yaml"
 
@@ -47,6 +49,14 @@ def gateway(
             else [],
         }
 
+    accounts = Accounts(team.db, team.ctx, team.policy)
+    publisher = Publishing(accounts)
+    reference: Document = {
+        "type": "object",
+        "properties": {"reference": {"type": "string", "maxLength": 128}},
+        "required": ["reference"],
+        "additionalProperties": False,
+    }
     ops: dict[str, tuple[Document, Callable[[Document], Document]]] = {
         "list_agents": (
             empty,
@@ -56,6 +66,30 @@ def gateway(
         "get_task_status": (empty, lambda _: team.status()),
         "get_task_result": (empty, lambda _: team.result()),
         "list_artifacts": (empty, lambda _: artifacts()),
+        "list_accounts": (
+            empty,
+            lambda _: {
+                "accounts": [
+                    accounts.info(string_field(r, "_id"))
+                    for r in team.db.accounts.find(accounts.scope, {"_id": 1})
+                ]
+            },
+        ),
+        "list_drafts": (
+            empty,
+            lambda _: {
+                "drafts": list(
+                    team.db.content_drafts.find(
+                        {**accounts.scope, "run_id": team.ctx.run_id},
+                        {"_id": 1, "snapshot": 1, "status": 1},
+                    )
+                )
+            },
+        ),
+        "request_publish": (
+            reference,
+            lambda a: publisher.request(string_field(a, "reference")),
+        ),
         "get_project_context": (empty, lambda _: team.store.memory()),
     }
     server: Server[object, object] = Server(GATEWAY)
@@ -92,7 +126,7 @@ def gateway(
         check()
         if name not in allowed:
             raise ValueError("Tool denied")
-        if name != "submit_plan" and arguments:
+        if name not in ("submit_plan", "request_publish") and arguments:
             raise ValueError("Management reads are bound to the original request")
         return await asyncio.to_thread(ops[name][1], arguments)
 

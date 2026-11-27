@@ -1,0 +1,626 @@
+"""Authenticated Personal AI OS management API and same-origin dashboard."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import time
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import Field
+from pymongo import MongoClient
+from pymongo.database import Database
+from pymongo.errors import PyMongoError
+
+from core.account_oauth import begin, finish
+from core.accounts import AccountSpec
+from core.agent_registry import Registry
+from core.approvals import PublishDraft
+from core.control import Access, Control, private_file
+from core.controller_config import Config, DesktopBinding
+from core.documents import Document, string_field
+from core.emergency import mark_stopped, resume, stopped
+from core.identifiers import Name
+from core.team_policy import Management, PolicyModel, TeamRequest, digest
+from tools.desktop_control import Viewers, screenshot
+from tools.web_login import WebLogins
+from workflows.verification import RecoveryError
+
+
+class NewProject(PolicyModel):
+    name: Name
+
+
+class Task(PolicyModel):
+    project: Name
+    request: Name
+    task: TeamRequest
+
+
+class Decision(PolicyModel):
+    action_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class DraftInput(PolicyModel):
+    request: Name
+    reference: Name
+    draft: PublishDraft
+    sources: list[str]
+
+
+class WorkerEvidence(PolicyModel):
+    request: Name
+    stage: Name
+
+
+class Review(PolicyModel):
+    draft_hash: str
+    accept: bool
+
+
+class Reconciliation(PolicyModel):
+    post_id: Name | None = None
+    confirmed_absent: bool = False
+
+
+def application(
+    db: Database[Document],
+    cfg: Config,
+    policy: Management,
+    access: Access,
+    client: MongoClient[Document] | None = None,
+) -> FastAPI:
+    viewers = Viewers()
+    logins = WebLogins()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+        try:
+            yield
+        finally:
+            logins.close()
+            viewers.close()
+            if client is not None:
+                client.close()
+
+    app = FastAPI(
+        title="Personal AI OS",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    def session(authorization: Annotated[str | None, Header()] = None) -> Control:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(401, "Authentication required")
+        try:
+            actor = access.authenticate(authorization.removeprefix("Bearer "))
+        except PermissionError:
+            raise HTTPException(401, "Authentication required") from None
+        return Control(db, cfg, policy, actor)
+
+    @app.exception_handler(PermissionError)
+    async def denied(_: Request, _exc: PermissionError) -> JSONResponse:
+        return JSONResponse({"detail": "Access denied"}, status_code=403)
+
+    @app.exception_handler(ValueError)
+    @app.exception_handler(RecoveryError)
+    async def conflict(_: Request, _exc: Exception) -> JSONResponse:
+        # Validation and provider messages may carry input; expose only fixed errors.
+        return JSONResponse(
+            {"detail": "Action unavailable or state changed"}, status_code=409
+        )
+
+    @app.exception_handler(PyMongoError)
+    async def database_error(_: Request, _exc: PyMongoError) -> JSONResponse:
+        return JSONResponse({"detail": "Control database unavailable"}, status_code=503)
+
+    @app.get("/health")
+    def health(control: Annotated[Control, Depends(session)]) -> Document:
+        _ = control.db.command("ping")
+        return {
+            "status": "stopped" if stopped() else "ready",
+            "admin": control.actor.admin,
+        }
+
+    @app.get("/projects")
+    def projects(control: Annotated[Control, Depends(session)]) -> list[str]:
+        return control.projects()
+
+    @app.post("/projects")
+    def create(
+        body: NewProject, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.create(body.name)
+
+    @app.get("/projects/{project}")
+    def project_info(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        config = control.config(project)
+        return {
+            "project_id": project,
+            "tasks": len(control.tasks(project)),
+            "resources": sorted(config.project_tools.get(project, {})),
+        }
+
+    @app.post("/tasks")
+    def submit(body: Task, control: Annotated[Control, Depends(session)]) -> Document:
+        control.human()
+        return control.submit(body.project, body.request, body.task)
+
+    @app.post("/plans")
+    def plan(body: Task, control: Annotated[Control, Depends(session)]) -> Document:
+        if not control.actor.service:
+            raise PermissionError()
+        return control.submit(body.project, body.request, body.task, planned=True)
+
+    @app.get("/tasks")
+    def tasks(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return control.tasks(project)
+
+    @app.get("/tasks/{run}")
+    def status(
+        project: str, run: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.task(project, run, "status")
+
+    @app.get("/tasks/{run}/result")
+    def result(
+        project: str, run: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.task(project, run, "result")
+
+    @app.post("/tasks/{run}/{command}")
+    def operate(
+        project: str,
+        run: str,
+        command: Literal["cancel", "pause", "resume", "run"],
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.human()
+        return control.task(project, run, command)
+
+    @app.get("/agents")
+    def agents(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return Registry(db, policy, control.context(project).worker_path).inventory(
+            "internal"
+        )
+
+    @app.get("/sessions")
+    def sessions(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return list(
+            db.sessions.find(
+                control.scope(project),
+                {"_id": 0, "role": 1, "worker": 1, "run_id": 1, "fence": 1},
+            ).limit(250)
+        )
+
+    @app.get("/desktops")
+    def desktops(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[str]:
+        return [
+            k
+            for k, v in control.config(project).project_tools.get(project, {}).items()
+            if isinstance(v, DesktopBinding)
+        ]
+
+    @app.post("/desktops/{key}/{command}")
+    def desktop_control(
+        project: str,
+        key: str,
+        command: Literal["takeover", "release", "screenshot"],
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        if command == "screenshot":
+            return {"png": base64.b64encode(screenshot(control, project, key)).decode()}
+        return (
+            viewers.take(control, project, key)
+            if command == "takeover"
+            else viewers.release(control, project, key)
+        )
+
+    @app.get("/approvals")
+    def approvals(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        control.human()
+        return control.pending(project)
+
+    @app.get("/approvals/{ref}")
+    def approval(
+        project: str, ref: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        control.human()
+        return control.approval(project, ref).show()
+
+    @app.get("/approvals/{ref}/attachments/{index}")
+    def attachment(
+        project: str,
+        ref: str,
+        index: int,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.human()
+        return control.approval(project, ref).attachment(index)
+
+    @app.post("/approvals/{ref}/{command}")
+    def decide(
+        project: str,
+        ref: str,
+        command: Literal["approve", "reject", "invalidate"],
+        body: Decision,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.human()
+        return control.approval(project, ref).decide(command, body.action_hash)
+
+    @app.get("/events")
+    def events(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return control.events(project)
+
+    @app.get("/events/stream")
+    async def stream(
+        project: str, request: Request, control: Annotated[Control, Depends(session)]
+    ) -> StreamingResponse:
+        _ = control.scope(project)
+
+        async def watch() -> AsyncIterator[str]:
+            previous = ""
+            while not await request.is_disconnected():
+                current = json.dumps(
+                    await asyncio.to_thread(control.events, project), ensure_ascii=False
+                )
+                yield (
+                    "data: " + current + "\n\n"
+                    if current != previous
+                    else ": heartbeat\n\n"
+                )
+                previous = current
+                await asyncio.sleep(2)
+
+        return StreamingResponse(
+            watch(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/models")
+    def models(project: str, control: Annotated[Control, Depends(session)]) -> Document:
+        _ = control.scope(project)
+        fingerprint = policy.fingerprint()
+        selection = db.model_selection.find_one({"_id": fingerprint}) or {}
+        profiles: list[Document] = []
+        for name, profile in policy.profiles.items():
+            health = db.model_health.find_one(
+                {"_id": digest([name, fingerprint])},
+                {"_id": 0, "state": 1, "checked": 1},
+            ) or {"state": "unprobed"}
+            profiles.append(
+                {
+                    "id": name,
+                    "model": profile.model,
+                    "provider": profile.provider,
+                    "enabled": profile.enabled,
+                    "health": health,
+                    "selectable": name in (policy.primary, policy.approved_fallback),
+                }
+            )
+        return {
+            "primary": policy.primary,
+            "fallback": policy.approved_fallback,
+            "selected": selection.get("profile", policy.primary),
+            "profiles": profiles,
+        }
+
+    @app.post("/admin/models/{name}/select")
+    def select_model(
+        name: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        control.admin()
+        if (
+            name not in (policy.primary, policy.approved_fallback)
+            or not policy.profiles[name].enabled
+        ):
+            raise ValueError("Profile is outside the configured fallback policy")
+        if not db.model_health.find_one(
+            {
+                "_id": digest([name, policy.fingerprint()]),
+                "state": "ok",
+                "checked": {"$gte": time.time() - policy.health_seconds},
+            }
+        ):
+            raise ValueError("A fresh successful model probe is required")
+        _ = db.model_selection.update_one(
+            {"_id": policy.fingerprint()},
+            {"$set": {"profile": name, "selected_by": control.actor.principal}},
+            upsert=True,
+        )
+        return {"selected": name}
+
+    @app.get("/usage")
+    def usage(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        ids = [r["_id"] for r in control.tasks(project)]
+        master = list(
+            db.model_usage.find(
+                {"run_id": {"$in": ids}},
+                {
+                    "_id": 0,
+                    "run_id": 1,
+                    "profile": 1,
+                    "tokens": 1,
+                    "usage_source": 1,
+                    "quota_group": 1,
+                    "status": 1,
+                    "duration": 1,
+                },
+            ).limit(500)
+        )
+        workers = list(
+            db.executions.find(
+                control.scope(project),
+                {
+                    "_id": 0,
+                    "run_id": 1,
+                    "stage": 1,
+                    "role": 1,
+                    "worker": 1,
+                    "state": 1,
+                    "evidence.worker_id": 1,
+                    "evidence.engine": 1,
+                    "evidence.role": 1,
+                },
+            ).limit(500)
+        )
+        return [{"source": "master", **item} for item in master] + [
+            {"source": "worker", "usage_source": "unknown", "tokens": None, **item}
+            for item in workers
+        ]
+
+    @app.post("/admin/stop")
+    def stop(control: Annotated[Control, Depends(session)]) -> Document:
+        control.admin()
+        mark_stopped()
+        logins.close()
+        viewers.close()
+        return control.stop()
+
+    @app.post("/admin/resume")
+    def reopen(control: Annotated[Control, Depends(session)]) -> Document:
+        control.admin()
+        resume(db)
+        return {"stopped": False}
+
+    @app.get("/accounts")
+    def accounts(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        handler = control.publishing(project).accounts
+        return [
+            handler.info(string_field(row, "_id"))
+            for row in db.accounts.find(handler.scope, {"_id": 1})
+        ]
+
+    @app.post("/accounts")
+    def register(
+        project: str, body: AccountSpec, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        control.admin()
+        return control.publishing(project).accounts.register(body)
+
+    @app.get("/accounts/{account}/status")
+    def account_status(
+        project: str, account: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.publishing(project).accounts.info(account)
+
+    @app.post("/accounts/{account}/{command}")
+    def account_operation(
+        project: str,
+        account: str,
+        command: Literal["authorize", "finish-login", "revoke"],
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.admin()
+        handler = control.publishing(project)
+        spec = handler.spec(account)
+        if command == "finish-login":
+            return logins.finish(control, project, account)
+        if command == "authorize" and spec.platform == "generic_website":
+            return logins.start(control, project, account)
+        if command == "authorize" and spec.oauth_client_id:
+            with handler.accounts.lease(account):
+                return begin(handler.accounts, spec)
+        return (
+            handler.authorize(account)
+            if command == "authorize"
+            else handler.revoke(account)
+        )
+
+    @app.get("/oauth/callback")
+    def callback(state: str, code: str) -> Document:
+        row = db.oauth_requests.find_one(
+            {"_id": hashlib.sha256(state.encode()).hexdigest(), "status": "WAITING"}
+        )
+        if not row:
+            raise ValueError("Invalid authorization state")
+        principal = string_field(row, "principal_id")
+        project = string_field(row, "project_id")
+        actor = next(
+            (
+                v
+                for v in access.tokens.values()
+                if v.principal == principal and v.admin and not v.service
+            ),
+            None,
+        )
+        if actor is None:
+            raise PermissionError()
+        handler = Control(db, cfg, policy, actor).publishing(project)
+        spec = handler.spec(string_field(row, "account"))
+        return finish(handler.accounts, spec, state, code, handler.vault(spec))
+
+    @app.get("/drafts")
+    def drafts(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return list(
+            db.content_drafts.find(
+                control.scope(project),
+                {
+                    "_id": 1,
+                    "request_id": 1,
+                    "snapshot": 1,
+                    "persona": 1,
+                    "status": 1,
+                    "draft_hash": 1,
+                    "sources": 1,
+                },
+            ).limit(250)
+        )
+
+    @app.post("/drafts")
+    def draft(
+        project: str, body: DraftInput, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.publishing(project, body.request).draft(
+            body.reference, body.draft.model_dump_json().encode(), body.sources
+        )
+
+    @app.post("/drafts/{ref}/from-research")
+    def research_draft(
+        project: str,
+        request: str,
+        ref: str,
+        body: WorkerEvidence,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        proof = control.team(project, body.request).proof(body.stage)
+        if proof.get("role") != "researcher":
+            raise ValueError("Researcher evidence required")
+        proposal = DraftInput.model_validate_json(string_field(proof, "text"))
+        if proposal.reference != ref or proposal.request != request:
+            raise ValueError("Researcher draft bound to a different action")
+        return control.publishing(project, request).draft(
+            ref,
+            proposal.draft.model_dump_json().encode(),
+            [*proposal.sources, string_field(proof, "execution_id")],
+        )
+
+    @app.post("/drafts/{ref}/from-review")
+    def reviewed(
+        project: str,
+        request: str,
+        ref: str,
+        body: WorkerEvidence,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        proof = control.team(project, body.request).proof(body.stage)
+        if proof.get("role") != "reviewer" or proof.get("verdict") != "pass":
+            raise ValueError("Passing reviewer evidence required")
+        decision = Review.model_validate_json(string_field(proof, "text"))
+        return control.publishing(project, request).review(
+            ref, decision.draft_hash, decision.accept
+        )
+
+    @app.post("/drafts/{ref}/review")
+    def review(
+        project: str,
+        request: str,
+        ref: str,
+        body: Review,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.human()
+        return control.publishing(project, request).review(
+            ref, body.draft_hash, body.accept
+        )
+
+    @app.post("/drafts/{ref}/request-approval")
+    def request_approval(
+        project: str,
+        request: str,
+        ref: str,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        return control.publishing(project, request).request(ref)
+
+    @app.get("/platform-actions/{ref}")
+    def action(
+        project: str, ref: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.approval(project, "platform:" + ref).show()
+
+    @app.post("/platform-actions/{ref}/publish")
+    def publish(
+        project: str,
+        request: str,
+        ref: str,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.human()
+        return control.publishing(project, request).publish(ref)
+
+    @app.post("/platform-actions/{ref}/reconcile")
+    def reconcile(
+        project: str,
+        request: str,
+        ref: str,
+        body: Reconciliation,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.admin()
+        return control.publishing(project, request).reconcile(
+            ref, body.post_id, confirmed_absent=body.confirmed_absent
+        )
+
+    @app.get("/publications")
+    def publications(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return list(
+            db.publications.find(
+                control.scope(project),
+                {"_id": 1, "external_post_id": 1, "account_id": 1, "published_at": 1},
+            ).limit(250)
+        )
+
+    static = Path(__file__).resolve().parents[1] / "dashboard/dist"
+    if static.is_dir():
+        app.mount("/", StaticFiles(directory=static, html=True), name="dashboard")
+    return app
+
+
+def factory() -> FastAPI:
+    cfg = Config.model_validate_json(
+        Path(os.environ["AIOS_CONTROL_CONFIG"]).read_bytes()
+    )
+    policy = Management.model_validate_json(
+        Path(os.environ["AIOS_TEAM_POLICY"]).read_bytes()
+    )
+    access = Access.model_validate_json(
+        private_file(Path(os.environ["AIOS_ACCESS_FILE"]))
+    )
+    mongo = MongoClient[Document](
+        os.environ["AIOS_MONGO_URI"], w=1, journal=True, serverSelectionTimeoutMS=5000
+    )
+    return application(mongo.get_default_database(), cfg, policy, access, mongo)

@@ -92,7 +92,8 @@ def provider(status: int = 200) -> Generator[tuple[str, list[str]], None, None]:
             thread.join()
 
 
-class CollaborationTests(AuthenticatedMongoTestCase):
+class CollaborationFixture(AuthenticatedMongoTestCase):
+    capacity: ClassVar[int] = 1
     roles: ClassVar[tuple[Role, ...]] = (
         "pm",
         "architect",
@@ -222,11 +223,92 @@ class CollaborationTests(AuthenticatedMongoTestCase):
     def dispatch(self, team: Collaboration) -> str:
         return Scheduler(
             self.db,
+            capacity=self.capacity,
             ttl=10,
             resource_root=self.root / "locks",
             project_tools=self.cfg.tool_servers(),
         ).run(team.ctx, {}, timeout=20, team_execute=team.execute)
 
+    def bind_browser(self, site: Path, expected: str) -> None:
+        raw = self.cfg.model_dump(mode="json")
+        raw["project_tools"] = {
+            "p": {
+                "browser:alpha": {
+                    "root": str(self.root / "profiles"),
+                    "chrome": str(chrome_executable()),
+                    "site": str(site),
+                }
+            }
+        }
+        _ = (self.root / "controller.json").write_text(json.dumps(raw))
+        worker = self.root / "bin/claude"
+        body = worker.read_text()
+        extension = dedent("""\
+            def inspect_page(full=False):
+                import subprocess
+                spec=next(iter(json.loads(sys.argv[sys.argv.index("--mcp-config")+1])["mcpServers"].values()))
+                child=subprocess.Popen([spec["command"],*spec["args"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+                def request(number,method,params):
+                    child.stdin.write(json.dumps(dict(jsonrpc="2.0",id=number,method=method,params=params))+"\\n")
+                    child.stdin.flush()
+                    while line:=child.stdout.readline():
+                        msg=json.loads(line)
+                        if msg.get("id")==number: return msg["result"]
+                    raise RuntimeError("MCP connection closed")
+                try:
+                    request(1,"initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"acceptance","version":"1"}})
+                    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\\n')
+                    child.stdin.flush()
+                    request(2,"tools/call",{"name":"browser_navigate","arguments":{"url":"http://127.0.0.1:8787/"}})
+                    snapshot=request(3,"tools/call",{"name":"browser_snapshot","arguments":{}})
+                    import re
+                    if full: return snapshot["content"][0]["text"]
+                    return re.search(r"Observation-[0-9]+",str(snapshot)).group()
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=10)
+        """)
+        body = body.replace(
+            "task=sys.stdin.read()", extension + "\ntask=sys.stdin.read()"
+        )
+        body = body.replace(
+            'if task.startswith("Capability probe"):',
+            """if task.startswith("Open the configured"):
+    answer=inspect_page()
+elif task.startswith("Capability probe"):""",
+        )
+        body = body.replace(
+            'if role=="engineer":',
+            """if role=="operator" and "fabricate" not in material["objective"]: answer["text"]=inspect_page(full=True)
+    if role=="engineer":""",
+        )
+        _ = worker.write_text(body)
+        policy = self.policy()
+        team = Collaboration(self.db, self.cfg.context("p", "gui"), policy)
+        tools = self.cfg.tool_servers()["p"]
+        tool = tools["browser:alpha"]
+        health = team.registry.probe(
+            "claude",
+            "operator",
+            self.root / "logs",
+            "browser:alpha",
+            tool,
+            expected,
+        )
+        self.assertEqual(
+            health["health"],
+            "ready",
+            str(
+                [
+                    (p.name, p.read_text()[-1800:])
+                    for p in (self.root / "logs").rglob("*")
+                    if p.is_file()
+                ]
+            ),
+        )
+
+
+class CollaborationTests(CollaborationFixture):
     def test_modes_and_independent_proofs(self):
         with provider() as (url, calls):
             policy = self.policy(url)
@@ -373,81 +455,9 @@ class CollaborationTests(AuthenticatedMongoTestCase):
         site = self.root / "site"
         site.mkdir()
         _ = (site / "index.html").write_text("<h1>Observation-7261</h1>")
-        raw = self.cfg.model_dump(mode="json")
-        raw["project_tools"] = {
-            "p": {
-                "browser:alpha": {
-                    "root": str(self.root / "profiles"),
-                    "chrome": str(chrome_executable()),
-                    "site": str(site),
-                }
-            }
-        }
-        _ = (self.root / "controller.json").write_text(json.dumps(raw))
-        worker = self.root / "bin/claude"
-        body = worker.read_text()
-        extension = dedent("""\
-            def inspect_page():
-                import subprocess
-                spec=next(iter(json.loads(sys.argv[sys.argv.index("--mcp-config")+1])["mcpServers"].values()))
-                child=subprocess.Popen([spec["command"],*spec["args"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
-                def request(number,method,params):
-                    child.stdin.write(json.dumps(dict(jsonrpc="2.0",id=number,method=method,params=params))+"\\n")
-                    child.stdin.flush()
-                    while line:=child.stdout.readline():
-                        msg=json.loads(line)
-                        if msg.get("id")==number: return msg["result"]
-                    raise RuntimeError("MCP connection closed")
-                try:
-                    request(1,"initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"acceptance","version":"1"}})
-                    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\\n')
-                    child.stdin.flush()
-                    request(2,"tools/call",{"name":"browser_navigate","arguments":{"url":"http://127.0.0.1:8787/"}})
-                    snapshot=request(3,"tools/call",{"name":"browser_snapshot","arguments":{}})
-                    import re
-                    return re.search(r"Observation-[0-9]+",str(snapshot)).group()
-                finally:
-                    child.stdin.close()
-                    child.wait(timeout=10)
-        """)
-        body = body.replace(
-            "task=sys.stdin.read()", extension + "\ntask=sys.stdin.read()"
-        )
-        body = body.replace(
-            'if task.startswith("Capability probe"):',
-            """if task.startswith("Open the configured"):
-    answer=inspect_page()
-elif task.startswith("Capability probe"):""",
-        )
-        body = body.replace(
-            'if role=="engineer":',
-            """if role=="operator" and "fabricate" not in material["objective"]: answer["text"]=inspect_page()
-    if role=="engineer":""",
-        )
-        _ = worker.write_text(body)
-        policy = self.policy()
-        team = Collaboration(self.db, self.cfg.context("p", "gui"), policy)
+        self.bind_browser(site, "Observation-7261")
         tools = self.cfg.tool_servers()["p"]
-        tool = tools["browser:alpha"]
-        health = team.registry.probe(
-            "claude",
-            "operator",
-            self.root / "logs",
-            "browser:alpha",
-            tool,
-            "Observation-7261",
-        )
-        self.assertEqual(
-            health["health"],
-            "ready",
-            str(
-                [
-                    (p.name, p.read_text()[-1800:])
-                    for p in (self.root / "logs").rglob("*")
-                    if p.is_file()
-                ]
-            ),
-        )
+        policy = self.policy()
         for request, objective, wanted in (
             ("gui", "使用浏览器检查网页", "completed"),
             ("fabricated", "fabricate browser evidence", "needs_reconciliation"),
