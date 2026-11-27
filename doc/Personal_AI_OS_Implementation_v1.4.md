@@ -308,7 +308,7 @@ JSON
 
 本次复验通过时，从模拟私聊提交一次请求，中途重启控制器，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
 
-### 在本机审批一个具体动作
+### 49.1 · 在本机审批一个具体动作
 
 从可信控制终端操作。选择已由 `tools.team submit` 受理的项目和请求，使用该项目的控制器配置、协作策略和已配置的 `AIOS_MONGO_URI`。控制器从配置读取审批人身份。Worker 和 Hermes 的工具清单不提供人工决定或领取命令。
 
@@ -353,4 +353,39 @@ set -o pipefail
 
 ```bash
 .venv/bin/python -B -m unittest -v tests.approval_runtime
+```
+
+<a id="local-vault"></a>
+
+### 49.2 · 在本机保管账号凭证
+
+本步使用模拟凭证。管理员在可信终端选择项目、账号和凭证引用，控制器从配置读取主体身份。`credentials` 集合保存密文，密钥单独存放在控制器用户的 `~/.config/aios/vault/`。该目录权限为 `0700`，每个版本的密钥文件权限为 `0600`。
+
+**录入和验证。** 示例假定已设置 `AIOS_MONGO_URI`，项目 `demo` 已登记在 `secrets/controller.json`。首次使用时初始化版本 1，然后在 `store` 的隐藏提示中输入测试值。重开终端后可用 `verify` 核对密文是否仍能用对应密钥解密。
+
+```bash
+vault=(.venv/bin/python -B -m tools.vault)
+binding=(--config secrets/controller.json --project demo --account A --reference api-token)
+"${vault[@]}" init-key 1
+"${vault[@]}" store "${binding[@]}" --version 1
+"${vault[@]}" status "${binding[@]}"
+"${vault[@]}" verify "${binding[@]}"
+```
+
+**轮换和撤销。** 初始化更高版本，然后按引用运行 `rotate`。中断后可用 `status` 查看版本，并以相同目标版本重试。保留旧密钥，直至相关凭证全部轮换并通过验证，且旧备份已有独立的密钥备份。
+
+```bash
+"${vault[@]}" init-key 2
+"${vault[@]}" rotate "${binding[@]}" --version 2
+"${vault[@]}" verify "${binding[@]}"
+```
+
+确定停用该凭证时，执行 `"${vault[@]}" revoke "${binding[@]}"`。这会清除该引用的本地密文，后续读取会失败。需要重新录入时使用新引用。外部平台上的令牌另由该平台撤销。
+
+**备份与恢复。** 随 MongoDB 备份保留 `credentials`，将对应版本的密钥存入独立的加密备份。恢复到隔离环境后，先恢复密文，再以原版本名和权限恢复密钥，运行 `verify`。旧数据库备份反映备份时的状态，恢复后应核对其后的撤销记录再启用账号。
+
+以下集成测试在独立目录生成测试密钥，使用认证 MongoDB 及 `mongodump`、`mongorestore` 复验恢复，并从协作 Worker 的 Bubblewrap 环境检查密钥和数据库连接信息的可见性。隔离验收覆盖 `workers.native_runtime` 路径。旧版补丁流水线的独立进程未纳入此次隔离验收。真实平台账号的接入和验收安排在第 52 步。
+
+```bash
+.venv/bin/python -B -m unittest -v tests.vault_runtime
 ```

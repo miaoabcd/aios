@@ -10,6 +10,8 @@ __pycache__/
 .env.*
 !.env.example
 /secrets/
+*.key
+**/.config/aios/vault/
 /routes.json
 
 # Runtime data and generated files

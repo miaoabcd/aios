@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from typing_extensions import override
 
 from core.team_policy import Agent
+from core.vault_keys import vault_directory
 from tools.linux_runtime import isolated_command
 from tools.stdio_binding import serve_local, stdio_socket
 from workers.mcp import StdioTool
@@ -170,6 +171,15 @@ def native_runtime(
                 f"local:{port}" if local else f"{host}:{port}",
                 *runner,
             ]
+
+        protected = vault_directory().resolve()
+        for index, flag in enumerate(args):
+            if flag in ("--bind", "--ro-bind"):
+                mount = Path(args[index + 1]).resolve()
+                if protected.is_relative_to(mount) or mount.is_relative_to(protected):
+                    raise ValueError(
+                        "Worker mount overlaps the controller credential vault"
+                    )
 
         def wrap(command: list[str]) -> list[str]:
             if command[0] != agent.engine:

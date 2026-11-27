@@ -2051,46 +2051,13 @@ db.account_audit_logs.create_index([('account_id', 1), ('created_at', -1)])
 
 优先使用人工首次登录保留 Session，其次 OAuth/API token，最后才是必须自动登录的网站用户名密码。Mongo 保存密文及引用，本地 Master Key 独立备份；不需要部署重量级 Vault 服务。
 
-人工初始化密钥，禁止覆盖现有密钥：
+控制器在 `~/.config/aios/vault/v<版本>.key` 保存 Fernet 密钥。可信终端可以用以下命令生成首个版本。只有完整写入并同步到磁盘的密钥才会出现在该版本的文件名下；重复初始化会报告版本已存在。
 
 ```bash
-mkdir -p "$HOME/.config/aios"
-chmod 700 "$HOME/.config/aios"
-cd "$HOME/aios"
-.venv/bin/python - <<'PY'
-import os
-from pathlib import Path
-from cryptography.fernet import Fernet
-p = Path.home() / '.config/aios/vault.key'
-fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, 'wb') as f:
-    f.write(Fernet.generate_key())
-PY
+.venv/bin/python -B -m tools.vault init-key 1
 ```
 
-可信凭证代理的最小加密组件示例（不暴露给模型）：
-
-```python
-import json
-from pathlib import Path
-from cryptography.fernet import Fernet
-
-class CredentialCipher:
-    def __init__(self, key_path):
-        self.cipher = Fernet(Path(key_path).read_bytes().strip())
-
-    def encrypt(self, account_id, secret):
-        raw = json.dumps({'account_id': account_id, 'secret': secret}).encode()
-        return self.cipher.encrypt(raw).decode()
-
-    def decrypt(self, account_id, encrypted_payload):
-        obj = json.loads(self.cipher.decrypt(encrypted_payload.encode()))
-        if obj['account_id'] != account_id:
-            raise ValueError('credential identity mismatch')
-        return obj['secret']
-```
-
-首次录入通过可信本机 CLI（getpass）或经过认证的本地 Dashboard；不通过 Telegram、聊天 Prompt、命令行参数、普通日志或 Git。管理员设置 credential_ref 和 key_version；OAuth 回调、PKCE/state、refresh token 更新由可信 Handler 完成。轮换密钥时保留旧版本直至逐条重加密与验证完成。备份密文及独立加密保存密钥；恢复后测试解密模拟记录。删除账号需停止任务、撤销平台授权、销毁 Session 并记录审计。
+`credentials` 保存主体、项目、账号、凭证引用、状态、密钥版本、修订号及密文。控制器在加密内容中绑定同一组身份、版本和修订号，解密时逐项核对。`store` 在本机终端关闭回显后读取秘密，`status` 返回元数据，`verify` 用当前密钥验证已保存记录。轮换逐条解密、重新加密并校验，以原修订号和有效状态为条件替换密文。撤销本地引用会移除密文并保留撤销记录。平台侧撤权、OAuth 回调及 refresh token 更新由可信 Handler 负责。[凭证库操作与恢复](Personal_AI_OS_Implementation_v1.4.md#local-vault)
 
 同 UID 下 0600 不是隔离：Worker 必须看不到 vault.key、控制数据库认证、其他 CLI 凭证、OAuth token、浏览器 cookie。不要将整个 HOME 挂载给 Worker；不得向模型提供 get_password/decrypt_token 类工具。若无法验证边界，真实账号模块不得开启。
 
