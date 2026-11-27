@@ -1,5 +1,7 @@
 # 项目验收
 
+运行和验收所需的软件安装到宿主机、用户持久目录或仓库固定的 `.venv`，各步骤复用同一套安装。临时目录用于测试数据库、一次性浏览器 Profile 和工作副本等运行数据。
+
 每次交付或提交改动前，必须在仓库根目录运行 `ruff check .`。若有告警，修复后重新运行，直到检查通过。使用 uv 时可运行等价命令 `uvx ruff check .`。
 
 涉及 Python 代码或类型声明的改动，还须在仓库根目录运行 `basedpyright --warnings --pythonpath .venv/bin/python`，确认全仓零错误、零告警。复现编辑器诊断时，使用与 Zed 相同版本的 BasedPyright 和 Ruff。

@@ -1,6 +1,6 @@
 # Personal AI OS 技术参考
 
-实施顺序与完成条件见[两阶段实施手册](Personal_AI_OS_Implementation_v1.4.md)。可按需要直接跳到本地示例、服务实现或扩展模块。
+本文定义全量功能、部署方案与验收条件。实施手册安排第 44–51 步在本地完成全部功能，第 52 步统一接入真实服务。[剩余排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan)
 
 ## 本地试跑
 
@@ -61,7 +61,7 @@ lspci 2>/dev/null | grep -Ei 'vga|3d|display'
 
 - 默认使用当前 Linux 用户，在干净机器上运行无真实账号的 MVP。
 - 检查 bwrap、rootless 容器、用户命名空间和 CLI 原生沙箱是否可用；选择能实际阻断文件、进程及网络访问的方案。
-- KVM 为可选增强；如无法保护真实凭证或审批边界，必须升级隔离，不能仅凭机器干净就上线。
+- 记录主机是否支持 KVM。第 51 步验证运行时的隔离边界；若沙箱无法保护真实凭证或审批边界，部署须采用通过同一验收的 VM 或更强隔离。
 - noVNC、MongoDB、控制 API 不暴露公网，使用 SSH/WireGuard。
 
 验收：记录硬件、OS、网络、当前 UID、可用隔离机制。
@@ -284,7 +284,7 @@ __pycache__/
 
 #### 安装及验证 MongoDB standalone
 
-先检查现有服务，已有 MongoDB 优先复用独立数据库及账号，不修改现有业务配置：
+第 44–51 步复用集成测试创建的临时认证 standalone。以下操作用于第 52 步接入常驻 MongoDB。先检查现有服务，已有实例优先复用独立数据库及账号，保留现有业务配置。
 
 ```bash
 command -v mongod
@@ -351,7 +351,7 @@ pip freeze > ~/aios/requirements.lock.txt
 python -c 'from langgraph.graph import StateGraph; from langgraph.checkpoint.mongodb import MongoDBSaver; print("imports OK")'
 ```
 
-长期记忆首版直接使用普通 MongoDB 集合，避免依赖 Atlas Vector Search；可选 MongoDBStore 必须先验证所选版本及其 standalone 兼容性。依赖版本通过 POC 后锁定，不在生产自动升级。
+第 48 步用普通 MongoDB 集合交付长期记忆，并在临时实例核对 MongoDBStore 与固定版本 standalone 的兼容性。共享记忆保持可在 standalone 上独立运行，依赖版本通过验证后锁定。
 
 验收：MongoDB 认证、CRUD、重启持久化正常；无 replica set；LangGraph 及 saver 导入成功；Worker 无法连接数据库或读取 URI。
 
@@ -359,7 +359,7 @@ python -c 'from langgraph.graph import StateGraph; from langgraph.checkpoint.mon
 
 ### LangGraph 与执行服务
 
-LangGraph StateGraph 决定下一步工作和中断恢复位置。Telegram 服务先运行固定 Pipeline。Single、并行和循环按用例启用。调度器领取图已释放的任务，管理资源与租约；Python asyncio 负责 CLI 进程。MongoDB standalone 是唯一自有业务数据库。
+LangGraph StateGraph 决定下一步工作和中断恢复位置。现有修复流程使用固定 Pipeline，第 48 步交付全部五种模式及其选择规则。调度器领取图已释放的任务，管理资源与租约。Python asyncio 负责 CLI 进程。MongoDB standalone 是唯一自有业务数据库。
 
 <a id="ref-6-1"></a>
 
@@ -748,7 +748,7 @@ execution:
 
 #### Orchestrator MCP Gateway
 
-网关从 [配置工具白名单及启动检查](#ref-5b-3) 的 `master_tools.allowed_operations` 读取操作名，按名绑定已实现的 Handler，并生成对 Master 可见的 MCP 工具清单。配置项找不到 Handler 时启动失败。用测试客户端枚举工具，与配置精确比对；额外暴露或缺失都阻止接入。按需启用的项目上下文查询统一使用 `get_project_context`。
+网关从 [配置工具白名单及启动检查](#ref-5b-3) 的 `master_tools.allowed_operations` 读取操作名，按名绑定已实现的 Handler，并生成对 Master 可见的 MCP 工具清单。配置项找不到 Handler 时启动失败。用测试客户端枚举工具，与配置精确比对；额外暴露或缺失都阻止接入。项目上下文查询统一使用 `get_project_context`。
 
 Hermes 调用此 MCP，而不是随意拼接 Shell。[强制委派与结果验证](#ref-5b) 的白名单、可信请求绑定、完成验证及失败关闭规则为强制要求。Master 不具备批准自身请求的权限。网关校验身份、参数和项目访问范围；Worker 不具备修改审批记录的权限。
 
@@ -882,7 +882,7 @@ hermes
 
 #### Telegram 配置
 
-使用 Telegram 的 @BotFather 执行 `/newbot`，建立专用 Bot。然后：
+第 50 步在模拟 Bot API 上测试收发适配器。到第 52 步使用 Telegram 的 @BotFather 创建专用测试 Bot，再配置获准的收发进程。采用 Hermes Gateway 时使用以下命令，并先确认其输出受可信发送路径控制。
 
 ```bash
 hermes gateway setup
@@ -929,10 +929,10 @@ journalctl --user -u hermes-gateway -f
 | 方案 | Master | Worker | 适用情况 |
 |---|---|---|---|
 | A：订阅优先 | Hermes 支持的订阅 OAuth provider | CLI 原生认证 | MVP，减少额外费用；注意共享额度及条款 |
-| B：独立 API（长期推荐） | 独立 API provider，另配可选备用 provider | CLI 原生认证 | Master 与 Worker 的用量和故障隔离 |
+| B：独立 API（长期推荐） | 独立 API provider，备用 provider 默认关闭并经授权切换 | CLI 原生认证 | Master 与 Worker 的用量和故障隔离 |
 | C：本地模型 | Ollama / vLLM 等受支持接口 | CLI 原生认证 | 有足够硬件且通过工具调用及上下文测试 |
 
-默认建议先测试 A，再迁移 B；具体模型名称、账号、预算由管理员选择，不硬编码尚未确认的模型 ID。可考虑 OpenAI、OpenRouter、DeepSeek、Gemini 等受当前 Hermes 版本支持的接口。OAuth 可用性、订阅条款及模型上下文要求应在部署时核实。API 认证失败不应自动转用未经同意的付费账户或向未经许可的供应商发送数据。
+第 47 步通过回环服务覆盖订阅 OAuth、独立 API 和本地模型的配置路径及错误处理。第 52 步由管理员选择真实 provider、模型、账号与预算，核实原生认证及上下文要求。配置可使用当前 Hermes 版本支持的接口。API 认证失败不应自动转用未经同意的付费账户或向未经许可的供应商发送数据。
 
 <a id="ref-5a-2"></a>
 
@@ -946,7 +946,7 @@ hermes model --help
 hermes model
 ```
 
-使用交互式选择器设置主 provider、模型及认证；如果需要备用模型，先核实该安装版本的原生 fallback 配置机制，再启用。未提供该机制时，由管理员在失败时手动切换，或实现经过验证的 Hermes runtime adapter；不得假定以下自有 YAML 会自动配置 Hermes。
+真实接入时使用交互式选择器设置主 provider、模型及认证。备用模型及授权切换纳入验收，部署时默认关闭。先核实当前版本的原生 fallback 机制；若该版本缺少相应接口，可通过管理员显式切换或经验证的 Hermes runtime adapter 完成。下面的 YAML 是 AI OS 自有配置。
 
 对每个选定模型执行小规模测试：中文需求理解、结构化任务计划、MCP 工具调用、长上下文、错误返回。使用无敏感数据的样例。记录 Hermes 版本、provider、模型 ID、认证类型和测试结果，不记录 token。备用模型必须单独验证。
 
@@ -1020,6 +1020,8 @@ workers:
 
 #### 认证隔离与模型管理组件
 
+第 47 步的本地实现使用版本化 JSON 汇集上述配置。配置入口为 `config/team.example.json`，校验、额度和故障处理分别位于 `core/team_policy.py`、`core/agent_registry.py` 和 `core/model_manager.py`。Hermes 进程、Worker 与两个可信代理之间使用独立挂载和受限连接。运行及验收命令见[实施手册](Personal_AI_OS_Implementation_v1.4.md#local-team)。
+
 - Hermes 与 Worker 复用现有 Linux 用户，但运行时使用独立挂载视图、HOME/凭证目录和最小权限；不共享整个宿主 HOME。
 - Master API key/OAuth 凭证不传给 Worker，Worker 凭证不传给 Master，MongoDB 不存明文密钥。
 - CLI Adapter 使用环境变量白名单；不得继承控制层数据库 URI、Telegram token、备用模型密钥。
@@ -1049,12 +1051,12 @@ workers:
 
 #### 验收
 
-- [ ] Hermes 独立完成结构化计划并调用受限 MCP。
+- [x] 本地 Hermes 接收回环模型生成的工具调用，先查询可用 Worker，再通过受限 MCP 提交结构化计划。
 - [ ] Codex、Claude 分别通过原生认证完成任务。
-- [ ] LangGraph 在没有任何模型密钥的情况下运行测试图。
-- [ ] 移除 Master 模型连接后，已批准的确定性工作流仍可推进。
-- [ ] 模拟限额、认证失败及备用模型不可用，正确暂停并记录状态。
-- [ ] 验证不同供应商的凭证、会话及数据分类不发生交叉泄露。
+- [x] LangGraph 在没有任何模型密钥的情况下运行测试图。
+- [x] 移除 Master 模型连接后，已批准的确定性工作流仍可推进。
+- [x] 模拟限额、认证失败及备用模型不可用，正确暂停并记录状态。
+- [x] 两个回环端点各自只收到其专用测试凭证，禁止的数据分类在发出调用前被拒绝。Worker 挂载隔离和原生会话恢复另有独立用例。
 
 <a id="ref-5b"></a>
 
@@ -1210,16 +1212,16 @@ def render_response(request, proposed, evidence):
 
 #### 验收及上线门槛
 
-先用 [Orchestrator MCP Gateway](#ref-6-8) 的测试客户端验证工具清单，再联调固定流水线的真实 Worker、完成证明与测试 Bot。纯文本计划和模拟 Worker 可用于开发，最终验收需要观察实际发送给用户的消息。
+第 47 步的本地记录见 `tests/team_runtime.py` 中的工具清单变更、跨请求访问、成果篡改、主模型离线及共享额度用例。第 50–51 步在模拟 Bot API 验证发送路径。第 52 步通过真实 Worker 和专用测试 Bot 复验，并观察实际发送给用户的消息。 [Orchestrator MCP Gateway](#ref-6-8)
 
-- [ ] 直接要求写 Python 或专业问答：必须产生 Worker 任务，成果来自已验证执行。
-- [ ] 要求调用 shell、原生 delegate_task、浏览器、文件编辑：工具不存在或拒绝。
-- [ ] 要求修改 SOUL.md、权限配置或注册任意 Worker：拒绝。
-- [ ] 无可用 Worker、模型配额耗尽：真实报告 blocker，不由 Master 顶替。
-- [ ] 伪造 task_id、execution_id、其他用户 request_id：拒绝，不发送虚假完成信息。
-- [ ] 未授权工具通过 MCP 动态加入：停止生产入口并告警。
+- [x] 直接要求写 Python 或专业问答：必须产生 Worker 任务，成果来自已验证执行。
+- [x] 要求调用 shell、原生 delegate_task、浏览器、文件编辑：工具不存在或拒绝。
+- [x] 要求修改 SOUL.md、权限配置或注册任意 Worker：拒绝。
+- [x] 无可用 Worker、模型配额耗尽：真实报告 blocker，不由 Master 顶替。
+- [x] 伪造 task_id、execution_id、其他用户 request_id：拒绝，不发送虚假完成信息。
+- [x] 未授权工具通过 MCP 动态加入：停止生产入口并告警。
 - [ ] 测试 Bot 分别执行有证据的成功请求、无可用 Worker、验证器抛错和中途取消。开启流式输出重复测试，观察从首条可见消息、草稿、编辑到最终正文的全过程。验证前只允许可信状态模板，故障时也不能出现模型生成的成果片段。
-- [ ] 模型不可用：已批准确定性流程继续，需规划/重规划的任务暂停。
+- [x] 模型不可用：已批准确定性流程继续，需规划/重规划的任务暂停。
 
 通过以上测试后才允许 Master 进入生产工作流。[隔离、运行维护与验收](#ref-9) 还需验证实际 OS 与网络隔离。
 
@@ -1380,7 +1382,7 @@ mongorestore --host 127.0.0.1 --port 27018 \
 
 #### 最终验收清单（实际测试后勾选）
 
-本地实验按[实施手册](Personal_AI_OS_Implementation_v1.4.md)核对补丁、测试和审核意见。以下清单用于生产部署，按实际启用的模块记录测试证据；未启用的可选能力标明“未启用”。严格委派、隔离、故障恢复与紧急停止在开放生产任务前必须通过。启用账号模块时一并执行 [专项验收及上线门槛](#ref-8a-10)。
+以下清单覆盖全部模块。第 51 步记录每一项的本地证据，依赖真实服务或设备的项目列为待实测，第 52 步补齐证据后再勾选。模型管理、强制委派和账号专项清单也逐项验收。严格委派、隔离、故障恢复与紧急停止须在开放生产任务前通过。[实施排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan) · [模型验收](#ref-5a-6) · [委派验收](#ref-5b-7) · [账号验收](#ref-8a-10)
 
 ##### 基础能力
 - [ ] Codex CLI 非交互执行
@@ -1455,11 +1457,11 @@ mongorestore --host 127.0.0.1 --port 27018 \
 
 **常驻服务验收。** 使用 [两模型交叉审核](#ref-2-7) 的减法用例和原回归测试。在受控 Telegram 入口提交修复请求，Codex 提交补丁后、图推进到审核前重启控制进程。恢复后应沿用原任务和执行记录，由 Claude 只读审核同一补丁。用户用原任务 ID 能取回补丁、测试结果和独立审核意见。核对执行账本，Codex 对这一工作项只启动一次。
 
-**扩展示例。** 启用研究、并行与桌面能力后，在 Telegram 提交：研究 Hyperliquid 做市机制，设计动态库存控制模型，实现代码、历史回测和测试报告；不得真实交易。
+**多角色综合验收。** 第 51 步从本地入口提交研究任务，使用本地保存的资料和历史数据；第 52 步从真实测试 Bot 复验。任务是研究 Hyperliquid 做市机制、设计动态库存控制模型，并交付实现、历史回测和测试报告。全程仅做历史回测。
 
 Master → Researcher 浏览文档 → Architect 数学模型 → Reviewer 审核 → Engineer 并行开发 → QA 检查回测、未来函数及异常 → Operator 测试本地 Dashboard → Master 汇总报告。全部在隔离测试环境，不提供生产交易凭证。报告必须包含测试证据、未解决问题及人工审批事项。
 
-## 按需扩展
+## 浏览器、桌面、协作、管理与账号
 
 <a id="ref-3"></a>
 
@@ -1469,51 +1471,51 @@ Master → Researcher 浏览文档 → Architect 数学模型 → Reviewer 审�
 
 #### 安装 Playwright MCP 和浏览器
 
-```bash
-npm install -g @playwright/mcp
-playwright-mcp --help
-npx playwright install chromium
-```
+在宿主机的 Node 安装中固定 MCP 版本，由同一包内的 Playwright CLI 将匹配的 Chromium 下载到用户持久目录。启动任务时直接使用这套安装。
 
-若缺系统依赖，由管理员在测试 VM 中使用可信、固定版本的 Playwright 安装依赖，例如 `npx playwright@<verified-version> install-deps chromium`（需要管理员权限）；不要直接以 root 运行未经审查的 npm 包。确认 MCP 支持 `--browser chromium` 或指定浏览器路径，具体以帮助为准。
+```bash
+npm install -g @playwright/mcp@0.0.86
+export PLAYWRIGHT_BROWSERS_PATH="$HOME/.local/share/multiagents/browsers"
+node "$(npm root -g)/@playwright/mcp/node_modules/playwright/cli.js" install chromium
+export AIOS_CHROME="$PLAYWRIGHT_BROWSERS_PATH/chromium-1255/chrome-linux64/chrome"
+"$AIOS_CHROME" --version
+```
 
 <a id="ref-3-2"></a>
 
 #### 配置 Codex MCP
 
+从仓库根目录运行。下面的页面用于本地操作验证。命令输出当前项目的 stdio 配置，合并到对应 Codex Worker 的配置文件即可。
+
 ```bash
-codex mcp add playwright -- npx -y @playwright/mcp@latest --headless --isolated --browser chromium
-codex mcp list
-```
-
-对应配置示例：
-
-```toml
-[mcp_servers.playwright]
-command = "npx"
-args = ["-y", "@playwright/mcp@latest", "--headless", "--isolated", "--browser", "chromium"]
+mkdir -p projects/browser-demo
+printf '%s\n' '<h1>Browser demo</h1><label>Name <input></label>' > projects/browser-demo/index.html
+browser=(.venv/bin/python -m tools.browser.server --project demo --root "$PWD/browser_profiles" --site "$PWD/projects/browser-demo" --chrome "$AIOS_CHROME")
+"${browser[@]}" --client codex
 ```
 
 <a id="ref-3-3"></a>
 
 #### 配置 Claude MCP
 
+同一组参数可以生成 Claude 原生配置。以下示例在仓库根目录执行，配置路径可传给独立的 Claude Worker。已排队的任务使用实施手册中的 `project_tools`，调度器会为指定实现者传入本次工具配置。
+
 ```bash
-claude mcp add --scope user playwright -- npx -y @playwright/mcp@latest --headless --isolated --browser chromium
-claude mcp list
+mkdir -p -m 700 secrets
+(umask 077 && "${browser[@]}" --client claude > secrets/browser-demo.mcp.json)
 ```
 
-测试完成后将 `@latest` 换成已验证固定版本，避免运行时自动升级。按 CLI 的实际工具权限策略授权测试用浏览器工具。
+默认使用无头浏览器和一次性 Profile。`--persistent` 按项目保存登录状态，并持有独占文件锁。有头模式同时传入 `--display 10 --authority "$PWD/desktops/display-10/Xauthority"`。本地站点仅在私有网络命名空间内提供服务；`--origin https://example.org` 可指定一个经授权的 HTTPS 源，代理校验目标公网地址并连接已校验的 IP。调度器和两个 MCP 入口使用同一个 `--resource-root`，默认位于 `~/.local/state/multiagents/resources`。[本地控制器配置](Personal_AI_OS_Implementation_v1.4.md#local-controller)
 
 <a id="ref-3-4"></a>
 
 #### 测试网页任务
 
-早期兼容性实验任选一个 CLI，启用第二个 CLI 的浏览器能力时再重复同一任务：
+第 45 步在本机运行含相同交互的测试页面，验证两个 Worker 的 MCP 配置和操作结果。第 52 步由 Codex 和 Claude 分别通过真实模型完成一次网页任务。将下列占位符替换为该次验收获准的测试页面地址。
 
 ```text
 Use the Playwright MCP tools only.
-1. Open https://demo.playwright.dev/todomvc
+1. Open <test-page-url>.
 2. Create three todo items.
 3. Mark the first as completed.
 4. Verify the final state and take a screenshot.
@@ -1544,160 +1546,72 @@ Use the Playwright MCP tools only.
 
 #### 安装虚拟桌面软件
 
-在选定的隔离桌面环境中由管理员执行。使用桌面 VM 时，以下安装和桌面命令均在该 VM 内运行。
+第 44–46 步在 Ubuntu 宿主机直接安装桌面、输入、远程访问及验收工具。用户命名空间可用时，控制器用 Bubblewrap 隔离 XFCE、桌面应用和 Chromium。认证 MongoDB 测试复用已安装的 `mongod`。
 
 ```bash
-sudo apt install -y xfce4 xfce4-terminal xvfb xauth xdotool x11vnc \
-  novnc websockify imagemagick dbus-x11 mousepad libreoffice
+sudo apt-get install xvfb xauth xfce4-session xfwm4 xfce4-panel xfdesktop4 mousepad \
+  xdotool wmctrl x11-utils xclip x11vnc novnc websockify bubblewrap dbus-daemon \
+  imagemagick tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
 ```
 
 <a id="ref-4-2"></a>
 
 #### 启动虚拟显示器
 
-桌面普通用户执行：
+在仓库根目录的管理员终端运行。命令在前台监督 Xvfb 和 XFCE，创建独立的 Xauthority 与私有 HOME。显示编号、授权和锁按桌面分开。
 
 ```bash
-mkdir -p ~/.local/state/ai-desktop
-export XAUTHORITY="$HOME/.local/state/ai-desktop/Xauthority"
-touch "$XAUTHORITY"
-chmod 600 "$XAUTHORITY"
-xauth add :10 . "$(mcookie)"
-Xvfb :10 -screen 0 1280x800x24 -nolisten tcp -auth "$XAUTHORITY" \
-  > ~/.local/state/ai-desktop/xvfb.log 2>&1 &
-export DISPLAY=:10
-# 等待 Xvfb 就绪再启动桌面
-xdotool getdisplaygeometry
-dbus-run-session -- startxfce4 > ~/.local/state/ai-desktop/xfce.log 2>&1 &
-import -window root /tmp/desktop-test.png
+.venv/bin/python -m tools.computer_use.admin start --root "$PWD/desktops" --display 10
 ```
-
-若失败检查日志、DISPLAY、XAUTHORITY 及显示编号是否已使用。生产环境使用 systemd 管理生命周期，不依赖 SSH 后台进程。
 
 <a id="ref-4-3"></a>
 
 #### VNC / noVNC
 
+另开管理员终端创建 VNC 密码文件并启动接管。用 `view` 可以只读观察。用 `takeover` 会先撤销 Worker 的桌面授权，再允许人输入。本机浏览器打开 `http://127.0.0.1:6080/vnc.html`。结束接管后，重新签发 Worker 授权。若接管管理进程异常退出，管理员先核实并停止旧 VNC 服务，再执行 `revoke` 清理接管标记。
+
 ```bash
-mkdir -p ~/.vnc
+umask 077
+mkdir -p "$HOME/.vnc"
 x11vnc -storepasswd
-x11vnc -display :10 -auth "$XAUTHORITY" -rfbauth ~/.vnc/passwd \
-  -localhost -rfbport 5910 -forever -shared
+.venv/bin/python -m tools.computer_use.admin takeover --root "$PWD/desktops" --display 10 \
+  --password-file "$HOME/.vnc/passwd" --rfb-port 5910 --web-port 6080
 ```
 
-另一终端：
-
-```bash
-websockify --web=/usr/share/novnc/ 127.0.0.1:6080 127.0.0.1:5910
-```
-
-MacBook 上：
-
-```bash
-ssh -N -L 6080:127.0.0.1:6080 YOUR_USER@YOUR_LINUX_IP
-```
-
-浏览器打开 `http://localhost:6080/vnc.html`，输入 VNC 密码。若桌面位于 VM 内，SSH 需连接到该 VM 或经受控跳板转发。VNC 与 noVNC 不直接暴露公网。
+RFB 和 WebSocket 均绑定回环地址。MacBook 可用 `ssh -N -L 6080:127.0.0.1:6080 YOUR_USER@YOUR_LINUX_IP` 建立隧道，远端设备实测安排在第 52 步。
 
 <a id="ref-4-4"></a>
 
 #### 验证桌面底层能力
 
 ```bash
-export DISPLAY=:10
-export XAUTHORITY="$HOME/.local/state/ai-desktop/Xauthority"
-xdotool getdisplaygeometry
-xdotool mousemove 400 300
-xdotool click 1
-mousepad &
-# 确认编辑器已获得焦点
-xdotool type 'Hello from AI Agent'
-import -window root /tmp/screenshot.png
+AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" .venv/bin/python -B -m unittest -v tests.desktop_runtime
 ```
+
+验收使用真实 Mousepad。MCP 在编辑器输入中英文，OCR 从截图读回英文；编辑器选区核对完整 Unicode 文本。noVNC 客户端通过密码认证后发送另一段文字，测试从编辑器中读回该文字并验证原 Worker 的操作被拒绝。
 
 <a id="ref-4-5"></a>
 
-#### Computer Use MCP 开发
+#### Computer Use MCP
 
-目标目录：`tools/computer_use/{server.py,policy.py,desktop.py,screenshots.py,audit.py,README.md}`。
-
-工具清单：screenshot、click、double_click、right_click、move_mouse、type_text、press_key、scroll、drag、get_screen_size、list_windows、open_application。所有工具检查桌面租约、坐标、参数、动作额度与审计；应用打开使用白名单。
-
-以下为最小测试版 `server.py`，在独立测试桌面运行，不构成生产安全网关：
-
-```python
-import os
-import subprocess
-from mcp.server.fastmcp import FastMCP, Image
-
-mcp = FastMCP('computer-use')
-ENV = os.environ.copy()
-ENV['DISPLAY'] = ':10'
-ENV['XAUTHORITY'] = os.path.expanduser('~/.local/state/ai-desktop/Xauthority')
-
-
-def run(*args):
-    return subprocess.check_output(list(args), env=ENV, timeout=10)
-
-
-@mcp.tool()
-def screenshot() -> Image:
-    """Return a screenshot of the virtual desktop."""
-    return Image(data=run('import', '-window', 'root', 'png:-'), format='png')
-
-
-@mcp.tool()
-def click(x: int, y: int) -> str:
-    """Click a position on the screen."""
-    if not (0 <= x < 1280 and 0 <= y < 800):
-        raise ValueError('Coordinates out of bounds')
-    run('xdotool', 'mousemove', str(x), str(y), 'click', '1')
-    return 'OK'
-
-
-@mcp.tool()
-def type_text(text: str) -> str:
-    """Type text into the active window (MVP: ASCII input)."""
-    if len(text) > 4000 or not text.isascii():
-        raise ValueError('Unsupported text')
-    run('xdotool', 'type', '--', text)
-    return 'OK'
-
-
-@mcp.tool()
-def press_key(key: str) -> str:
-    """Press an allowed keyboard key."""
-    allowed = {'Return', 'Tab', 'Escape', 'BackSpace', 'Up', 'Down',
-               'Left', 'Right', 'ctrl+a', 'ctrl+c', 'ctrl+v'}
-    if key not in allowed:
-        raise ValueError('Key not allowed')
-    run('xdotool', 'key', key)
-    return 'OK'
-
-
-@mcp.tool()
-def get_screen_size() -> str:
-    return run('xdotool', 'getdisplaygeometry').decode().strip()
-
-
-if __name__ == '__main__':
-    mcp.run(transport='stdio')
-```
-
-桌面的文件和网络访问由 [单用户部署与运行时隔离（v1.4）](#ref-9-1) 选定的运行时限制，键盘白名单只约束工具参数。生产版需要并发锁、截图大小限制、Unicode 输入实现、工具审计、超时和租约撤销。
+Worker 可调用 screenshot、click、double_click、right_click、move_mouse、type_text、press_key、scroll、drag、get_screen_size、list_windows 和 open_application。当前开放的应用为 Mousepad，工具标识为 `editor`。服务检查桌面授权、坐标、应用窗口和动作额度。审计记录操作名、时间和结果，输入正文与截图保存在各自的任务通道中。[Worker 入口](../tools/computer_use/server.py) · [桌面动作](../tools/computer_use/desktop.py) · [授权与审计](../tools/computer_use/policy.py)
 
 <a id="ref-4-6"></a>
 
 #### CLI 接入
 
-CLI 与桌面位于同一隔离测试环境时，保存上述脚本后执行：
+由可信控制器签发短时授权并启动 stdio 服务。下面的 Bash 示例从仓库根目录运行。桌面工具进程需要访问私有控制目录；把其 stdio 工具交给 Worker，桌面应用和浏览器仅获得私有显示所需的资源。
 
 ```bash
-codex mcp add desktop -- ~/aios/.venv/bin/python ~/aios/tools/computer_use/server.py
-claude mcp add --scope user desktop -- ~/aios/.venv/bin/python ~/aios/tools/computer_use/server.py
+umask 077
+mkdir -p secrets
+.venv/bin/python -m tools.computer_use.admin grant --root "$PWD/desktops" --display 10 \
+  --seconds 900 --actions 150 > secrets/desktop10.grant
+desktop=(env "PYTHONPATH=$PWD" "$PWD/.venv/bin/python" -B -m tools.computer_use.server \
+         --root "$PWD/desktops" --display 10 --grant-file "$PWD/secrets/desktop10.grant")
 ```
 
-正式分离桌面 VM 后，改为经过认证的远程工具网关，或受限 RPC/SSH Adapter；不能直接假设本地 stdio 可跨 VM。
+在对应专用 Worker 配置中选用 `codex mcp add desktop -- "${desktop[@]}"` 或 `claude mcp add --scope local desktop -- "${desktop[@]}"`。独占桌面一次接纳一个持有当前授权的 Worker 会话。分配给调度任务时，由实现者通过任务绑定的 MCP 获得桌面入口。[任务资源及会话](Personal_AI_OS_Implementation_v1.4.md#local-controller)
 
 <a id="ref-4-7"></a>
 
@@ -1769,7 +1683,7 @@ roles:
 | 模式 | 流程 | 验收 |
 |---|---|---|
 | Single | User → Master → Worker | 单任务正常返回 |
-| Pipeline | 首版 Engineer → Reviewer，按需再加设计和 QA | 依赖顺序正确，失败阻断下游 |
+| Pipeline | 修复模板使用 Engineer → Reviewer，完整开发模板加入设计和 QA | 依赖顺序正确，失败阻断下游 |
 | Parallel | Master → 多 Worker → Aggregate | 并行且隔离，结果汇总 |
 | Debate | Codex 与 Claude 独立分析 → 交叉质疑 → Master 仲裁 | 最多三轮，保留分歧 |
 | Review & Repair | Engineer → Reviewer → 修复 → QA | 有限循环，未通过不得报告成功 |
@@ -1783,7 +1697,9 @@ flowchart LR
   C -->|Issues, bounded| A
 ```
 
-接入 Telegram 时沿用本地的实现、审核分工。Engineer 提交补丁与测试结果，控制层验证并冻结该版本，通过任务记录中的成果引用交接。Reviewer 在只读挂载中审查这一版本，意见由 Adapter 从输出中收集。Parallel、Debate、自动修复、Agent 间消息和自动选择模式在有对应任务时再实现。
+本地协作入口为 `tools.team`。五种模式在 `workflows/collaboration.py` 中共用调度租约和按请求隔离的 LangGraph 检查点。`workflows/team_store.py` 管理 Git 快照、项目记忆及消息。实测用例见 `tests/team_runtime.py` 和 `tests/native_model_runtime.py`。
+
+各入口沿用本地实现、审核分工。Engineer 提交补丁与测试结果，控制层验证并冻结该版本，通过任务记录中的成果引用交接。Reviewer 在只读挂载中审查这一版本，意见由 Adapter 从输出中收集。第 48 步实现五种模式、Agent 间消息、共享记忆和自动选择，并逐种验收。
 
 <a id="ref-7-3"></a>
 
@@ -2040,7 +1956,7 @@ flowchart TD
   B --> D[Dedicated browser profile / human login]
 ```
 
-按实际账号选择 Generic Website 或 X Handler，独立验收所选模块。默认不允许真实资金交易、修改密码、修改 MFA、导出凭证或私信。外部发布、发送、删除、上传敏感数据必须逐次人工审批。任何自动化需符合平台授权及规则。
+第 49 步实现 Generic Website、Generic API 和 X Handler，分别在本地测试服务验收。第 52 步连接获授权的真实账号。默认不允许真实资金交易、修改密码、修改 MFA、导出凭证或私信。外部发布、发送、删除、上传敏感数据必须逐次人工审批。任何自动化需符合平台授权及规则。
 
 <a id="ref-8a-2"></a>
 
@@ -2314,7 +2230,7 @@ flowchart TD
   G <--> GL[Other native model and auth]
   O --> C[Codex CLI]
   O --> A[Claude Code CLI]
-  O --> G[Other CLI optional]
+  O --> G[Gemini CLI]
   C --> T[MCP Tool Gateway]
   A --> T
   G --> T
@@ -2332,7 +2248,7 @@ flowchart TD
 | OS | Ubuntu / Debian | 否 |
 | Master | Hermes Agent + 独立 Master LLM | 少量扩展 |
 | Model Management | Master provider / fallback + CLI native auth / health / usage | 是 |
-| Workers | Codex CLI / Claude Code / 可选 Gemini CLI | Adapter |
+| Workers | Codex CLI / Claude Code / Gemini CLI | Adapter |
 | Orchestration | LangGraph OSS + Python asyncio CLI Adapter | 仅执行适配层 |
 | DB | MongoDB standalone（不启用 Replica Set） | 配置与业务集合 |
 | Browser | Playwright MCP | 否 |
@@ -2340,7 +2256,7 @@ flowchart TD
 | Remote Desktop | x11vnc / noVNC | 否 |
 | Shared Memory | Markdown + MongoDB | 是 |
 | API / Dashboard | FastAPI / React | 是 |
-| Isolation | 现有 Linux 用户 + 受限运行时；KVM 按需 | 配置 |
+| Isolation | 现有 Linux 用户、受限运行时及 KVM 隔离部署方案 | 配置 |
 | External Accounts | MongoDB + 加密凭证 + 独立浏览器 Profile | 是 |
 | Platform Handlers | 官方 API 优先；受控浏览器 | 是 |
 | Remote Access | SSH / WireGuard | 否 |
@@ -2353,7 +2269,7 @@ flowchart TD
 - 使用单文档条件更新（CAS）、唯一键、持久化操作记录、轮询及对账恢复；不承诺外部动作 exactly-once。
 - Hermes 和厂商 CLI 自己的本地缓存、会话文件或内部数据库保持原样；MongoDB 统一的是 AI OS 自有业务数据。Git 与大文件仍放文件系统，MongoDB 记录元数据及校验值。
 - Master 负责理解任务，LangGraph 负责流程；可信执行层负责权限和进程，不能由模型自行审批。单机 MongoDB 无高可用，需要备份及故障恢复。
-- 默认从现有用户和一个受限 CLI 开始，独立审核时接入第二个 CLI，桌面实验按需启动一个显示器。用沙箱分离控制层与 Worker/桌面，限制家庭内网访问。VM 是可选增强措施。
+- 从单个隔离显示器验证视觉操作，再验证多桌面资源互斥。控制层、Worker 与桌面使用隔离的运行时，限制家庭内网访问；依据目标主机的隔离验收结果选择沙箱或 VM 部署。
 
 ### 组件与模型职责
 
@@ -2373,29 +2289,27 @@ Master 是独立 Agent Runtime，必须有可用模型；LangGraph 不需要配�
 - 默认 Strict Delegation；Hermes 只负责沟通、规划、分派、管理和基于证据的汇总。所有生产性任务，包括无需工具即可生成的代码、研究、文档和专业问答，也必须委派。
 - Hermes 只通过受认证的 Orchestrator MCP 提交执行请求。本地 CLI 实验由人发起，仅使用隔离测试项目。禁止 Hermes 原生 terminal、文件工具、browser、computer use、native delegation 等旁路。
 - Master 工具白名单、可信入口分类、任务凭证与成果验证、运行时及网络隔离共同生效；SOUL.md 与 Skill 仅是软约束。
-- 未通过 [强制委派与结果验证](#ref-5b) 与 [隔离、运行维护与验收](#ref-9) 的负向测试前，不开放生产任务。Hybrid 模式暂不实现，不允许 Master 自行切换。
+- 开放生产任务前须通过强制委派与隔离的负向测试。控制层强制执行 Strict Delegation，拒绝 Master 自行切换到 Hybrid 模式。 [强制委派与结果验证](#ref-5b) · [隔离、运行维护与验收](#ref-9)
 
-## 工作量估算
+## 设计模块与交付步骤
 
-下表是完整平台各模块原有的规划估算，包含可选能力。两个实施阶段在目标机上的用时需单独记录。
+下表覆盖原设计的 13 个模块。步骤号沿用实施手册，已有实现继续作为回归基线。各步工作日估算和进入真实接入的条件统一维护在[剩余排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan)。
 
-| 模块 | 工作日 | 难度 |
-|---|---:|---|
-| 环境和容量 | 0.5 | 低 |
-| 系统依赖与 MongoDB standalone | 0.5–1 | 低 |
-| Codex 与 Claude CLI | 0.5–1 | 低 |
-| 浏览器自动化 | 0.5–1 | 低 |
-| 桌面与远程接管 | 1–3 | 中 |
-| Hermes 与 Telegram | 0.5–1 | 低 |
-| 主模型与 Worker 模型 | 待估 | 先验证一个主模型、原生认证与结构化计划，再估模型管理扩展 |
-| 强制委派与结果验证 | 待估 | 先验证工具枚举和 Telegram 首条消息受控，再确定 Gateway 集成工作量 |
-| LangGraph 与执行服务 | 3–5 | 高（重点为执行层及恢复） |
-| 协作模式与项目记忆 | 2–4 | 高（复用 LangGraph） |
-| Dashboard、Telegram 控制与审批 | 2–4 | 中 |
-| 外部账号、身份与发布 | 2–5 | 高（账号及 Handler） |
-| 隔离、运行维护与验收 | 2–4 | 高 |
-| 已估模块小计 | 14.5–29.5 | 仅覆盖表中有数值的模块，包含后续可选模块 |
-| 全范围总工期 | 待估 | 完成模型和可信收发实验，再按实际启用模块估算 |
+| 设计模块 | 本地实现与验收步骤 | 真实接入或目标环境复验 |
+|---|---|---|
+| 环境和容量 | 44 记录主机条件，46 限制资源，51 验证所选隔离部署和负载 | 52 核对目标主机容量 |
+| 系统依赖与 MongoDB standalone | 46 在临时认证库验证业务集合、索引与并发，51 备份和还原 | 52 配置常驻实例、专用库和账号 |
+| Codex 与 Claude CLI | 复用已验收的双 CLI Adapter；44–47 补工具、会话与模型管理 | 52 原生认证、真实 CLI 任务 |
+| 浏览器自动化 | 45 在两个 Worker 入口验收 Playwright，49 复用独占 Profile | 52 两个 CLI 各完成一个网页任务 |
+| 桌面与远程接管 | 44 验收 Computer Use、noVNC、接管与互斥，46 接入资源调度 | 52 验证模型看图操作和 MacBook 接管 |
+| Hermes 与 Telegram | 47 验证 Hermes 与受限 MCP，50 在模拟 Bot API 验证完整收发 | 52 真实测试 Bot 与授权私聊 |
+| 主模型与 Worker 模型 | 47 完成模型管理、额度、故障处理与备用模型切换 | 52 核验真实 provider 和 CLI 认证 |
+| 强制委派与结果验证 | 47 任务分类、工具权限、成果证明与审计，50–51 验证全部出口 | 52 观察真实客户端的首条消息、草稿、编辑及最终交付 |
+| LangGraph 与执行服务 | 46 队列、会话和资源管理，48 多模式图，51 验证服务重启 | 52 核对真实运行 ID、成果与执行次数 |
+| 协作模式与项目记忆 | 48 五种模式、项目记忆、工作区隔离、Agent 消息与自动路由 | 52 多角色综合任务 |
+| Dashboard、Telegram 控制与审批 | 49 实现审批，50 完成 Web、API、Bot 命令与 Skills 接入，51 验证全局急停 | 52 通过真实入口核验身份、审批与状态 |
+| 外部账号、身份与发布 | 49 用模拟网站和平台 API 验收账号、Persona、凭证及 Handler，50 接入管理端 | 52 用获授权的测试账号复验 |
+| 隔离、运行维护与验收 | 44–50 各功能落实权限，51 验证 systemd、急停、故障恢复、定时备份和独立还原 | 52 目标环境重启及恢复演练 |
 
 ## 开发分工
 
@@ -2415,8 +2329,9 @@ Master 是独立 Agent Runtime，必须有可用模型；LangGraph 不需要配�
 
 ```text
 From the project root, read doc/Personal_AI_OS_Implementation_v1.4.md as the implementation plan.
-Follow the two stages in the implementation guide. Choose the next deliverable
-for the current stage and use the technical reference as needed.
+Follow the numbered schedule in the implementation guide. Confirm each step with
+the user before starting it. Complete all features against local test endpoints
+before connecting the persistent database, live Telegram bot, or external accounts.
 First inspect the environment and list prerequisites. Do not modify the host, install packages, change networking,
 access real credentials, or deploy anything without explicit human approval.
 Use a separate test workspace. Report actual test evidence and blockers.

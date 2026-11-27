@@ -1,0 +1,346 @@
+"""Trusted terminal and request-scoped MCP entry points for the collaboration controller."""
+
+import argparse
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+from pydantic import TypeAdapter
+from pymongo import MongoClient
+from pymongo.database import Database
+from pymongo.errors import PyMongoError
+
+from core.agent_registry import WorkerBlocked
+from core.controller_config import Config
+from core.documents import Document, document
+from core.model_manager import WaitingMaster
+from core.team_policy import (
+    DataClass,
+    Management,
+    Proposal,
+    Role,
+    TeamRequest,
+    bounded_response,
+    digest,
+    safe_name,
+)
+from tools.orchestrator_mcp.server import serve
+from tools.team_gateway import gateway
+from workflows.collaboration import Collaboration
+from workflows.scheduling import Scheduler
+from workflows.team_store import MessageType, Section
+from workflows.verification import RecoveryError
+
+
+class Arguments(argparse.Namespace):
+    config: Path = Path()
+    policy: Path = Path()
+    project: str = ""
+    request: str = ""
+    command: str = ""
+    profile: str = ""
+    task_file: Path = Path()
+    plan: bool = False
+    worker: str = ""
+    role: str = ""
+    resource: str | None = None
+    expect: str | None = None
+    version: int = 0
+    at_version: int | None = None
+    section: str = ""
+    text: str = ""
+    recipient: str = ""
+    message_key: str = ""
+    message_type: str = ""
+    home: Path = Path()
+
+
+def execute(
+    db: Database[Document], config: Config, policy: Management, args: Arguments
+) -> Document:
+    ctx = config.context(args.project, args.request)
+    team = Collaboration(db, ctx, policy, config.timeout)
+    scheduler = Scheduler(
+        db,
+        capacity=config.capacity,
+        ttl=config.lease_seconds,
+        resource_root=config.resource_root,
+        project_tools=config.tool_servers(),
+    )
+    command = args.command
+    tools = config.tool_servers().get(ctx.project_id, {})
+    if command == "agents":
+        return {"agents": team.registry.inventory("internal")}
+    if command == "probe":
+        role = TypeAdapter(Role).validate_python(args.role)
+        if ctx.artifact_root is None:
+            raise ValueError("Missing artifact root")
+        if args.resource and args.resource not in tools:
+            raise ValueError("Unknown GUI resource")
+        return team.registry.probe(
+            args.worker,
+            role,
+            ctx.artifact_root / "probes",
+            args.resource,
+            tools.get(args.resource or ""),
+            args.expect,
+        )
+    if command in ("probe-model", "refresh-health"):
+        names = (
+            [args.profile]
+            if command == "probe-model"
+            else list(
+                dict.fromkeys(
+                    n for n in (policy.primary, policy.approved_fallback) if n
+                )
+            )
+        )
+        checks: list[Document] = []
+        for name in names:
+            profile = policy.profiles[name]
+            health = (
+                db.model_health.find_one({"_id": digest([name, policy.fingerprint()])})
+                or {}
+            )
+            if command == "refresh-health" and (
+                not profile.enabled
+                or time.time() - float(str(health.get("checked", 0)))
+                < policy.health_seconds
+            ):
+                continue
+            if not profile.classes:
+                raise ValueError("Profile grants no data class")
+            data = next(
+                c for c in ("public", "internal", "restricted") if c in profile.classes
+            )
+            try:
+                decision = team.manager.decide(
+                    ctx.run_id,
+                    TypeAdapter(DataClass).validate_python(data),
+                    {
+                        "objective": "将问候样例分类为 question 和 single。",
+                        "eligible": [],
+                    },
+                    Proposal,
+                    probe=name,
+                )
+                checks.append(
+                    {
+                        "profile": name,
+                        "health": "ready",
+                        "sample": decision.model_dump(),
+                    }
+                )
+            except WaitingMaster:
+                checks.append({"profile": name, "health": "unavailable"})
+        if command == "refresh-health" and ctx.artifact_root:
+            for name, agent in policy.agents.items():
+                if not agent.enabled:
+                    continue
+                for role in sorted(agent.roles - {"operator"}):
+                    registered = db.agents.find_one(
+                        {
+                            "_id": team.registry.key(name),
+                            f"probes.{role}.expires": {"$gt": time.time()},
+                        }
+                    )
+                    if registered is None:
+                        checks.append(
+                            team.registry.probe(
+                                name, role, ctx.artifact_root / "probes"
+                            )
+                        )
+        return {"checks": checks}
+    if command == "model-status":
+        return {
+            "profiles": [
+                {
+                    "id": k,
+                    "provider": v.provider,
+                    "model": v.model,
+                    "enabled": v.enabled,
+                    "auth": v.auth,
+                    "health": db.model_health.find_one(
+                        {"_id": digest([k, policy.fingerprint()])}, {"_id": 0}
+                    ),
+                }
+                for k, v in policy.profiles.items()
+            ],
+            "usage": list(db.model_usage.find({"run_id": ctx.run_id}, {"_id": 0})),
+        }
+    if command == "export-context" and ctx.artifact_root:
+        return {"directory": str(team.store.export(ctx.artifact_root, args.at_version))}
+    if command == "context":
+        return team.store.memory(args.at_version)
+    if command == "remember":
+        return team.store.remember(
+            args.version,
+            TypeAdapter(Section).validate_python(args.section),
+            args.text,
+            "operator",
+        )
+    if command in ("submit", "mcp", "hermes"):
+        req = TeamRequest.model_validate_json(args.task_file.read_bytes())
+        team.intent(req)
+        if command != "mcp":
+            if req.objective.strip() == "/status":
+                return team.status()
+            if req.objective.strip() == "/context":
+                return team.store.memory()
+            if req.objective.strip() == "/agents":
+                return {"agents": team.registry.inventory(req.data_class)}
+            if req.objective.strip() == "/result":
+                return team.result()
+            if team.db.workflow_runs.find_one(team.scope):
+                return team.status()
+        if command == "mcp":
+            asyncio.run(serve(gateway(team, req, tools)))
+            return {}
+        response = bounded_response(req.objective)
+        if response is not None:
+            return {
+                "request_id": ctx.request_id,
+                "status": "conversation",
+                "text": response,
+            }
+        if command == "hermes":
+            from tools.hermes_team import plan_with_hermes
+
+            return plan_with_hermes(team, req, args.config, args.policy, args.task_file)
+        if args.plan:
+            try:
+                choice = team.manager.decide(
+                    ctx.run_id,
+                    req.data_class,
+                    {"objective": req.objective, "kind": req.kind},
+                    Proposal,
+                )
+            except WaitingMaster:
+                return team.waiting("waiting_master")
+            req = req.planned(choice)
+        return team.submit(req, tools)
+    if command == "status":
+        return team.status()
+    if command == "result":
+        return team.result()
+    row = team.record()
+    if command in ("messages", "send"):
+        role = TypeAdapter(Role).validate_python(args.recipient)
+        if role not in document(row["team_roles"]):
+            raise ValueError("Recipient not assigned to this request")
+        if command == "messages":
+            return {"messages": team.store.inbox(role)}
+        return {
+            "message_id": team.store.send(
+                "operator",
+                role,
+                TypeAdapter(MessageType).validate_python(args.message_type),
+                args.text,
+                safe_name(args.message_key),
+            )
+        }
+    if command == "close-uncertain":
+        return {"status": scheduler.close_uncertain(ctx)}
+    if command == "pause":
+        return {"status": scheduler.control(ctx, "pause")}
+    if command == "cancel":
+        _ = db.workflow_runs.update_one(
+            {
+                **team.scope,
+                "queue.state": {
+                    "$in": ["queued", "paused", "waiting_master", "waiting_worker"]
+                },
+            },
+            {
+                "$set": {
+                    "queue.state": "done",
+                    "queue.outcome": "cancelled",
+                    "decision": "cancelled",
+                }
+            },
+        )
+        _ = db.workflow_runs.update_one(
+            {**team.scope, "queue.state": "running"},
+            {"$set": {"decision": "cancel_requested"}},
+        )
+        return team.status()
+    if command == "resume":
+        _ = scheduler.control(ctx, "resume")
+    _ = scheduler.run(ctx, {}, timeout=config.timeout, team_execute=team.execute)
+    return team.status()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("config", "policy"):
+        _ = parser.add_argument("--" + key, required=True, type=Path)
+    for key in ("project", "request"):
+        _ = parser.add_argument("--" + key, required=True)
+    subs = parser.add_subparsers(dest="command", required=True)
+    for name in (
+        "agents",
+        "model-status",
+        "refresh-health",
+        "run",
+        "resume",
+        "pause",
+        "cancel",
+        "status",
+        "result",
+    ):
+        _ = subs.add_parser(name)
+    for name in ("context", "export-context"):
+        _ = subs.add_parser(name).add_argument("--version", dest="at_version", type=int)
+    for name in ("submit", "mcp", "hermes"):
+        p = subs.add_parser(name)
+        _ = p.add_argument("--task-file", type=Path, required=True)
+        if name == "submit":
+            _ = p.add_argument("--plan", action="store_true")
+    _ = subs.add_parser("close-uncertain").add_argument(
+        "--confirmed-stopped", action="store_true", required=True
+    )
+    _ = subs.add_parser("probe-model").add_argument("profile")
+    probe = subs.add_parser("probe")
+    _ = probe.add_argument("worker")
+    _ = probe.add_argument("role")
+    _ = probe.add_argument("--resource")
+    _ = probe.add_argument("--expect")
+    mem = subs.add_parser("remember")
+    _ = mem.add_argument("version", type=int)
+    _ = mem.add_argument("section")
+    _ = mem.add_argument("text")
+    _ = subs.add_parser("messages").add_argument("recipient")
+    send = subs.add_parser("send")
+    for key in ("recipient", "message_key", "message_type", "text"):
+        _ = send.add_argument(key)
+    args = parser.parse_args(namespace=Arguments())
+    try:
+        uri = os.environ.get("AIOS_MONGO_URI")
+        if not uri:
+            raise ValueError("Set AIOS_MONGO_URI")
+        cfg = Config.model_validate_json(args.config.read_bytes())
+        policy = Management.model_validate_json(args.policy.read_bytes())
+        with MongoClient[Document](
+            uri, w=1, journal=True, serverSelectionTimeoutMS=5000
+        ) as client:
+            result = execute(client.get_default_database(), cfg, policy, args)
+        if args.command != "mcp":
+            print(json.dumps(result, ensure_ascii=False))
+    except (
+        PyMongoError,
+        RecoveryError,
+        WorkerBlocked,
+        WaitingMaster,
+        ValueError,
+        OSError,
+        KeyError,
+    ) as exc:
+        parser.exit(
+            1, "Database unavailable\n" if isinstance(exc, PyMongoError) else f"{exc}\n"
+        )
+
+
+if __name__ == "__main__":
+    main()

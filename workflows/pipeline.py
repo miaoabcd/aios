@@ -21,7 +21,9 @@ except ImportError:  # The standalone worker pipeline also runs with the Python 
 from workers._process import CommandOutput, capture_command
 from workers.claude import run_claude, run_claude_review
 from workers.codex import run_codex, run_codex_review
+from workers.mcp import StdioTool
 from workers.reply import WorkerReply
+from workers.session import NativeSession, turn_workspace
 
 from .verification import running_verifier
 
@@ -172,9 +174,9 @@ def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> HashCheck
 
 
 def request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
-                    timeout: float) -> WorkerReply:
+                    timeout: float, session: NativeSession | None = None) -> WorkerReply:
     run_review = run_claude_review if reader.engine == "claude" else run_codex_review
-    return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout)
+    return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout, session=session)
 
 
 def run_local_fix(
@@ -182,7 +184,8 @@ def run_local_fix(
     test_file: Path, worker_path: str, codex_home: Path | None = None, claude_home: Path | None = None,
     timeout: float = 1800, engineer: str = "codex", reviewer: str = "claude",
     workers: Mapping[str, LocalWorker] | None = None,
-    defer_review: bool = False,
+    defer_review: bool = False, engineer_session: NativeSession | None = None,
+    engineer_tools: Mapping[str, StdioTool] | None = None,
 ) -> LocalFixResult:
     """Run a local fix against selected UTF-8 files inside a pre-isolated runtime.
 
@@ -227,17 +230,16 @@ def run_local_fix(
         return LocalFixResult("baseline_failed_to_reproduce", run_dir, before,
                               error=f"No confirmed regression assertion failure (exit {before.returncode})")
 
-    with tempfile.TemporaryDirectory(prefix=f"{writer.engine}-workspace-") as temp:
-        workspace = Path(temp).resolve()
+    with turn_workspace(engineer_session) as workspace:
         _write_files(workspace, original)
         instruction = (f"{prompt}\n\nEditable sources: {', '.join(map(str, source_files))}."
                        f" Keep the original test {test_file} unchanged.")
         if writer.engine == "codex":
             turn = run_codex(instruction, workspace, run_dir, worker_home=writer.home,
-                             worker_path=worker_path, timeout=timeout).parse_turn()
+                             worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools).parse_turn()
         else:
             turn = run_claude(instruction, workspace, run_dir, worker_home=writer.home,
-                              worker_path=worker_path, timeout=timeout)
+                              worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools)
         if turn.status != "completed":
             return LocalFixResult("implementation_failed", run_dir, before, error=turn.error)
         try:

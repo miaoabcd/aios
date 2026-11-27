@@ -1,0 +1,99 @@
+"""Expose only the registered operations for one controller-bound collaboration request."""
+
+import asyncio
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import cast
+
+from mcp.server.lowlevel import Server
+from mcp.types import Tool
+
+from core.documents import Document, document
+from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
+from core.team_policy import Proposal, TeamRequest
+from workers.mcp import StdioTool
+from workflows.collaboration import Collaboration
+
+TEAM_TOOLS = Path(__file__).resolve().parents[1] / "config/team_tools.yaml"
+
+
+def gateway(
+    team: Collaboration,
+    request: TeamRequest,
+    resources: Mapping[str, StdioTool],
+    policy: Path = TEAM_TOOLS,
+) -> Server[object, object]:
+    allowed = load_allowed_operations(policy)
+    empty: Document = {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+
+    def submit(args: Document) -> Document:
+        choice = Proposal.model_validate(args)
+        # The trusted request retains control of task objective, resources, roles, class and overrides.
+        chosen = request.planned(choice)
+        return team.submit(chosen, resources)
+
+    def artifacts() -> Document:
+        values = team.result()
+        proofs = values.get("worker_results")
+        return {
+            "run_id": team.ctx.run_id,
+            "artifacts": [document(v)["hashes"] for v in cast(list[object], proofs)]
+            if isinstance(proofs, list)
+            else [],
+        }
+
+    ops: dict[str, tuple[Document, Callable[[Document], Document]]] = {
+        "list_agents": (
+            empty,
+            lambda _: {"agents": team.registry.inventory(request.data_class)},
+        ),
+        "submit_plan": (Proposal.model_json_schema(), submit),
+        "get_task_status": (empty, lambda _: team.status()),
+        "get_task_result": (empty, lambda _: team.result()),
+        "list_artifacts": (empty, lambda _: artifacts()),
+        "get_project_context": (empty, lambda _: team.store.memory()),
+    }
+    server: Server[object, object] = Server(GATEWAY)
+
+    def check() -> None:
+        current = load_allowed_operations(policy)
+        if current != allowed:
+            _ = team.db.management_alerts.update_one(
+                {"_id": "tool-policy/" + team.ctx.run_id},
+                {
+                    "$set": {
+                        "reason": "tool_inventory_changed",
+                        "observed_at": time.time(),
+                        "request_id": team.ctx.request_id,
+                    }
+                },
+                upsert=True,
+            )
+            raise ValueError("Tool policy changed; reconnect and validate inventory")
+        check_tool_list(allowed, GATEWAY, ops)
+
+    check()
+
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        check()
+        return [
+            Tool(name=k, description=k.replace("_", " "), inputSchema=v[0])
+            for k, v in ops.items()
+        ]
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: Document) -> Document:
+        check()
+        if name not in allowed:
+            raise ValueError("Tool denied")
+        if name != "submit_plan" and arguments:
+            raise ValueError("Management reads are bound to the original request")
+        return await asyncio.to_thread(ops[name][1], arguments)
+
+    return server

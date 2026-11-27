@@ -1,0 +1,48 @@
+{
+  "version": "local-1",
+  "primary": "local",
+  "profiles": {
+    "local": {
+      "provider": "local",
+      "model": "aios-local",
+      "auth": "local",
+      "endpoint": "http://127.0.0.1:8097/v1/chat/completions",
+      "quota_group": "local-master",
+      "classes": [
+        "public",
+        "internal"
+      ],
+      "max_calls": 100
+    }
+  },
+  "agents": {
+    "codex": {
+      "engine": "codex",
+      "home": "/home/noone/work/multiagents/workspaces/team-profiles/codex",
+      "roles": [
+        "engineer",
+        "researcher",
+        "operator"
+      ]
+    },
+    "claude": {
+      "engine": "claude",
+      "home": "/home/noone/work/multiagents/workspaces/team-profiles/claude",
+      "roles": [
+        "architect",
+        "reviewer",
+        "qa",
+        "operator",
+        "pm"
+      ]
+    },
+    "gemini": {
+      "engine": "gemini",
+      "home": "/home/noone/work/multiagents/workspaces/team-profiles/gemini",
+      "roles": [
+        "researcher",
+        "reviewer"
+      ]
+    }
+  }
+}

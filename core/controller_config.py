@@ -1,0 +1,179 @@
+"""Trusted project, worker and GUI bindings shared by local controller commands."""
+
+import os
+import re
+import sys
+from pathlib import Path
+from typing import ClassVar, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from pymongo.database import Database
+
+from core.documents import Document, string_field
+from core.resources import default_resource_root
+from workers.mcp import StdioTool
+from workflows.pipeline import LocalWorker, Role
+from workflows.plans import ProjectBinding, RequestContext
+
+
+class WorkerConfig(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    engine: Literal["codex", "claude"]
+    home: Path
+    roles: frozenset[Role]
+
+
+class BrowserBinding(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    root: Path
+    chrome: Path
+    site: Path | None = None
+    origin: str | None = None
+    persistent: bool = False
+    display: int | None = None
+    authority: Path | None = None
+
+    def args(self, name: str) -> list[str]:
+        if (self.site is None) == (self.origin is None) or (self.display is None) != (
+            self.authority is None
+        ):
+            raise ValueError(
+                "Configure one browser site/origin and pair display with authority"
+            )
+        flags = [
+            "tools.browser.server",
+            "--project",
+            name,
+            "--root",
+            str(self.root),
+            "--chrome",
+            str(self.chrome),
+        ]
+        flags += (
+            ["--site", str(self.site)]
+            if self.site is not None
+            else ["--origin", str(self.origin)]
+        )
+        if self.display is not None:
+            flags += [
+                "--display",
+                str(self.display),
+                "--authority",
+                str(self.authority),
+            ]
+        return flags + (["--persistent"] if self.persistent else [])
+
+
+class DesktopBinding(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    root: Path
+    grant_file: Path
+
+    def args(self, name: str) -> list[str]:
+        return [
+            "tools.computer_use.server",
+            "--display",
+            name,
+            "--root",
+            str(self.root),
+            "--grant-file",
+            str(self.grant_file),
+        ]
+
+
+class Config(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    team_policy: Path | None = None
+    principal_id: str = "local-operator"
+    projects: dict[str, ProjectBinding]
+    workers: dict[str, WorkerConfig]
+    project_tools: dict[str, dict[str, BrowserBinding | DesktopBinding]] = Field(
+        default_factory=dict
+    )
+    capacity: int = Field(default=1, ge=1, le=64)
+    resource_root: Path = Field(default_factory=default_resource_root)
+    lease_seconds: int = Field(default=15, ge=2, le=3600)
+    timeout: float = Field(default=1800, gt=0, le=7200)
+
+    def tool_servers(self) -> dict[str, dict[str, StdioTool]]:
+        registry: dict[str, dict[str, StdioTool]] = {}
+        for project, bindings in self.project_tools.items():
+            if project not in self.projects:
+                raise ValueError("Tool configured for an unknown project")
+            servers: dict[str, StdioTool] = {}
+            for key, binding in bindings.items():
+                browser = isinstance(binding, BrowserBinding)
+                pattern = (
+                    r"browser:([A-Za-z0-9_-]{1,80})"
+                    if browser
+                    else r"desktop:([1-9][0-9]{0,2})"
+                )
+                match = re.fullmatch(pattern, key)
+                if match is None:
+                    raise ValueError("Tool binding does not match its resource")
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                }
+                servers[key] = StdioTool(
+                    sys.executable,
+                    (
+                        "-B",
+                        "-m",
+                        *binding.args(match[1]),
+                        "--resource-root",
+                        str(self.resource_root),
+                    ),
+                    env,
+                )
+            registry[project] = servers
+        return registry
+
+    def registry(self) -> dict[str, LocalWorker]:
+        return {
+            key: LocalWorker(w.engine, w.home, w.roles)
+            for key, w in self.workers.items()
+        }
+
+    def context(self, project: str, request: str) -> RequestContext:
+        binding = self.projects.get(project)
+        if (
+            binding is None
+            or binding.project_id != project
+            or binding.artifact_root is None
+        ):
+            raise ValueError("Unknown project or missing artifact root")
+        return RequestContext.model_validate(
+            {
+                **binding.model_dump(),
+                "principal_id": self.principal_id,
+                "request_id": request,
+            }
+        )
+
+    def lookup(
+        self, db: Database[Document], project: str, run_id: str
+    ) -> tuple[RequestContext, Document]:
+        run = db.workflow_runs.find_one(
+            {
+                "_id": run_id,
+                "project_id": project,
+                "principal_id": self.principal_id,
+                "submission.status": "accepted",
+            }
+        )
+        if run is None:
+            raise ValueError("Run unavailable for this project")
+        context = self.context(project, string_field(run, "request_id"))
+        if (
+            context.run_id != run_id
+            or str(context.project.resolve()) != run["project"]
+            or [str(path) for path in context.source_files] != run["sources"]
+            or str(context.test_file) != run["test"]
+            or (
+                "queue_binding" in run
+                and run["queue_binding"] != context.model_dump(mode="json")
+            )
+        ):
+            raise ValueError("Stored run differs from the configured project binding")
+        return context, run

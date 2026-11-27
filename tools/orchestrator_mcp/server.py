@@ -53,12 +53,19 @@ def build_server(policy: Path, workers: Mapping[str, LocalWorker], submission: L
     enabled = {name: entry for name, entry in handlers.items() if name in allowed}
     check_tool_list(allowed, server.name, (tool.name for tool, _ in enabled.values()))
 
+    def verify_policy() -> None:
+        if load_allowed_operations(policy)!=allowed:
+            raise ValueError("Tool policy changed; reconnect and validate inventory")
+        check_tool_list(allowed,server.name,enabled)
+
     @server.list_tools()
     async def list_tools() -> list[Tool]:
+        verify_policy()
         return [tool for tool, _ in enabled.values()]
 
     @server.call_tool()
     async def call_tool(name: str, arguments: Document) -> Document:
+        verify_policy()
         if name not in enabled:
             raise ValueError("Operation is not authorized")
         _, handler = enabled[name]

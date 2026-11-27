@@ -1,13 +1,15 @@
 """Capture a single Codex CLI run inside a preconfigured Linux worker runtime."""
 
-import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from ._process import CommandOutput, capture_command
+from .mcp import StdioTool, cli_tool_args
 from .reply import WorkerReply, review_prompt
 from .result_parser import CodexTurn, parse_codex_turn
+from .session import NativeSession, turn_workspace
 
 CaptureStatus = Literal["pending_verification", "process_failed", "empty_output"]
 
@@ -34,6 +36,8 @@ def run_codex(
     worker_path: str,
     timeout: float = 1800,
     read_only: bool = False,
+    session: NativeSession | None = None,
+    servers: Mapping[str, StdioTool] | None = None, model: str | None = None,
 ) -> CodexCapture:
     """Run synchronously and save raw output in a private directory per attempt.
 
@@ -47,8 +51,9 @@ def run_codex(
     ] if read_only else []
     command = [
         "codex", "--ask-for-approval", "never", "exec",
-        "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
-        *restrictions, "--sandbox", "read-only" if read_only else "workspace-write", "--json", "-",
+        *(["--ephemeral"] if session is None else []), "--skip-git-repo-check", "--ignore-user-config",
+        *(["--model", model] if model else []), *restrictions, *cli_tool_args("codex", servers), "--sandbox", "read-only" if read_only else "workspace-write", "--json",
+        *(["resume", session.previous] if session and session.previous else []), "-",
     ]
     output = capture_command(
         command, prompt, workspace, log_root, worker_home=worker_home,
@@ -61,16 +66,20 @@ def run_codex(
         with output.stdout_path.open("rb") as stdout:
             has_output = any(chunk.strip() for chunk in iter(lambda: stdout.read(65536), b""))
         status = "pending_verification" if has_output else "empty_output"
-    return CodexCapture(status, output.returncode, output.stdout_path, output.stderr_path)
+    capture = CodexCapture(status, output.returncode, output.stdout_path, output.stderr_path)
+    if session is not None and capture.parse_turn().status == "completed":
+        session.completed(output.stdout_path, "codex")
+    return capture
 
 
 def run_codex_review(
     materials: str, log_root: Path, *, worker_home: Path, worker_path: str, timeout: float = 1800,
+    session: NativeSession | None = None,
 ) -> WorkerReply:
     """Review the evidence from stdin in a fresh directory with a read-only sandbox."""
-    with tempfile.TemporaryDirectory(prefix="codex-review-") as directory:
+    with turn_workspace(session) as directory:
         capture = run_codex(review_prompt(materials), Path(directory), log_root, worker_home=worker_home,
-                            worker_path=worker_path, timeout=timeout, read_only=True)
+                            worker_path=worker_path, timeout=timeout, read_only=True, session=session)
     turn = capture.parse_turn()
     output = CommandOutput(capture.returncode, capture.stdout_path, capture.stderr_path)
     return WorkerReply(output, "review_received" if turn.status == "completed" else turn.status,

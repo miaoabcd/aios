@@ -1,0 +1,234 @@
+"""Exercise both worker configurations against a real browser on a private local site."""
+
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
+
+from core.documents import (
+    Document,
+    document,
+    is_string_list,
+    load_document,
+    string_field,
+)
+from tests.gui import chrome_executable, private_desktop
+from tests.workspace import WorkspaceTest
+from tools.browser.server import ALLOWED, FIXTURE
+
+
+class BrowserRuntimeTest(WorkspaceTest):
+    def test_both_worker_clients_and_profile_isolation(self):
+        site = self.root / "site"
+        site.mkdir()
+        _ = (
+            site / "index.html"
+        ).write_text("""<!doctype html><title>Project fixture</title>
+            <label>Name <input></label><button onclick="localStorage.name=document.querySelector('input').value;
+            document.querySelector('output').textContent=localStorage.name">Save</button>
+            <output></output><a href="fixture.txt" download>Download fixture</a>
+            <script>document.querySelector('output').textContent=localStorage.name||'New project'</script>""")
+        _ = (site / "fixture.txt").write_text("verified fixture\n")
+        client_home = self.root / "cli-home"
+        client_home.mkdir(mode=0o700)
+        client_env = {
+            "HOME": str(client_home),
+            "PATH": os.environ["PATH"],
+            "CODEX_HOME": str(client_home),
+            "CLAUDE_CONFIG_DIR": str(client_home / "claude"),
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
+        chrome = chrome_executable()
+        output = self.root / "profiles"
+
+        async def visit(
+            worker: str, project: str, persistent: bool, *, editing: bool = False
+        ):
+            flags = [
+                "--project",
+                project,
+                "--root",
+                str(output),
+                "--site",
+                str(site),
+                "--chrome",
+                str(chrome),
+            ]
+            flags += ["--resource-root", str(self.root / "resource-locks")]
+            if editing:
+                flags += [
+                    "--display",
+                    str(desktop.policy.display),
+                    "--authority",
+                    desktop.env["XAUTHORITY"],
+                ]
+            if persistent:
+                flags.append("--persistent")
+            cmd = [sys.executable, "-B", "-m", "tools.browser.server", *flags]
+            cfg = await asyncio.to_thread(
+                subprocess.check_output, [*cmd, "--client", worker], text=True
+            )
+            if worker == "claude":
+                binding = document(
+                    document(load_document(cfg)["mcpServers"])["aios-browser"]
+                )
+                if project == "alpha":
+                    _ = await asyncio.to_thread(
+                        subprocess.run,
+                        [
+                            "claude",
+                            "mcp",
+                            "add-json",
+                            "--scope",
+                            "user",
+                            "aios-browser",
+                            json.dumps(binding),
+                        ],
+                        env=client_env,
+                        cwd=client_home,
+                        check=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    found = await asyncio.to_thread(
+                        subprocess.check_output,
+                        ["claude", "mcp", "get", "aios-browser"],
+                        env=client_env,
+                        cwd=client_home,
+                        text=True,
+                        timeout=35,
+                    )
+                    self.assertIn("Connected", found)
+
+            else:
+                _ = (client_home / "config.toml").write_text(cfg)
+                found = await asyncio.to_thread(
+                    subprocess.check_output,
+                    ["codex", "mcp", "get", "--json", "aios-browser"],
+                    env=client_env,
+                    cwd=client_home,
+                    text=True,
+                    timeout=15,
+                )
+                binding = document(load_document(found)["transport"])
+            argv = binding["args"]
+            if not is_string_list(argv):
+                self.fail("Missing stdio launch arguments")
+            environment = document(binding["env"])
+            params = StdioServerParameters(
+                command=string_field(binding, "command"),
+                args=argv,
+                env={
+                    key: string_field(environment, key)
+                    for key in ("PATH", "PYTHONPATH")
+                },
+            )
+            async with stdio_client(params) as pipes, ClientSession(*pipes) as client:
+                _ = await client.initialize()
+                self.assertEqual(
+                    {tool.name for tool in (await client.list_tools()).tools}, ALLOWED
+                )
+
+                async def call(name: str, args: Document) -> str:
+                    reply = await client.call_tool(name, args)
+                    self.assertFalse(reply.isError, reply.content)
+                    return "\n".join(
+                        block.text
+                        for block in reply.content
+                        if isinstance(block, TextContent)
+                    )
+
+                _ = await call("browser_navigate", {"url": FIXTURE + "/"})
+                page = await call("browser_snapshot", {})
+                if editing:
+                    self.assertIn(
+                        "chrom", desktop.command("wmctrl", "-lx").decode().lower()
+                    )
+                self.assertTrue(
+                    (
+                        await client.call_tool(
+                            "browser_navigate", {"url": "http://169.254.169.254/"}
+                        )
+                    ).isError
+                )
+                if not editing:
+                    return page
+
+                def ref(snapshot: str, label: str) -> str:
+                    line = next(
+                        line
+                        for line in snapshot.splitlines()
+                        if label in line and "ref=" in line
+                    )
+                    match = re.search(r"ref=(e\d+)", line)
+                    if match is None:
+                        self.fail(line)
+                    return match[1]
+
+                _ = await call(
+                    "browser_type",
+                    {
+                        "target": ref(page, 'textbox "Name"'),
+                        "text": "Verified browser run",
+                    },
+                )
+                page = await call("browser_snapshot", {})
+                _ = await call("browser_click", {"target": ref(page, 'button "Save"')})
+                page = await call("browser_snapshot", {})
+                self.assertIn("Verified browser run", page)
+                _ = await call(
+                    "browser_click", {"target": ref(page, 'link "Download fixture"')}
+                )
+                _ = await call(
+                    "browser_take_screenshot",
+                    {"filename": "proof.png", "type": "png", "scale": "css"},
+                )
+                self.assertTrue(
+                    any(
+                        p.read_bytes() == b"verified fixture\n"
+                        for p in (output / project).glob("artifacts-*/*")
+                        if p.is_file() and p.suffix == ".txt"
+                    )
+                )
+                proof = next((output / project).glob("artifacts-*/proof.png"))
+                self.assertTrue(proof.read_bytes().startswith(b"\x89PNG"))
+                evidence = os.environ.get("AIOS_BROWSER_EVIDENCE")
+                if evidence:
+                    folder = Path(evidence)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    _ = (folder / "page.png").write_bytes(proof.read_bytes())
+                _ = await call("browser_navigate", {"url": FIXTURE + "/network.html"})
+                _ = await call("browser_wait_for", {"text": "Host blocked"})
+                return page
+
+        async def exercise():
+            hits: list[bool] = []
+
+            def unexpected(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                hits.append(True)
+                writer.close()
+
+            async with await asyncio.start_server(
+                unexpected, "127.0.0.1", 0
+            ) as listener:
+                port = cast(tuple[str, int], listener.sockets[0].getsockname())[1]
+                _ = (site / "network.html").write_text(f"""<body><script>
+                     fetch('http://127.0.0.1:{port}/private', {{mode:'no-cors'}})
+                     .then(() => document.body.textContent='Host reached')
+                     .catch(() => document.body.textContent='Host blocked')</script></body>""")
+                _ = await visit("codex", "alpha", True, editing=True)
+                self.assertEqual(hits, [])
+            self.assertIn("Verified browser run", await visit("claude", "alpha", True))
+            self.assertIn("New project", await visit("claude", "beta", True))
+            self.assertIn("New project", await visit("codex", "alpha", False))
+
+        with private_desktop(self.root) as desktop:
+            asyncio.run(exercise())

@@ -1,8 +1,173 @@
 # Personal AI OS 实施手册 v1.4
 
-在家用 Linux 服务器上，先用两个 CLI 完成一个真实可检查的小改动，再把同一任务接到 Telegram 并支持断点恢复。已有可用的 CLI 和隔离工作区，就可以直接从修复示例开始。[修复示例](Personal_AI_OS_Technical_Reference.md#ref-2-7)
+本项目交付技术参考中列出的全部功能。第 43 步的本地基线是提交 `379939e`，已具备双 CLI 修复与审核、按任务分工、MongoDB checkpoint、受限 MCP 及模拟 Telegram 收发与取消。第 44 步起先完成全功能的本地实现，最后统一接入真实服务。
 
-## 阶段一 · 在本地拿到补丁、测试结果和审核意见
+<a id="delivery-plan"></a>
+
+## 实施排期
+
+按一人串行开发估算，以工作日计。表中保留各步最初估算。第 44–48 步已完成本地验收。第 49–51 步预计还需 **16–26 个工作日**，第 52 步预计 **3–6 个工作日**。估算包含实现、测试和文档，用户确认、账号开通及外部服务等待时间另计。每步报告验收结果，由用户确认后进入下一步。代码与验收沿用仓库的 Ruff、BasedPyright 和提交前检查规则。
+
+### 第一阶段 · 本地完成全部功能
+
+开发时使用隔离桌面、本机网页、回环模型服务、模拟 Bot API 和模拟平台账号。涉及唯一键、租约、checkpoint 或备份恢复时，沿用现有临时认证 MongoDB standalone；数据库随测试创建和清理。所有面向真实服务的适配器、配置读取和异常处理也在本阶段实现并测试。
+
+| 步骤 | 交付内容 | 本步验收 | 工作日 |
+|---|---|---|---:|
+| 44 · Computer Use 与远程桌面 | 记录主机容量与隔离条件。在私有 Xvfb/XFCE 桌面实现截图、鼠标、键盘、Unicode 输入、窗口与应用白名单、操作审计和多桌面独占控制，接通 VNC/noVNC。 | 通过 MCP 在编辑器中输入指定文字，从第二张实际截图读回；两个客户端争用时仅一个可操作，人工接管后原 Worker 的输入被拒绝。保留前后截图。 [桌面验收](Personal_AI_OS_Technical_Reference.md#ref-4) | 4–6 |
+| 45 · 浏览器使用 | 复用 Playwright MCP，配置 Codex、Claude 两个 Worker 的浏览器入口；覆盖有头与无头、临时与持久配置、下载以及网络访问限制。 | 在本机测试站完成读取、点击、填表、下载、截图与结果核对；不同项目的浏览器登录状态相互隔离，受限地址访问被拒绝。 [浏览器验收](Personal_AI_OS_Technical_Reference.md#ref-3) | 3–5 |
+| 46 · 本地控制与调度 | 复用现有工作流，提供按项目提交、指定 Worker、运行、查询、取成果、暂停、恢复和取消的本地入口。补齐任务队列、优先级、依赖、会话映射、资源锁、续租、并发限制及过期写入保护，将桌面和浏览器资源纳入调度。 | 从终端跑完一项任务；两个控制进程只能领取同一任务一次；重启沿用运行 ID，过期持有者写入被拒绝，执行状态不明时进入对账。 [调度及恢复](Personal_AI_OS_Technical_Reference.md#ref-6) | 5–8 |
+| 47 · 模型管理与强制委派 | 完善 Hermes 身份、管理 Skills、Worker Skills、能力注册、Gemini 适配及受限工具网关。实现主备模型配置、认证隔离、健康检查、配额与预算、用量记录、授权切换、任务分类与委派审计。 | 本地注入认证失败、限流、服务异常及主模型掉线；已批准的流程继续，需决策的流程暂停。研究或纯文本任务也须有 Worker 执行证明，工具清单变化可检测，跨请求读取成果被拒绝。 [模型验收](Personal_AI_OS_Technical_Reference.md#ref-5a-6) · [委派验收](Personal_AI_OS_Technical_Reference.md#ref-5b-7) | 5–8 |
+| 48 · 五种协作模式与项目记忆 | 保留 Pipeline，补齐 Single、Parallel、Debate、Review & Repair、自动选模式和角色模板。接入版本化共享记忆、Agent 消息、独立工作区与 Git worktree/clone。 | 五种模式各跑一个可复现任务；验证并行隔离与汇总、辩论保留分歧、修复达到轮数上限会停止；重启可找回项目决策、未消费消息和成果。 [协作与记忆](Personal_AI_OS_Technical_Reference.md#ref-7) | 4–7 |
+| 49 · 审批、外部账号与发布 | 建立绑定动作的人工审批、加密凭证库、账号权限与租约、Persona、登录和撤销。实现通用网站、通用 API 和 X Handler，串起草稿、复核、审批、发布记录与对账。 | 使用模拟网站和平台 API 跑完草稿到发布回执；覆盖过期、重放、审批后改稿、账号撤销，以及平台已接收而控制器崩溃的情形，核对平台请求次数。 [账号专项验收](Personal_AI_OS_Technical_Reference.md#ref-8a-10) | 6–10 |
+| 50 · API、Dashboard 与 Telegram 适配器 | 实现带鉴权的 FastAPI、Web Dashboard 和设计中的 Telegram 命令。覆盖项目、任务、会话、桌面、审批、账号、模型用量、实时状态、脱敏日志与紧急停止入口。实现真实 Bot API 对应的收发客户端，在本机模拟端点测试。 | 从 Web 完成建项目、运行、接管、审批及查看成果；向模拟 Bot API 重投消息并注入取消或验证器故障，核对首条消息、草稿、编辑、附件及目标用户。 [管理界面与命令](Personal_AI_OS_Technical_Reference.md#ref-8) · [账号界面](Personal_AI_OS_Technical_Reference.md#ref-8a-9) | 5–8 |
+| 51 · 服务运维与本地总验收 | 完成 systemd 服务与定时器、资源及网络隔离、独立全局急停、管理员恢复、备份和灾难恢复。整合前面各步，包括 Web 急停入口和账号授权撤销。 | 在隔离环境执行故障注入；全局停止标记跨重启保留。将数据库、配置、会话元数据与成果恢复到另一临时实例，核对补丁哈希与审批状态。跑通固定修复任务及跨角色的浏览器、并行和桌面综合任务。 [运维清单](Personal_AI_OS_Technical_Reference.md#ref-9-7) · [端到端场景](Personal_AI_OS_Technical_Reference.md#ref-9-8) | 5–8 |
+
+第 51 步结束时，把模型管理、强制委派、生产验收和账号专项清单逐项关联到测试记录。进入第 52 步的条件是全部功能已有实现、本地可执行项已通过，剩余项目只需用真实设备、服务或身份复验。模拟传输和脚本化模型的结果标明来源；真实模型是否能读懂截图，用实际视觉任务确认。
+
+### 第二阶段 · 真实服务接入与最终验收
+
+| 步骤 | 接入顺序 | 验收与完成条件 | 工作日 |
+|---|---|---|---:|
+| 52 · 真实接入 | ① 常驻 MongoDB standalone、专用库和最小权限账号，启动已验收的服务。② 连接已授权的 Hermes 主备模型及 Worker 原生认证，核验两个主要 CLI 的网页操作、至少一个 CLI 的截图理解，以及 MacBook 远程接管。③ 连接专用 Telegram 测试 Bot。④ 对接经授权的网站、OAuth 和 X 测试账号。 | 在实际客户端复验成功交付、无可用 Worker、取消、验证器异常四种结果。再演练重启、急停、恢复和备份还原，按原任务 ID 核对成果哈希及 Worker 启动次数。外部账号沿用逐次动作审批。某项缺少凭证或设备时记录为待实测，其余接入照常验收；全项通过后记录最终交付。 | 3–6 |
+
+<a id="local-controller"></a>
+
+## 第 44–46 步 · 本地运行与验收
+
+宿主机为 Ubuntu 22.04，当前环境可见 24 个逻辑 CPU、125 GiB 内存，验收时文件系统约有 3.4 TiB 可用。CPU 有 VMX 标志，当前环境未提供 `/dev/kvm`。本轮实测使用非特权用户命名空间、Bubblewrap 和私有 X 显示。桌面程序和 VNC 工具由 APT 安装，Playwright MCP 0.0.86 安装在当前 Node 的全局目录，Chromium 1255 及其配套组件位于 `~/.local/share/multiagents/browsers`。项目 Python 依赖保存在仓库的 `.venv`。[桌面启动与接管](Personal_AI_OS_Technical_Reference.md#ref-4) · [浏览器安装与双 CLI 配置](Personal_AI_OS_Technical_Reference.md#ref-3)
+
+### 启动一个本地任务
+
+控制入口是 `tools.local_tasks`。控制进程从 `AIOS_MONGO_URI` 读取包含数据库名的认证 URI；Worker 子进程只收到专用 HOME 和可信 PATH。控制器配置可放在已被 Git 忽略的 `secrets/controller.json`。以下示例按本机仓库路径填写，使用前准备对应的项目源码、回归测试和两个专用 Worker HOME。项目配置与原始源码保持独立，补丁和复测结果写入成果目录。
+
+```json
+{
+  "principal_id": "local-operator",
+  "capacity": 2,
+  "lease_seconds": 15,
+  "projects": {
+    "demo": {
+      "project_id": "demo",
+      "project": "/home/noone/work/multiagents/projects/demo",
+      "source_files": ["calculator.py"],
+      "test_file": "test_calculator.py",
+      "worker_path": "/home/noone/.nvm/versions/node/v22.21.1/bin:/home/noone/.local/bin:/usr/bin:/bin",
+      "artifact_root": "/home/noone/work/multiagents/artifacts/demo"
+    }
+  },
+  "workers": {
+    "codex": {"engine": "codex", "home": "/home/noone/work/multiagents/workspaces/codex-home", "roles": ["engineer", "reviewer"]},
+    "claude": {"engine": "claude", "home": "/home/noone/work/multiagents/workspaces/claude-home", "roles": ["engineer", "reviewer"]}
+  },
+  "project_tools": {
+    "demo": {
+      "browser:demo": {
+        "root": "/home/noone/work/multiagents/browser_profiles",
+        "chrome": "/home/noone/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome",
+        "site": "/home/noone/work/multiagents/projects/browser-demo",
+        "persistent": true
+      },
+      "desktop:10": {
+        "root": "/home/noone/work/multiagents/desktops",
+        "grant_file": "/home/noone/work/multiagents/secrets/desktop10.grant"
+      }
+    }
+  }
+}
+```
+
+在 Bash 中执行。示例提交时指定两个岗位，并要求分配本项目登记的浏览器。桌面任务改用或追加 `--resource desktop:10`，先按技术参考启动显示并签发授权。指定资源按项目登记后，调度器给本次实现者的 CLI 显式传入对应 MCP 配置，审核者继续使用验证过的补丁和只读材料。仅声明资源名也可以用于工作流之间的互斥。
+
+```bash
+ctl=(.venv/bin/python -B -m tools.local_tasks --config "$PWD/secrets/controller.json" --project demo)
+receipt=$("${ctl[@]}" submit --request signed-difference --task '修复带符号减法，使原测试通过' \
+  --engineer codex --reviewer claude --priority 10 --resource browser:demo)
+run_id=$(jq -r .run_id <<< "$receipt")
+"${ctl[@]}" work --once
+"${ctl[@]}" status "$run_id"
+"${ctl[@]}" result "$run_id"
+```
+
+- `work` 持续领取当前项目的就绪任务。`work --once` 处理一个，`run ID` 尝试运行指定任务。`list` 列出当前项目的任务。优先级范围为 −100 到 100，同优先级按入队时间排序；重复的 `--depends-on ID` 要求同项目的所有前置任务已通过验证并收到审核。
+- `pause ID` 会在实现与审核的安全边界暂停，`resume ID` 沿用原运行 ID 和已完成的阶段。`cancel ID` 会请求中止当前执行，`result ID` 可查最终状态。旧 MCP 入口提交的待办可在确认原控制器停止后用 `adopt ID` 纳入队列。
+- 提交时指定 `--reuse-sessions`，可按主体、项目、岗位、Worker 实例绑定原生会话。控制器校验引擎、专用 HOME、稳定工作区和 CLI 回传的会话 ID，重复任务从干净源码开始。`sessions` 可查会话映射。默认每个任务使用新会话。
+- MongoDB 原子预留全局并发槽、会话和 GUI 资源。GUI 入口与调度器另共享宿主机文件锁。已占用的资源会使任务留在队列；持有者过期后无法发布成果。执行状态不明时保留对账记录和队列资源。管理员核实旧进程停止以及已有成果后，可用 `close-uncertain ID --confirmed-stopped` 关闭未完成的任务。该操作记录取消决定，需要重做时使用新的请求 ID。
+
+### 复验命令
+
+从仓库根目录执行。图形验收需要可创建本地 Unix socket 和用户命名空间；调度验收使用已安装的 `mongod` 建立独立的认证 standalone。测试结束后清理会话和测试数据，显式指定的证据目录会保留。
+
+```bash
+AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" AIOS_BROWSER_EVIDENCE="$PWD/artifacts/browser45" \
+  .venv/bin/python -B -m unittest -v tests.desktop_runtime tests.browser_runtime
+.venv/bin/python -B -m unittest -v tests.local_scheduler
+.venv/bin/python -B -m unittest discover
+.venv/bin/python -B -m unittest tests.master_gateway tests.mongo_submission tests.mongo_recovery
+```
+
+桌面验收保留 `before.png`、`after.png` 和 OCR 文本。浏览器验收由实际 Codex 解析配置，Claude CLI 连接到 MCP；协议客户端操作真实 Chromium，核对表单、下载内容、PNG、持久状态和网络隔离。调度验收使用脚本化 Worker 响应，以及真实 Chromium、MongoDB、工作区和验证进程。真实模型的视觉判断、MacBook 端接管及长期服务接入按第 52 步复验。
+
+<a id="local-team"></a>
+
+## 第 47–48 步 · 模型、委派与协作
+
+`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后填写本机参数。当前用户的全局 Node 目录已安装 Gemini CLI 0.71.1。新主机可用 `npm install -g @google/gemini-cli@0.71.1` 安装同一版本。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
+
+```bash
+.venv/bin/python -B -m tools.team_skills --policy secrets/team.json \
+  --master-home "$PWD/workspaces/team-profiles/hermes"
+team=(.venv/bin/python -B -m tools.team --config secrets/controller.json \
+  --policy secrets/team.json --project demo --request signed-difference)
+"${team[@]}" refresh-health
+"${team[@]}" agents
+"${team[@]}" model-status
+```
+
+每个 Worker 使用独立 HOME。需要模型连接时，在 Worker 的 `model_origin` 登记一个 HTTPS 来源或明确的 IPv4 回环服务端口。原生账号材料由该 CLI 的私有 HOME 提供。Gemini API key 也可放在对应 HOME 的 `.gemini/api-key`，文件权限设为 `0600`。Master profile 通过兼容 Chat Completions 的接口调用模型，`auth` 可选 `local`、`api_key` 或 `oauth`。后两种使用各自的 `credential_file`。管理员以 `approved_fallback` 指定允许的备用模型，并在启用前使用 `probe-model PROFILE` 分别验证主备。
+
+`refresh-health` 检查到期的文本角色和模型，间隔取自 `health_seconds`。操作员须在指定资源上完成观察探针。例如 `probe claude operator --resource browser:demo --expect 页面上的校验文字`。桌面探针使用 `desktop:编号`，以实际截图上的文字作为期望值。每步结果保留 CLI 版本，失败和过期的能力不能接单。模型探针和实际决策共用额度，按 UTC 日期和 `quota_group` 记录调用次数。令牌数缺失记为 unknown；启用令牌预算时，未知用量会暂停该额度组后续调用。
+
+以下任务示例保存到 `secrets/task.json`。纯文本项目可省略项目配置中的 `source_files` 和 `test_file`。工程师任务需要授权源码和原始回归测试。任务可只填 `objective`，由控制器匹配模式，或让 Hermes 建议计划。指定的角色、Worker、模型允许列表、数据分类及 GUI 资源均由控制器校验。
+
+```json
+{
+  "objective": "修复带符号减法，使原始回归测试通过",
+  "assignments": {"engineer": "codex", "reviewer": "claude", "qa": "claude"},
+  "rounds": 2
+}
+```
+
+```bash
+"${team[@]}" submit --task-file secrets/task.json
+"${team[@]}" run
+"${team[@]}" result
+"${team[@]}" export-context
+```
+
+使用 Hermes 规划时用 `hermes --task-file secrets/task.json` 提交。控制器从已安装的 Hermes 环境启动独立挂载的进程，检查其实际提交给推理接口的工具清单，并验证 MCP 提交的回执。多套 Hermes 安装并存时，通过 `hermes_executable` 指定环境中的 `bin/hermes`。持续派发已有任务时，在上一节的控制器 JSON 中设置 `team_policy` 为策略文件的绝对路径，即可使用 `tools.local_tasks work`。每次新任务使用新的 `--request`，从终端重查或恢复沿用原值。
+
+| 输入任务 | 默认执行方式 | 可核对的成果 |
+|---|---|---|
+| 问答、小修改 | Single，可用 `single_role` 指定一个岗位 | Worker 原文；单工程师修改另有控制器原始测试结果 |
+| 完整开发 | Pipeline，设计 → 实现 → 复核 → QA，可指定 PM 提供验收条件 | 冻结的补丁、交接记录、原始测试 |
+| 多来源调研 | Parallel，两个不同 Worker 独立工作 | 各自 Git 副本、带来源的汇总 |
+| 数学分析、安全审核 | Debate，Codex 与 Claude 交叉质疑，Master 仲裁；安全审核追加复核 | 每一轮意见、仲裁摘要、保留的分歧 |
+| Bug 修复 | Review & Repair | 复核和 QA 均通过才能交付，达到上限返回 `changes_required` |
+| 网页或桌面 | 绑定浏览器的 Single，或绑定桌面的 Pipeline | 对应工具服务记录的快照或截图操作及内容哈希 |
+
+已接单的确定性流程可在 Master 离线期间继续。需新决策时，`status` 返回 `waiting_master`；没有合格 Worker 时返回 `waiting_worker`。恢复条件后，已有计划使用 `resume`，待接单请求使用原任务文件重新提交。无法确认已启动 Worker 的结果时，状态为 `needs_reconciliation`。运行日志与补丁位于项目成果目录的 `teams/<run_id>/`，每次读取完成结果均重新验证哈希。
+
+`context` 读取项目记忆及版本，`context --version N` 可复查历史快照，`remember 版本 decisions 文本` 带版本写入。`send 收件角色 幂等键 消息类型 正文` 和 `messages 收件角色` 操作当前任务的持久消息。Worker 可在结构化结果中发出问题、回答或审核意见。控制器验证角色来源、收件岗位与成果，等并行分支全部结束后才投递该轮消息。下游阶段在结果验证后确认消费，重启可继续读取。并行工作各用独立 clone，控制器在自己的 Git worktree 检验原始测试。原项目是否已经初始化 Git 不影响使用。
+
+本地复验使用真实的 Hermes、Gemini CLI、Chromium、私有 MongoDB 和 Git。厂商推理响应用回环服务提供，协作任务使用可重复的 Worker 输出。实际厂商认证和视觉理解列入第 52 步。全仓回归通过 29 项单元测试和 48 项集成测试，Ruff 通过，BasedPyright 零错误、零告警。第 47–48 步的专项复验命令如下。
+
+```bash
+.venv/bin/python -B -m unittest -v tests.native_model_runtime tests.team_runtime
+```
+
+
+## 已有流程复验 · 本地补丁、测试结果和审核意见
 
 选一个能用一条测试复现的问题。手册以减法函数算错负数为例，需要 Python、已认证的 Codex 和 Claude，以及不含真实业务数据的受限工作区。技术参考中的手工命令使用 Git 生成补丁。[CLI 安装与认证](Personal_AI_OS_Technical_Reference.md#ref-2) · [运行时隔离](Personal_AI_OS_Technical_Reference.md#ref-9-1)
 
@@ -22,13 +187,13 @@
 
 **按任务指定 Worker。** `run_local_fix` 默认由 Codex 实现、Claude 只读审核。要让 Claude 写、Codex 审，在本次调用中传入 `engineer="claude", reviewer="codex"`。也可以只指定一个岗位，或通过 `workers` 传入本地实例表并按实例名选择。每次调用独立取默认值，控制层始终用原测试验证补丁。运行目录中的 `workers.json` 记录两个岗位实际选定的实例和引擎。[任务分工规则](Personal_AI_OS_Technical_Reference.md#ref-6-2a)
 
-## 阶段二 · 从 Telegram 提交同一个任务，重启后继续
+## 已有流程复验 · 模拟私聊、持久化与断点恢复
 
-复用阶段一的测试、角色分工和成果格式。只开放一个测试项目、一个主模型和一条“实现 → 验证 → 审核”的固定流程，并发设为 1。
+以下是第 43 步基线的复验方法，使用一个测试项目和一条串行的“实现 → 验证 → 审核”流程。真实 Bot 与常驻数据库的接入见第 52 步。
 
 1. **接入执行与恢复。** 把两条 CLI 调用封装为受限 Adapter，用 LangGraph 串起固定流程。MongoDB standalone 保存 checkpoint 和稳定的执行 ID。让控制进程在补丁与测试结果落盘后重启，验证下一步能直接进入审核。[Worker 输出验证](Personal_AI_OS_Technical_Reference.md#ref-6-3) · [持久化实验](Personal_AI_OS_Technical_Reference.md#ref-6-9) · [重启对账](Personal_AI_OS_Technical_Reference.md#ref-6-10)
-2. **接入可信收发。** Hermes 只通过受限 MCP 委派任务。Telegram 从第一条可见消息起只发送可信状态或已验证成果。用测试 Bot 验证成功、无可用 Worker、取消和验证器异常四种情况。[最小工具清单](Personal_AI_OS_Technical_Reference.md#ref-5b-3) · [收发验收](Personal_AI_OS_Technical_Reference.md#ref-5b-7)
-3. **验收常驻服务。** 用原任务 ID 取回补丁、测试和独立审核意见，核对重启前后的补丁哈希与 Codex 启动次数。开放生产任务前验证权限隔离、独立紧急停止及备份恢复。[生产验收](Personal_AI_OS_Technical_Reference.md#ref-9-7)
+2. **复验可信收发。** Hermes 通过受限 MCP 委派任务。使用模拟收发端验证成功、无可用 Worker、取消和验证器异常四种情况。[最小工具清单](Personal_AI_OS_Technical_Reference.md#ref-5b-3) · [收发验收](Personal_AI_OS_Technical_Reference.md#ref-5b-7)
+3. **复验控制器重启。** 用原任务 ID 取回补丁、测试和独立审核意见，核对重启前后的补丁哈希与 Codex 启动次数。[重启对账](Personal_AI_OS_Technical_Reference.md#ref-6-10)
 
 **复验审核前的断点恢复。** 在有 `mongod` 的 Linux 机器上，从框架根目录执行以下命令。演练会建立启用认证的临时 standalone，在私有目录内监听 Unix socket，临时控制账号仅有测试库的 `readWrite` 权限。测试结束后会关闭实例并清理临时目录。
 
@@ -141,15 +306,4 @@ JSON
 .venv/bin/python -B -m unittest -v tests.mongo_recovery.MongoRecoveryTests.test_regression_verifier_fault_is_durable_and_stops_review tests.mongo_recovery.MongoRecoveryTests.test_review_input_verifier_fault_stops_before_reviewer_launch tests.mongo_recovery.MongoRecoveryTests.test_telegram_reply_delivers_only_the_verified_result
 ```
 
-**完成标志**是从 Telegram 提交一次请求，中途重启一次，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
-
-## 按需启用
-
-| 遇到的实际需求 | 再接入的能力 |
-|---|---|
-| 任务需要操作网页或桌面 | 先用一个测试页面或一个桌面完成“观察、操作、复核”。[浏览器](Personal_AI_OS_Technical_Reference.md#ref-3) · [桌面](Personal_AI_OS_Technical_Reference.md#ref-4) |
-| 单条流水线已无法满足协作需求 | 增加并行、修复循环或共享记忆。[协作模式](Personal_AI_OS_Technical_Reference.md#ref-7-2) |
-| 需要可视化管理或模型切换 | 增加 Dashboard 或备用模型。[管理界面](Personal_AI_OS_Technical_Reference.md#ref-8-2) · [模型管理](Personal_AI_OS_Technical_Reference.md#ref-5a) |
-| 业务确实需要登录或对外发布 | 接入账号 Handler，先通过模拟账号的审批、撤销与故障恢复测试，再单独授权真实账号。[账号上线条件](Personal_AI_OS_Technical_Reference.md#ref-8a-10) |
-
-配置、命令、数据模型和各模块的详细验收项收在[技术参考](Personal_AI_OS_Technical_Reference.md)。
+本次复验通过时，从模拟私聊提交一次请求，中途重启控制器，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。

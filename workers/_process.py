@@ -4,12 +4,18 @@ import os
 import signal
 import subprocess
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
 from core.cancellation import cancellation_check
+
+command_wrapper = ContextVar[Callable[[list[str]], list[str]] | None](
+    "command_wrapper", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -38,7 +44,9 @@ def capture_command(
     for directory in worker_path.split(os.pathsep):
         path = Path(directory)
         if not path.is_absolute() or path.resolve().is_relative_to(workspace):
-            raise ValueError("Worker PATH entries must be absolute and outside the task workspace")
+            raise ValueError(
+                "Worker PATH entries must be absolute and outside the task workspace"
+            )
 
     log_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix=f"{Path(command[0]).name}-", dir=log_root))
@@ -48,12 +56,20 @@ def capture_command(
     check = cancellation_check.get()
     if check is not None:
         check()
+    wrap = command_wrapper.get()
+    if wrap is not None:
+        command = wrap(command)
     with (
         stdout_path.open("xb") as stdout,
         stderr_path.open("xb") as stderr,
         subprocess.Popen(
-            command, cwd=workspace, env=env, stdin=subprocess.PIPE,
-            stdout=stdout, stderr=stderr, start_new_session=True,
+            command,
+            cwd=workspace,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
         ) as process,
         ThreadPoolExecutor(max_workers=1) as io,
     ):

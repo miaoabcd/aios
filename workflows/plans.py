@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal, TypedDict
@@ -58,13 +59,21 @@ class ProjectBinding(_StrictModel):
 
     project_id: Name
     project: Path
-    source_files: Annotated[list[Path], Field(min_length=1)]
-    test_file: Path
+    source_files: list[Path] = Field(default_factory=list)
+    test_file: Path | None = None
     worker_path: str
     artifact_root: Path | None = None
 
+    def files(self) -> list[Path]:
+        return [*self.source_files, self.test_file] if self.test_file is not None else list(self.source_files)
+
+    def regression_test(self) -> Path:
+        if not self.source_files or self.test_file is None:
+            raise ValueError("Engineering requires admitted sources and an original regression test")
+        return self.test_file
+
     def validate_paths(self) -> None:
-        files = [*self.source_files, self.test_file]
+        files = self.files()
         if (not self.project.is_absolute() or len(files) != len(set(files))
                 or any(path.is_absolute() or path == Path() or ".." in path.parts for path in files)):
             raise ValueError("Expected an absolute project and distinct project-relative source and test files")
@@ -159,8 +168,11 @@ def confirm_cancellation(runs: Collection[Document], executions: Collection[Docu
 
 
 class LocalPlanSubmission:
-    def __init__(self, db: Database[Document], context: RequestContext, workers: Mapping[str, LocalWorker]):
+    def __init__(self, db: Database[Document], context: RequestContext, workers: Mapping[str, LocalWorker],
+                 *, queue_spec: Document | None = None):
+        self.queue_spec: Document | None = queue_spec
         context.validate_paths()
+        _ = context.regression_test()
         self.runs: Collection[Document] = db["workflow_runs"]
         self.executions: Collection[Document] = db["executions"]
         self.requests: Collection[Document] = db["user_requests"]
@@ -269,11 +281,14 @@ class LocalPlanSubmission:
                    "plan_revision": 1, "plan_sha256": plan_hash, "status": "accepted",
                    "engineer": writer.worker_name(), "reviewer": reader.worker_name()}
         prompt = f"{plan.objective}\n\nEngineer: {writer.objective}\nReviewer: {reader.objective}"
-        record = run_document(run_id, prompt, context.project, context.source_files, context.test_file,
+        record = run_document(run_id, prompt, context.project, context.source_files, context.regression_test(),
                               writer.worker_name(), reader.worker_name())
         record.update(principal_id=context.principal_id, project_id=context.project_id,
                       request_id=context.request_id, thread_id=run_id, plan=normalized, submission=receipt)
 
+        if self.queue_spec is not None:
+            record["queue_spec"] = self.queue_spec
+            record["queue_binding"] = context.model_dump(mode="json")
         # Match only admission fields. Later execution metadata does not change this receipt.
         def replay() -> SubmissionReceipt | None:
             existing = self.runs.find_one({"_id": run_id}, dict.fromkeys(record, 1))
@@ -300,7 +315,8 @@ class LocalPlanSubmission:
                     raise ValueError(f"Worker engine differs from the requested engine for {step.role}")
                 worker_engines[step.role] = worker.engine
             try:
-                _ = self.runs.insert_one({**record, "worker_engines": worker_engines})
+                initial: Document = {"queue": {"state": "queued", "created": time.time()}} if self.queue_spec is not None else {}
+                _ = self.runs.insert_one({**record, "worker_engines": worker_engines, **initial})
             except DuplicateKeyError:
                 previous = replay()
                 if previous is None:

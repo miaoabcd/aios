@@ -1,13 +1,15 @@
 """Run Claude Code edits and tool-free reviews inside configured Linux runtimes."""
 
-import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
 from core.documents import is_document, load_json
 
 from ._process import CommandOutput, capture_command
+from .mcp import StdioTool, cli_tool_args
 from .reply import WorkerReply, review_prompt
+from .session import NativeSession, turn_workspace
 
 ClaudeReview = WorkerReply
 
@@ -49,17 +51,22 @@ def _parse_claude_reply(
 
 def run_claude(
     prompt: str, workspace: Path, log_root: Path, *, worker_home: Path,
-    worker_path: str, timeout: float = 1800, read_only: bool = False,
+    worker_path: str, timeout: float = 1800, read_only: bool = False, session: NativeSession | None = None,
+    servers: Mapping[str, StdioTool] | None = None, model: str | None = None,
 ) -> WorkerReply:
     """Edit existing task files or produce a tool-free reply in the supplied workspace."""
     tools = ["--tools", ""] if read_only else [
         "--tools", "Read,Edit", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
     ]
-    command = ["claude", "-p", "--safe-mode", *tools, "--strict-mcp-config",
-               "--disable-slash-commands", "--no-session-persistence", "--output-format", "json"]
+    persistence = ["--no-session-persistence"] if session is None else (["--resume", session.previous] if session.previous else [])
+    command = ["claude", "-p", *(["--model", model] if model else []), "--restricted" if servers else "--safe-mode", *tools, "--strict-mcp-config", *cli_tool_args("claude", servers),
+               "--disable-slash-commands", *persistence, "--output-format", "json"]
     output = capture_command(command, prompt, workspace, log_root, worker_home=worker_home,
                              worker_path=worker_path, timeout=timeout, stdout_name="stdout.json")
-    return _parse_claude_reply(output, "review_received" if read_only else "completed")
+    reply = _parse_claude_reply(output, "review_received" if read_only else "completed")
+    if session is not None and reply.status in ("completed", "review_received"):
+        session.completed(output.stdout_path, "claude")
+    return reply
 
 
 def run_claude_review(
@@ -69,6 +76,7 @@ def run_claude_review(
     worker_home: Path,
     worker_path: str,
     timeout: float = 1800,
+    session: NativeSession | None = None,
 ) -> ClaudeReview:
     """Review supplied patch/test evidence on stdin in a pre-isolated Linux runtime.
 
@@ -76,6 +84,6 @@ def run_claude_review(
     supplies a trusted CLI PATH and dedicated authenticated home. On timeout the
     subprocess group is stopped and subprocess.TimeoutExpired propagates.
     """
-    with tempfile.TemporaryDirectory(prefix="claude-review-") as directory:
+    with turn_workspace(session) as directory:
         return run_claude(review_prompt(materials), Path(directory), log_root, worker_home=worker_home,
-                          worker_path=worker_path, timeout=timeout, read_only=True)
+                          worker_path=worker_path, timeout=timeout, read_only=True, session=session)

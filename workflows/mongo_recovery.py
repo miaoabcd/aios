@@ -3,7 +3,7 @@
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.mongodb import MongoDBSaver
@@ -17,6 +17,8 @@ from typing_extensions import NotRequired, Required, TypedDict
 
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import Document, document
+from workers.mcp import StdioTool
+from workers.session import NativeSession
 
 from .artifacts import verified_review_input
 from .pipeline import LocalWorker, request_review, run_local_fix, select_worker
@@ -57,9 +59,20 @@ def _after_prepare(state: FixState) -> str:
     return "review" if state.get("status") == "ready_for_review" else END
 
 
+class ExecutionLease(Protocol):
+    def session(self, role: str, name: str, worker: LocalWorker) -> NativeSession | None: ...
+    def run_filter(self) -> Document: ...
+    def stage_fields(self) -> Document: ...
+    def stage_filter(self) -> Document: ...
+    def check(self, *, boundary: bool = False) -> None: ...
+
+
 class MongoFixWorkflow:
     def __init__(self, db: Database[Document], log_root: Path, *, workers: Mapping[str, LocalWorker],
-                 worker_path: str, timeout: float = 1800):
+                 worker_path: str, timeout: float = 1800, lease: ExecutionLease | None = None,
+                 engineer_tools: Mapping[str, StdioTool] | None = None):
+        self.engineer_tools: Mapping[str, StdioTool] | None = engineer_tools
+        self.lease: ExecutionLease | None = lease
         self.runs: Collection[Document] = db["workflow_runs"]
         self.executions: Collection[Document] = db["executions"]
         self.log_root: Path = log_root.resolve()
@@ -89,9 +102,11 @@ class MongoFixWorkflow:
 
     def resume(self, run_id: str) -> FixState:
         _validate_run_id(run_id)
-        run = self.runs.find_one({"_id": run_id}, {"decision": 1})
+        run = self.runs.find_one({"_id": run_id}, {"decision": 1, "queue_spec": 1})
         if run is None:
             raise ValueError(f"Unknown run {run_id!r}")
+        if "queue_spec" in run and self.lease is None:
+            raise RecoveryError("Use the scheduler for an enrolled task")
         if run.get("decision") in ("cancel_requested", "cancelled"):
             return {"run_id": run_id, "status": confirm_cancellation(self.runs, self.executions, run_id)}
         config: RunnableConfig = {"configurable": {"thread_id": run_id}}
@@ -113,6 +128,8 @@ class MongoFixWorkflow:
 
     def _check_cancel(self, run_id: str) -> None:
         try:
+            if self.lease is not None:
+                self.lease.check()
             stopped = self.runs.find_one({"_id": run_id, "decision": {"$in": ["cancel_requested", "cancelled"]}},
                                          {"_id": 1})
         except PyMongoError as exc:
@@ -122,9 +139,12 @@ class MongoFixWorkflow:
 
     def _once(self, run_id: str, stage: str, execute: Callable[[], Document]) -> Document:
         operation = f"{run_id}/{stage}"
+        if self.lease is not None:
+            self.lease.check(boundary=True)
+        guard = self.lease.stage_fields() if self.lease is not None else {}
         try:
             _ = self.executions.insert_one({"_id": operation, "run_id": run_id, "stage": stage,
-                                        "state": "started"})
+                                        "state": "started", **guard})
         except DuplicateKeyError:
             self._check_cancel(run_id)
             previous = self.executions.find_one({"_id": operation, "state": "finished"})
@@ -138,14 +158,16 @@ class MongoFixWorkflow:
                 result = execute()
             if result.get("status") != "ready_for_review":
                 # Arbitrate completion and /stop on the same run before publishing a terminal result.
-                sealed = self.runs.update_one({"_id": run_id, "decision": {"$exists": False}},
+                fence = self.lease.run_filter() if self.lease is not None else {}
+                sealed = self.runs.update_one({"_id": run_id, "decision": {"$exists": False}, **fence},
                                               {"$set": {"decision": "finished"}})
                 if sealed.matched_count != 1:
                     self._check_cancel(run_id)
                     raise RecoveryError(f"{operation}: missing run")
         except TaskCancelled:
             result = {"status": "cancelled"}
-        update = self.executions.update_one({"_id": operation, "state": "started"},
+        guard = self.lease.stage_filter() if self.lease is not None else {}
+        update = self.executions.update_one({"_id": operation, "state": "started", **guard},
                                             {"$set": {"state": "finished", "result": result}})
         if update.matched_count != 1:
             raise RecoveryError(f"{operation}: lost execution claim")
@@ -183,7 +205,8 @@ class MongoFixWorkflow:
             task["task"], Path(task["project"]), self.log_root,
             source_files=[Path(name) for name in task["sources"]], test_file=Path(task["test"]),
             engineer=task["engineer"], reviewer=task["reviewer"], workers=self.workers,
-            worker_path=self.worker_path, timeout=self.timeout, defer_review=True,
+            worker_path=self.worker_path, timeout=self.timeout, defer_review=True, engineer_tools=self.engineer_tools,
+            engineer_session=self.lease.session("engineer", task["engineer"], self.workers[task["engineer"]]) if self.lease else None,
         )
         saved: Document = {"status": result.status, "run_dir": result.run_dir.name, "error": result.error}
         if result.status == "ready_for_review":
@@ -219,7 +242,8 @@ class MongoFixWorkflow:
             raise RecoveryError(f"{run_id}: registered reviewer engine has changed")
 
         def perform() -> Document:
-            reply = request_review(reader, materials, run_dir, self.worker_path, self.timeout)
+            session = self.lease.session("reviewer", assignment["id"], reader) if self.lease else None
+            reply = request_review(reader, materials, run_dir, self.worker_path, self.timeout, session)
             stdout = reply.output.stdout_path
             result: Document = {"status": "review_failed", "review_ref": str(stdout.relative_to(run_dir)), "error": reply.error}
             if reply.status == "review_received" and reply.text is not None:
