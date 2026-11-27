@@ -1,46 +1,76 @@
 # Personal AI OS
 
-[中文](#zh) · [English](#en) · [架构图 / Architecture](#architecture) · [本地试跑 / Getting started](#start)
+[中文](#zh) · [English](#en) · [架构图 / Architecture](#architecture) · [本地运行 / Getting started](#start)
 
 <a id="zh"></a>
 
 ## 中文
 
-Personal AI OS 是一个运行在 Linux 上的本地多智能体任务控制器。你可以用一条请求分配角色、指定可用资源，并约定怎样核对结果。
+Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的多智能体工作站。你在私聊中交代目标，由不同角色操作网页、使用桌面软件、研究资料或编写代码。你可以在同一会话里查看任务进展、审批具体动作并收到成果，也可以打开 Web 控制台查看任务时间线或接管桌面。每项成果都能追溯到产生它的任务、Worker 和执行记录。
 
-- **浏览器操作（Browser Use）**让智能体直接使用 Linux 上的 Chromium，在项目授权的网站和 Web 应用里完成任务。例如，它可以在报表页面选择日期范围、查询数据，再点击下载按钮取得报表。
-- **虚拟桌面操作（Computer Use）**让智能体使用隔离的 Linux 图形桌面，交互方式与人在 Windows 或 macOS 上使用桌面应用相似。智能体通过截图观察界面，用鼠标和键盘操作任务获准使用的 Linux 应用，例如从菜单打开文档、编辑内容，再通过保存对话框选择文件名。
-- 处理**编程与审核**任务时，可以让 Codex 修复一个 Python 函数，交给 Claude 审核补丁，再由控制器运行项目的原始回归测试。
+### 用 Telegram 管理任务
 
-### 一次任务怎样运行
+例如，你可以在手机上交代“从项目报表站点下载上月报表，整理三项主要变化”，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
 
-1. **提交与规划。** 本地终端、Web 控制台、API 和 Telegram 是系统设计中的四种任务入口。使用终端时，可通过 `tools.team` 指定角色、Worker 和模型，也可让 Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交计划。各入口共用任务控制器，由它核对用户、项目、角色权限和预算。
-2. **调度与执行。** 调度器领取任务租约并锁定所需资源，LangGraph 按依赖推进各阶段。Codex、Claude 和 Gemini 通过各自的 CLI 工作。每个 Worker 使用专用 HOME，每个协作阶段使用独立 Git 副本。执行图形界面任务时，控制器为承担操作员角色的智能体分配浏览器或虚拟桌面。浏览器由 Playwright MCP 驱动，桌面由 Xvfb 和 XFCE 提供。
-3. **验证与恢复。** 控制器保存 Worker 输出和补丁，在独立 Git worktree 中复跑工程任务的原始测试，并在读取完成结果时重新核对成果哈希。MongoDB 保存检查点、租约、角色消息和版本化项目记忆。重启后可用同一请求 ID 查询或恢复进度；执行结果不明的阶段会暂停，等待核对。
+修复代码时，可在授权私聊中发送 `/fix 修复减法函数处理负数时的错误`。网关核对 Telegram 用户和项目，将消息绑定到一个请求。Telegram 重投同一条消息时，控制器沿用原请求。你先收到受理状态，随后可以查询执行情况，或用 `/stop <run_id>` 停止这次运行。补丁、原始测试结果和审核意见通过校验后，以附件发回原私聊。如果 Worker 不可用或校验失败，回复会说明任务停在哪里。
 
-**协作模式**包括单 Worker（Single）、按顺序交接（Pipeline）、独立并行后汇总（Parallel）、交叉质疑与仲裁（Debate），以及有轮数上限的审核与修复（Review & Repair）。例如，修复模式要求审核和 QA 均通过，达到轮数上限仍有问题时返回 `changes_required`。
+| 在 Telegram 中要做的事 | 交互设计中的命令 |
+| --- | --- |
+| 选择项目和执行团队 | `/projects`、`/use <project_id>`、`/agents`、`/mode` |
+| 查看任务和现场 | `/tasks`、`/status`、`/logs <task_id>`、`/screenshot` |
+| 决定一项待审批动作 | `/approve <id>`、`/reject <id>` |
+| 干预执行 | `/pause <task_id>`、`/resume <task_id>`、`/stop <task_id>`、`/stopall` |
 
-**人工审批与发布。** 以发布一篇帖子为例，Worker 起草内容，审核者检查草稿，你确认发布账号、正文和附件。审批绑定这份草稿的具体版本，修改内容后需要重新确认。获准后，平台适配器执行发布并记录回执。[账号与发布设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
+Web 控制台把项目、任务时间线、桌面、审批队列及模型用量放在一起。FastAPI 提供经过认证的程序接口，本地 CLI 支持从终端提交任务、运行工作流和取回结果。各入口按同一套项目权限操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+
+### 智能体能做什么
+
+- **Browser Use（浏览器操作）**让智能体在 Linux 上使用 Chromium，通过 Playwright MCP 访问项目授权的网站和 Web 应用。例如，在报表页面选择日期范围、查询数据并下载报表。页面快照和工具回执可供复核，各项目的浏览器配置相互隔离。
+- **Computer Use（虚拟桌面操作）**让智能体在隔离的 Xvfb/XFCE 桌面上看屏幕、操作鼠标和键盘。交互方式与人在 Windows 或 macOS 上使用图形软件相似，具体应用由 Linux 环境和任务授权决定。它可以通过菜单打开文档、编辑并保存。需要人处理对话框时，你可以通过 VNC 或 noVNC 接管，接管期间由你独占输入。
+- **研究、编程与审核。** 两名智能体可以分别分析资料、交换质疑，并在汇总中保留分歧。工程任务可以指定 Codex 实现、Claude 审核、QA 验收。控制器冻结补丁，在独立 Git worktree 中运行项目的原始测试，把结论与对应的代码版本一并保存。
+- **外部账号与发布。** 智能体按指定账号和内容风格起草帖子。你核对账号、正文和附件后，批准这个具体版本。账号凭证存放在加密凭证库，由相应的网站或 API 适配器使用，例如通过 X 官方 API 发布已批准的帖子。改稿需要重新审批，发布后保存平台回执。若提交结果不明，先与平台记录核对，再决定后续动作。[账号与发布设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
+
+### 任务怎样执行和恢复
+
+1. **规划与委派。** Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交结构化计划。控制器检查角色能力、数据权限、模型健康、并发和共享配额。每个请求都能指定角色、Worker 和允许的模型。备用模型须经策略授权。Hermes 离线时，已批准的确定性流程仍可执行，需要新决策的任务会等待。
+2. **协作与隔离。** LangGraph 按任务选择 Single（单人）、Pipeline（顺序交接）、Parallel（独立并行后汇总）、Debate（交叉质疑与仲裁）或 Review & Repair（限轮修复）。调度器按依赖和优先级分派任务，通过租约独占所需桌面或浏览器。Codex、Claude、Gemini 使用各自的原生 CLI 和专用 HOME。Worker 在独立副本中工作，通过持久消息交接证据。
+3. **记忆与交付。** MongoDB 保存检查点、租约、消息和版本化项目记忆。需求、设计决策、风险和验收条件可供后续任务使用。补丁、测试日志与截图保存在项目成果目录。控制器对照执行记录核验成果哈希，再向请求者交付。
+4. **人工控制与恢复。** 暂停在安全检查点生效。重启后可按原运行 ID 继续，执行结果不明时先核对。运维设计包括 systemd 服务、独立于模型的全局急停，以及数据库、配置和成果的备份恢复。急停标记跨重启保留，由管理员明确恢复调度。[运行与恢复设计](doc/Personal_AI_OS_Technical_Reference.md#ref-9)
 
 <a id="en"></a>
 
 ## English
 
-Personal AI OS is a local multi-agent task controller for Linux. In one request, you can assign roles, specify which resources workers may use, and define how to check the result.
+Personal AI OS turns a Linux host into a multi-agent workstation you can direct from **Telegram**. Send a goal in a private chat and assign agents to operate websites, use desktop software, research a question, or change code. The same chat carries task updates, approval requests, and results. The web dashboard offers a task timeline and desktop takeover. Each deliverable is tied to the task, worker, and execution record that produced it.
 
-- **Browser Use.** An agent uses Chromium on Linux to carry out tasks on websites and web apps authorized for the project. For example, it can select a date range on a reporting page, run a query, and download the report.
-- **Computer Use.** An agent operates an isolated Linux virtual desktop much as a person uses desktop apps on Windows or macOS. It observes the screen through screenshots and uses the mouse and keyboard in Linux apps authorized for the task. For example, it can open a document from a menu, edit it, and choose a filename in the Save dialog.
-- **Coding and review.** Codex fixes a Python function, Claude reviews the patch, and the controller runs the project's original regression test.
+### Managing work from Telegram
 
-### How a task runs
+From your phone, for example, you can ask the team to download last month’s report from a project website and summarize the three largest changes. Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
 
-1. **Submit and plan.** The local CLI, web dashboard, API, and Telegram are the four task interfaces in the system design. From the CLI, use `tools.team` to assign roles, workers, and models, or ask Hermes to discover eligible workers and submit a plan through a restricted Model Context Protocol (MCP) gateway. All four interfaces share a controller that checks the user, project, role permissions, and budget.
-2. **Schedule and execute.** The scheduler claims a lease and reserves the required resources. LangGraph runs stages in dependency order. Codex, Claude, and Gemini use their native CLIs. Each worker has a dedicated home directory, and each collaboration stage gets its own Git clone. For GUI tasks, the controller assigns a browser or virtual desktop to the agent in the operator role. Playwright MCP drives the browser, while Xvfb and XFCE provide the desktop.
-3. **Verify and recover.** The controller saves worker output and patches, runs the original engineering tests in a separate Git worktree, and rechecks artifact hashes whenever a completed result is read. MongoDB stores checkpoints, leases, role messages, and versioned project memory. The same request ID can retrieve or resume a run after restart. A stage with an uncertain outcome pauses for reconciliation.
+For a coding task, send `/fix Correct the subtraction function for negative inputs` in an authorized private chat. The gateway checks the Telegram user and project and binds the message to one request. If Telegram delivers the same message again, the controller reuses the request. You receive an acknowledgment, can check progress, and can stop that run with `/stop <run_id>`. Once verified, the patch, original test results, and review are returned as an attachment to the originating chat. If a worker is unavailable or verification fails, the reply identifies the blocker.
 
-**Collaboration modes** include Single for one worker, Pipeline for ordered handoffs, Parallel for independent work followed by aggregation, Debate for competing analyses and arbitration, and Review & Repair for bounded revision cycles. A repair must pass both review and QA. Exhausting its rounds returns `changes_required`.
+| What you want to do in Telegram | Commands in the interface design |
+| --- | --- |
+| Choose a project and team | `/projects`, `/use <project_id>`, `/agents`, `/mode` |
+| Inspect a task or its desktop | `/tasks`, `/status`, `/logs <task_id>`, `/screenshot` |
+| Decide a pending action | `/approve <id>`, `/reject <id>` |
+| Intervene in execution | `/pause <task_id>`, `/resume <task_id>`, `/stop <task_id>`, `/stopall` |
 
-**Human approval and publishing.** To publish a post, a worker drafts the content, a reviewer checks it, and you confirm the account, text, and attachments. Approval covers that specific revision. Editing the post requires fresh approval. Once approved, the platform adapter publishes it and records the receipt. [Account and publishing design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
+The web dashboard brings together projects, timelines, desktops, approvals, and model usage. FastAPI serves authenticated programmatic clients. The local CLI lets you submit tasks, run workflows, and retrieve results from a terminal. The same project permissions apply across interfaces. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+
+### What agents can do
+
+- **Browser Use.** An agent drives Chromium on Linux through Playwright MCP to work in project-authorized websites and web apps. For example, it can select a date range, run a query, and download the report. Page snapshots and tool receipts provide evidence, and browser profiles are isolated by project.
+- **Computer Use.** An agent observes an isolated Xvfb/XFCE desktop and operates its mouse and keyboard, much as a person uses graphical software on Windows or macOS. The available applications depend on the Linux environment and the task grant. The agent can open a document from a menu, edit it, and save it. You can take over through VNC or noVNC to handle a dialog, with exclusive control of input during takeover.
+- **Research, coding, and review.** Two workers can analyze material independently, challenge each other's findings, and preserve disagreements in the summary. For engineering work, you can assign Codex to implement, Claude to review, and QA to verify. The controller freezes the patch, runs the project's original tests in a separate Git worktree, and records the revision behind the verdict.
+- **External accounts and publishing.** An agent drafts a post for a particular account and editorial voice. You review the account, text, and attachments and approve that exact revision. Credentials stay in an encrypted vault for use by the relevant website or API adapter, such as the adapter that publishes an approved post through the official X API. Edits require fresh approval. The adapter records the platform receipt and reconciles an uncertain outcome before another action is taken. [Account and publishing design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
+
+### How work runs and recovers
+
+1. **Planning and delegation.** Hermes discovers eligible workers and submits structured plans through a restricted Model Context Protocol (MCP) gateway. The controller checks capabilities, data permissions, model health, concurrency, and shared quotas. Each request can specify roles, workers, and allowed models. Model fallback requires policy approval. If Hermes goes offline, approved deterministic work can continue while tasks that need a new decision wait.
+2. **Collaboration and isolation.** LangGraph runs Single for one worker, Pipeline for ordered handoffs, Parallel for independent work and aggregation, Debate for challenges and arbitration, and Review & Repair for bounded revisions. The scheduler respects dependencies and priority, reserving browsers and desktops with leases. Codex, Claude, and Gemini use their native CLIs and dedicated home directories. Workers use separate clones and hand off evidence through durable messages.
+3. **Memory and delivery.** MongoDB stores checkpoints, leases, messages, and versioned project memory. Later tasks can reuse requirements, design decisions, risks, and acceptance criteria. Patches, test logs, and screenshots live in the project's artifact directory. Before delivery, the controller checks artifact hashes against the execution record.
+4. **Intervention and recovery.** A pause takes effect at a safe checkpoint. After a restart, the controller can resume under the original run ID or hold an uncertain execution for reconciliation. The operations design includes systemd services, a model-independent emergency stop, and backup and restore of the database, configuration, and artifacts. The stop flag survives a restart and requires an administrator to resume scheduling. [Operations and recovery design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-9)
 
 <a id="architecture"></a>
 
@@ -48,43 +78,48 @@ Personal AI OS is a local multi-agent task controller for Linux. In one request,
 
 ```mermaid
 flowchart TD
-    CLI["本地终端 / Local CLI"] --> Controller["任务控制器 / Task controller"]
-    Channels["Web Dashboard / API / Telegram"] --> Controller
-    CLI --> Hermes["Hermes · 可选规划 / Optional planner"]
-    Hermes -->|MCP| Controller
-    Controller --> Scheduler["调度器 / Scheduler"]
-    Scheduler --> Graph["LangGraph"]
-    Graph --> Workers["Codex · Claude · Gemini"]
-    Graph -->|草稿 / Draft| Approval["人工审批 / Human approval"]
-    Approval -->|已批准版本 / Approved revision| Publish["平台适配器 / Platform adapter"]
-    Publish -->|发布回执 / Receipt| DB
-    Workers -->|Browser MCP| Browser["Chromium · Web apps"]
-    Workers -->|Desktop MCP| Desktop["Xvfb / XFCE · Linux apps"]
-    Workers --> Verify["控制器验证 / Controller verification"]
+    TG["Telegram · 私聊 / Private chat"] <--> Gateway["Telegram 网关 / Gateway"]
+    Gateway --> Control["任务控制器 / Task controller"]
+    UI["Web Dashboard · FastAPI · CLI"] --> Control
+    Control -->|Planning| Hermes["Hermes"]
+    Hermes -->|Scoped MCP plan| Control
+    Control --> Schedule["调度器 / Scheduler"]
+    Schedule --> Graph["LangGraph"]
+    Graph --> Worker["Workers · Codex / Claude / Gemini"]
+    Worker -->|Browser MCP| Browser["Chromium · Web apps"]
+    Worker -->|Desktop MCP| Desktop["Xvfb / XFCE · Linux apps"]
+    Graph -->|Draft| Approval["人工审批 / Human approval"]
+    Gateway -->|Approval decision| Approval
+    UI -->|Approval decision| Approval
+    Approval -->|Approved revision| Platform["账号与平台适配器 / Account adapters"]
+    Worker --> Verify["成果验证 / Verification"]
     Browser -->|Tool receipts| Verify
     Desktop -->|Tool receipts| Verify
-    Graph <--> DB[("MongoDB")]
-    Scheduler <--> DB
-    Verify --> Artifacts["本地成果 / Local artifacts"]
+    Platform -->|Platform receipt| Verify
+    Schedule <--> DB[("MongoDB")]
+    Graph <--> DB
+    Verify <--> Files["成果文件 / Artifacts"]
     Verify --> DB
+    Control -->|Recorded status| Gateway
+    Verify -->|Verified result| Gateway
 ```
 
-| 组件 / Component | 源码 / Source |
+| 组件 / Component | 源码与设计 / Source and design |
 | --- | --- |
-| 任务入口与 Hermes 网关 / Task entry and Hermes gateway | [tools/team.py](tools/team.py) · [tools/team_gateway.py](tools/team_gateway.py) |
-| 能力注册与模型预算 / Worker registry and model budgets | [core/agent_registry.py](core/agent_registry.py) · [core/model_manager.py](core/model_manager.py) |
-| 调度、工作流与项目记忆 / Scheduling, workflows, and project memory | [workflows/scheduling.py](workflows/scheduling.py) · [workflows/collaboration.py](workflows/collaboration.py) · [workflows/team_store.py](workflows/team_store.py) |
-| CLI 隔离、浏览器与桌面 / CLI isolation, browser, and desktop | [workers/native_runtime.py](workers/native_runtime.py) · [tools/browser/](tools/browser/) · [tools/computer_use/](tools/computer_use/) |
-
-[架构与协议设计 / Technical reference (Chinese)](doc/Personal_AI_OS_Technical_Reference.md)
+| Telegram 请求绑定与结果回复 / Request binding and replies | [Ingress](tools/telegram_ingress.py) · [Reply verification](tools/telegram_reply.py) · [Telegram commands](doc/Personal_AI_OS_Technical_Reference.md#ref-8-3) |
+| Web、API 与审批 / Dashboard, API, and approvals | [API](doc/Personal_AI_OS_Technical_Reference.md#ref-8-1) · [Dashboard](doc/Personal_AI_OS_Technical_Reference.md#ref-8-2) · [Approvals](doc/Personal_AI_OS_Technical_Reference.md#ref-8-5) |
+| 任务入口与 Hermes / Task entry and planning | [CLI](tools/team.py) · [Hermes integration](tools/hermes_team.py) · [MCP gateway](tools/team_gateway.py) |
+| Worker 能力与模型预算 / Capabilities and budgets | [Agent registry](core/agent_registry.py) · [Model manager](core/model_manager.py) |
+| 调度、工作流与记忆 / Scheduling, workflows, and memory | [Scheduler](workflows/scheduling.py) · [Collaboration](workflows/collaboration.py) · [Project store](workflows/team_store.py) |
+| 隔离与图形操作 / Isolation and GUI tools | [Worker runtime](workers/native_runtime.py) · [Browser](tools/browser/) · [Computer Use](tools/computer_use/) |
 
 <a id="start"></a>
 
-## 本地试跑 / Getting started
+## 本地运行 / Getting started
 
-在 Linux 仓库根目录，用 Python 3.10 创建项目环境，安装锁定依赖，查看入口并运行单元测试。
+在 Linux 仓库根目录用 Python 3.10 创建项目环境，安装锁定依赖，查看本地 CLI 并运行单元测试。
 
-From the repository root on Linux, create the project environment with Python 3.10, install the pinned dependencies, inspect the CLI, and run the unit tests.
+From the repository root on Linux, create the Python 3.10 environment, install the pinned dependencies, inspect the local CLI, and run the unit tests.
 
 ```bash
 python3.10 -m venv .venv
@@ -93,6 +128,6 @@ python3.10 -m venv .venv
 .venv/bin/python -B -m unittest discover
 ```
 
-运行实际任务时，先安装所选 Worker CLI、Git 和 Bubblewrap，配置项目文件、Worker 专用 HOME 及带数据库名的认证连接 `AIOS_MONGO_URI`。实施手册中的 `demo` 示例可直接沿用，依次运行 `submit`、`run`、`result` 查看成果。[控制器配置](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [团队策略示例](config/team.example.json) · [完整任务示例](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
+运行实际任务需要 Git、Bubblewrap、所选 Worker CLI 和经过认证的 MongoDB 连接。将包含数据库名的 URI 放入控制器环境变量 `AIOS_MONGO_URI`，在项目配置中指定工作目录、Worker 专用 HOME 和成果目录。手册中的 `demo` 示例演示如何依次执行 `submit`、`run` 和 `result`。[控制器配置](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [团队策略示例](config/team.example.json) · [完整任务示例](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
 
-To run a task, install the selected worker CLI, Git, and Bubblewrap. Configure the project files, dedicated worker homes, and an authenticated `AIOS_MONGO_URI` that includes the database name. The guide's `demo` project shows how to submit a task, run it, and retrieve its verified result with `submit`, `run`, and `result`. [Controller setup (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [Example team policy](config/team.example.json) · [Worked example (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
+To run a task, install Git, Bubblewrap, and the selected worker CLI. Set `AIOS_MONGO_URI` in the controller environment to an authenticated MongoDB URI with a database name. Configure the project workspace, dedicated worker homes, and artifact directory. The guide's `demo` project walks through `submit`, `run`, and `result`. [Controller setup (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [Example team policy](config/team.example.json) · [Worked example (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
