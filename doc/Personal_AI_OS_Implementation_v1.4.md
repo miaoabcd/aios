@@ -1,0 +1,34 @@
+# Personal AI OS 实施手册 v1.4
+
+在家用 Linux 服务器上，先用两个 CLI 完成一个真实可检查的小改动，再把同一任务接到 Telegram 并支持断点恢复。已有可用的 CLI 和隔离工作区，就可以直接从修复示例开始。[修复示例](Personal_AI_OS_Technical_Reference.md#ref-2-7)
+
+## 阶段一 · 在本地拿到补丁、测试结果和审核意见
+
+选一个能用一条测试复现的问题。手册提供了一个减法函数算错负数的例子，只需要 Git、Python、已认证的 Codex 和 Claude，以及不含真实业务数据的受限工作区。[CLI 安装与认证](Personal_AI_OS_Technical_Reference.md#ref-2) · [运行时隔离](Personal_AI_OS_Technical_Reference.md#ref-9-1)
+
+1. 先跑测试，看到预期的失败。让 Codex 修复函数，只开放本次测试工作区的写权限。
+2. 人工用原测试复跑，保存补丁和测试输出。将同一版本交给只读的 Claude，取得独立审核意见。整个过程串行，直接使用两个 CLI。
+3. 核对三份成果是否对应同一次改动。空输出、测试失败或审核有未解决问题，都要如实记录。中断后由人检查已有成果再继续。
+
+**完成标志**是能打开补丁、看到测试从失败变为通过，并读到 Claude 对这份补丁的结论。到这里就可以用同样的方法处理下一个本地测试任务。
+
+## 阶段二 · 从 Telegram 提交同一个任务，重启后继续
+
+复用阶段一的测试、角色分工和成果格式。只开放一个测试项目、一个主模型和一条“实现 → 验证 → 审核”的固定流程，并发设为 1。
+
+1. **接入执行与恢复。** 把两条 CLI 调用封装为受限 Adapter，用 LangGraph 串起固定流程。MongoDB standalone 保存 checkpoint 和稳定的执行 ID。让控制进程在补丁与测试结果落盘后重启，验证下一步能直接进入审核。[Worker 输出验证](Personal_AI_OS_Technical_Reference.md#ref-6-3) · [持久化实验](Personal_AI_OS_Technical_Reference.md#ref-6-9) · [重启对账](Personal_AI_OS_Technical_Reference.md#ref-6-10)
+2. **接入可信收发。** Hermes 只通过受限 MCP 委派任务。Telegram 从第一条可见消息起只发送可信状态或已验证成果。用测试 Bot 验证成功、无可用 Worker、取消和验证器异常四种情况。[最小工具清单](Personal_AI_OS_Technical_Reference.md#ref-5b-3) · [收发验收](Personal_AI_OS_Technical_Reference.md#ref-5b-7)
+3. **验收常驻服务。** 用原任务 ID 取回补丁、测试和独立审核意见，核对重启前后的补丁哈希与 Codex 启动次数。开放生产任务前验证权限隔离、独立紧急停止及备份恢复。[生产验收](Personal_AI_OS_Technical_Reference.md#ref-9-7)
+
+**完成标志**是从 Telegram 提交一次请求，中途重启一次，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
+
+## 按需启用
+
+| 遇到的实际需求 | 再接入的能力 |
+|---|---|
+| 任务需要操作网页或桌面 | 先用一个测试页面或一个桌面完成“观察、操作、复核”。[浏览器](Personal_AI_OS_Technical_Reference.md#ref-3) · [桌面](Personal_AI_OS_Technical_Reference.md#ref-4) |
+| 单条流水线已无法满足协作需求 | 增加并行、修复循环或共享记忆。[协作模式](Personal_AI_OS_Technical_Reference.md#ref-7-2) |
+| 需要可视化管理或模型切换 | 增加 Dashboard 或备用模型。[管理界面](Personal_AI_OS_Technical_Reference.md#ref-8-2) · [模型管理](Personal_AI_OS_Technical_Reference.md#ref-5a) |
+| 业务确实需要登录或对外发布 | 接入账号 Handler，先通过模拟账号的审批、撤销与故障恢复测试，再单独授权真实账号。[账号上线条件](Personal_AI_OS_Technical_Reference.md#ref-8a-10) |
+
+配置、命令、数据模型和各模块的详细验收项收在[技术参考](Personal_AI_OS_Technical_Reference.md)。

@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+/secrets/
+
+# Runtime data and generated files
+/data/
+/logs/
+/workspaces/
+/projects/
+/artifacts/
+/backups/
+/desktops/
+/browser_profiles/
+*.mongoarchive*
+*.db
