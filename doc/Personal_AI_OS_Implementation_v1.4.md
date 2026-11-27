@@ -28,6 +28,16 @@
 2. **接入可信收发。** Hermes 只通过受限 MCP 委派任务。Telegram 从第一条可见消息起只发送可信状态或已验证成果。用测试 Bot 验证成功、无可用 Worker、取消和验证器异常四种情况。[最小工具清单](Personal_AI_OS_Technical_Reference.md#ref-5b-3) · [收发验收](Personal_AI_OS_Technical_Reference.md#ref-5b-7)
 3. **验收常驻服务。** 用原任务 ID 取回补丁、测试和独立审核意见，核对重启前后的补丁哈希与 Codex 启动次数。开放生产任务前验证权限隔离、独立紧急停止及备份恢复。[生产验收](Personal_AI_OS_Technical_Reference.md#ref-9-7)
 
+**复验审核前的断点恢复。** 在有 `mongod` 的 Linux 机器上，从框架根目录执行以下命令。演练会建立启用认证的临时 standalone，在私有目录内监听 Unix socket，临时控制账号仅有测试库的 `readWrite` 权限。测试结束后会关闭实例并清理临时目录。
+
+```bash
+uv venv --python 3.10 .venv
+uv pip install --python .venv/bin/python -r requirements-recovery.lock
+.venv/bin/python -B -m unittest -v tests.mongo_recovery
+```
+
+已有项目虚拟环境时，从安装依赖这一步开始。[恢复入口](../workflows/mongo_recovery.py) 用 `start(run_id, ...)` 创建任务，控制进程重启后用 `resume(run_id)` 继续。两个进程连接同一测试库，使用同一成果目录和 Worker 配置。MongoDB 保存 LangGraph checkpoint、执行状态和文件哈希，补丁、测试日志及审核材料保存在成果目录中。演练会在实现与验证记录已写入、图尚未进入审核时强制终止控制进程。恢复时校验原文件，审核者读取同一份材料。若记录只能证明 Worker 已启动，或文件缺失、校验失败，流程会停下等待核对。
+
 **完成标志**是从 Telegram 提交一次请求，中途重启一次，仍能用原任务 ID 取得同一份结果，Codex 对该工作项只启动一次。
 
 ## 按需启用

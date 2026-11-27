@@ -54,7 +54,7 @@ def _select_worker(
 @dataclass(frozen=True)
 class LocalFixResult:
     status: Literal["baseline_failed_to_reproduce", "implementation_failed", "tests_failed",
-                    "review_failed", "review_received"]
+                    "ready_for_review", "review_failed", "review_received"]
     run_dir: Path
     before: CommandOutput
     patch_path: Path | None = None
@@ -115,11 +115,18 @@ def _test_record(output: CommandOutput) -> dict:
             "stderr": output.stderr_path.read_text(encoding="utf-8", errors="replace")}
 
 
+def _request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
+                    timeout: float) -> WorkerReply:
+    run_review = run_claude_review if reader.engine == "claude" else run_codex_review
+    return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout)
+
+
 def run_local_fix(
     prompt: str, project: Path, log_root: Path, *, source_files: Sequence[Path],
     test_file: Path, worker_path: str, codex_home: Path | None = None, claude_home: Path | None = None,
     timeout: float = 1800, engineer: str = "codex", reviewer: str = "claude",
     workers: Mapping[str, LocalWorker] | None = None,
+    defer_review: bool = False,
 ) -> LocalFixResult:
     """Run a local fix against selected UTF-8 files inside a pre-isolated runtime.
 
@@ -127,6 +134,7 @@ def run_local_fix(
     patch covers only the named sources. The caller decides whether to accept it.
     Select registered worker IDs per call. Unavailable selections raise ValueError
     before the baseline starts. The trusted registry can restrict roles per instance.
+    With defer_review, hand the verified artifacts to a separate review stage.
     CLI invocation errors and timeouts propagate as they do in the worker adapters.
     """
     if any(not Path(entry).is_absolute() for entry in worker_path.split(os.pathsep)):
@@ -202,7 +210,8 @@ def run_local_fix(
     }
     materials = json.dumps(evidence, ensure_ascii=False, indent=2)
     (run_dir / "review-input.json").write_text(materials, encoding="utf-8")
-    run_review = run_claude_review if reader.engine == "claude" else run_codex_review
-    review = run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout)
+    if defer_review:
+        return LocalFixResult("ready_for_review", run_dir, before, patch_path, after)
+    review = _request_review(reader, materials, run_dir, worker_path, timeout)
     status = "review_received" if review.status == "review_received" else "review_failed"
     return LocalFixResult(status, run_dir, before, patch_path, after, review, review.error)
