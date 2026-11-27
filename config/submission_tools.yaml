@@ -4,5 +4,7 @@ master_tools:
   allowed_operations:
     - list_agents
     - submit_plan
+    - get_task_status
+    - get_task_result
   native_tools: []
   fail_closed: true

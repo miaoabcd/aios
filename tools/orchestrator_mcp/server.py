@@ -34,6 +34,16 @@ def build_server(policy: Path, workers: Mapping[str, LocalWorker], submission: L
         submit = Tool(name="submit_plan", description="Register a one-round fix and review plan for the bound request.",
                       inputSchema=FixPlan.model_json_schema())
         handlers[submit.name] = (submit, submission.submit)
+        status = Tool(
+            name="get_task_status", description="Read the last recorded progress of this request's run.",
+            inputSchema={"type": "object", "additionalProperties": False,
+                         "properties": {"run_id": {"type": "string", "minLength": 1, "maxLength": 128}}},
+        )
+        handlers[status.name] = (status, submission.get_task_status)
+        result = Tool(name="get_task_result", description="Read the verified patch, test outcome and reviewer reply "
+                      "for this request. Returns progress until a complete result is available.",
+                      inputSchema=status.inputSchema)
+        handlers[result.name] = (result, submission.get_task_result)
     enabled = {name: entry for name, entry in handlers.items() if name in allowed}
     check_tool_list(allowed, server.name, (tool.name for tool, _ in enabled.values()))
 

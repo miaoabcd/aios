@@ -43,9 +43,10 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         self.db = self.mongo[DB]
 
     @asynccontextmanager
-    async def gateway(self):
+    async def gateway(self, *, read_only=False):
         host = self.uri.removeprefix("mongodb://")
-        uri = f"mongodb://controller:{quote(self.password, safe='')}@{host}{DB}?authSource={DB}"
+        username, password = ("reader", self.reader_password) if read_only else ("controller", self.password)
+        uri = f"mongodb://{username}:{quote(password, safe='')}@{host}{DB}?authSource={DB}"
         params = StdioServerParameters(command=sys.executable, cwd=ROOT, env={"AIOS_MONGO_URI": uri}, args=[
             "-B", "-m", "tools.orchestrator_mcp.server", "--config", "config/submission_tools.yaml",
             "--request-context", str(self.context), "--codex-home", str(self.root), "--claude-home", str(self.root),
@@ -64,7 +65,8 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         async def scenario():
             async with self.gateway() as first, self.gateway() as second:
                 tools = await first.list_tools()
-                self.assertEqual({tool.name for tool in tools.tools}, {"list_agents", "submit_plan"})
+                self.assertEqual({tool.name for tool in tools.tools},
+                                 {"list_agents", "submit_plan", "get_task_status", "get_task_result"})
                 a, b = await asyncio.gather(first.call_tool("submit_plan", self.plan),
                                             second.call_tool("submit_plan", self.plan))
                 self.assertFalse(a.isError, a.content)
@@ -95,6 +97,97 @@ class SubmissionTests(AuthenticatedMongoTestCase):
             self.assertEqual(self.db.workflow_runs.count_documents({"request_id": receipt["request_id"]}), 1)
             self.assertEqual(self.db.executions.count_documents({"run_id": receipt["run_id"]}), 0)
             self.assertFalse((self.root / "started").exists())
+
+        asyncio.run(scenario())
+
+    def test_status_reports_only_durable_progress_and_has_no_side_effects(self):
+        async def scenario():
+            async with self.gateway(read_only=True) as client, self.gateway() as writer:
+                self.assertTrue((await client.call_tool("get_task_status", {})).isError)
+                submitted = await writer.call_tool("submit_plan", self.plan)
+                if submitted.structuredContent is None:
+                    self.fail("Missing submission")
+                run_id = submitted.structuredContent["run_id"]
+                run = self.db.workflow_runs.find_one({"_id": run_id})
+
+                async def check(expected):
+                    rows = list(self.db.executions.find({"run_id": run_id}).sort("_id"))
+                    result = await client.call_tool("get_task_status", {"run_id": run_id})
+                    self.assertFalse(result.isError, result.content)
+                    self.assertEqual(result.structuredContent, {
+                        "request_id": self.binding["request_id"], "run_id": run_id, "status": expected,
+                    })
+                    delivery = await client.call_tool("get_task_result", {})
+                    if expected == "review_received":
+                        self.assertTrue(delivery.isError)  # No artifact root for this gateway.
+                        self.assertIsNone(delivery.structuredContent)
+                    else:
+                        self.assertFalse(delivery.isError, delivery.content)
+                        self.assertEqual(delivery.structuredContent, result.structuredContent)
+                    self.assertEqual(list(self.db.executions.find({"run_id": run_id}).sort("_id")), rows)
+
+                def record(stage, state, status=None):
+                    row = {"_id": f"{run_id}/{stage}", "run_id": run_id, "stage": stage, "state": state}
+                    if status is not None:
+                        row["result"] = {"status": status, "error": "private worker log", "run_dir": "/private"}
+                    self.db.executions.replace_one({"_id": row["_id"]}, row, upsert=True)
+
+                await check("accepted")
+                record("prepare", "started")
+                await check("prepare_started")
+                for failure in ("baseline_failed_to_reproduce", "implementation_failed", "tests_failed",
+                                "verification_failed"):
+                    record("prepare", "finished", failure)
+                    await check(failure)
+                record("review", "started")  # Review has no verified preparation.
+                await check("needs_reconciliation")
+                self.db.executions.delete_one({"_id": f"{run_id}/review"})
+                record("prepare", "finished", "ready_for_review")
+                await check("ready_for_review")
+                record("review", "started")
+                await check("review_started")
+                for terminal in ("review_received", "review_failed"):
+                    record("review", "finished", terminal)
+                    await check(terminal)
+                record("review", "finished", "private unrecognized status")
+                await check("needs_reconciliation")
+                self.assertEqual(self.db.workflow_runs.find_one({"_id": run_id}), run)
+                self.assertFalse((self.root / "started").exists())
+
+        asyncio.run(scenario())
+
+    def test_status_hides_other_users_projects_and_requests(self):
+        async def scenario():
+            async with self.gateway() as client:
+                submitted = await client.call_tool("submit_plan", self.plan)
+                if submitted.structuredContent is None:
+                    self.fail("Missing submission")
+                own_id = submitted.structuredContent["run_id"]
+                current = await client.call_tool("get_task_status", {})
+                self.assertFalse(current.isError, current.content)
+                self.assertEqual(current.structuredContent, {"run_id": own_id, "request_id": self.binding["request_id"],
+                                                            "status": "accepted"})
+                queries = ("get_task_status", "get_task_result")
+                missing = {name: await client.call_tool(name, {"run_id": "unknown"}) for name in queries}
+                self.assertTrue(all(reply.isError for reply in missing.values()))
+                workers = {name: LocalWorker(name, self.root, frozenset({"engineer", "reviewer"}))
+                           for name in ("codex", "claude")}
+                for field in ("principal_id", "project_id", "request_id"):
+                    other = RequestContext.model_validate_json(json.dumps(dict(self.binding, **{field: "other"})))
+                    other_id = LocalPlanSubmission(self.db, other, workers).submit(
+                        **dict(self.plan, project_id=other.project_id))["run_id"]
+                    for name in queries:
+                        result = await client.call_tool(name, {"run_id": other_id})
+                        self.assertTrue(result.isError)
+                        self.assertEqual(result.content, missing[name].content)
+                        self.assertIsNone(result.structuredContent)
+                        spoofed = await client.call_tool(name, {field: "other"})
+                        self.assertTrue(spoofed.isError)
+                self.db.workflow_runs.update_one({"_id": own_id}, {"$unset": {"principal_id": ""}})
+                for name in queries:
+                    unbound = await client.call_tool(name, {"run_id": own_id})
+                    self.assertTrue(unbound.isError)
+                    self.assertEqual(unbound.content, missing[name].content)
 
         asyncio.run(scenario())
 

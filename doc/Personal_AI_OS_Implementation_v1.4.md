@@ -57,11 +57,27 @@ uv pip install --python .venv/bin/python -r requirements-gateway.lock
 {
   "request_id": "request-001", "principal_id": "local-operator", "project_id": "project-001",
   "project": "/srv/aios/subtraction", "source_files": ["calculator.py"],
-  "test_file": "test_calculator.py", "worker_path": "/srv/aios/worker-bin"
+  "test_file": "test_calculator.py", "worker_path": "/srv/aios/worker-bin",
+  "artifact_root": "/srv/aios/results"
 }
 ```
 
 调用 `submit_plan` 时传入[结构化计划示例](Personal_AI_OS_Technical_Reference.md#ref-6-2a)。省略两个子任务的 `engine` 和 `worker_id` 时，默认由 Codex 实现、Claude 审核。每个岗位都可单独指定。返回的 `accepted` 表示已持久化，回执包含 `run_id`、`thread_id`、计划哈希与分工。同一绑定并发提交或重启后重试同一计划，均返回原回执。同一绑定换计划会被拒绝。执行由控制层使用原 `run_id` 单独调用 `resume`。[提交实现](../workflows/plans.py)
+
+**查询本次请求的任务状态。** 在绑定请求的网关调用 `get_task_status({})`，或传入提交回执中的 `run_id`。工具从 MongoDB 读取提交记录和执行记录，返回 `request_id`、`run_id` 和 `status`。网关同时核对用户、项目和请求。其他绑定的任务和不存在的任务返回同一个错误。若使用 Hermes，还需在该请求会话的工具白名单中包含 `get_task_status`。
+
+| `status` | 控制层已记录的事实 |
+|---|---|
+| `accepted` | 计划已受理，尚无执行记录。 |
+| `prepare_started`、`review_started` | 控制层已领取相应阶段，尚无结束记录。控制进程中断后也可能停在这里，需另行核对进程是否存活。 |
+| `ready_for_review` | 实现和复测已结束，已生成审核材料。 |
+| `baseline_failed_to_reproduce`、`implementation_failed`、`tests_failed`、`verification_failed` | 实现与验证阶段已经结束，状态标明了停止的原因。 |
+| `review_received`、`review_failed` | 前者表示已收到审核意见，具体结论见意见正文。后者表示审核调用失败。 |
+| `needs_reconciliation` | 已有记录的阶段顺序、状态或结果不一致，需由控制层核对。 |
+
+**取回已审核的结果。** 在同一请求会话的 Hermes 白名单中启用 `get_task_result`，调用 `get_task_result({})` 或传入回执的 `run_id`。绑定文件的 `artifact_root` 填控制层运行 `MongoFixWorkflow` 时使用的成果目录绝对路径。查询可使用该数据库的只读账号。
+
+收到审核意见前或流程失败时，查询返回与 `get_task_status` 相同的三个字段。状态为 `review_received` 时，网关核对执行记录、磁盘文件的 SHA-256，以及审核意见对应的那一版输入。核对通过后返回补丁正文与摘要、原测试文件名与修复前后的退出码，以及审核者的实例、引擎与意见正文。退出码从 `1` 变为 `0` 表示本次复现和复测通过，是否采纳补丁由调用方结合审核意见决定。文件缺失、内容变更或旧审核记录缺少摘要时，结果查询报错，仍可单独查询任务状态。
 
 安装上面的两个依赖锁文件后，运行 `.venv/bin/python -B -m unittest -v tests.mongo_submission tests.mongo_recovery`，可在临时认证数据库中复验并发去重、角色校验，以及受理后单独执行的流程。
 

@@ -86,10 +86,12 @@ class AuthenticatedMongoTestCase(unittest.TestCase):
         cls.uri = "mongodb://" + quote(str(sock), safe="") + "/"
         admin_password = secrets.token_urlsafe(32)
         cls.password = secrets.token_urlsafe(32)
+        cls.reader_password = secrets.token_urlsafe(32)
         with client(cls.uri) as bootstrap:
             bootstrap.admin.command("createUser", "bootstrap", pwd=admin_password, roles=["userAdminAnyDatabase"])
         with client(cls.uri, username="bootstrap", password=admin_password, authSource="admin") as admin:
             admin[DB].command("createUser", "controller", pwd=cls.password, roles=["readWrite"])
+            admin[DB].command("createUser", "reader", pwd=cls.reader_password, roles=["read"])
         cls.mongo = client(cls.uri, username="controller", password=cls.password, authSource=DB)
         cls.addClassCleanup(cls.mongo.close)
 
@@ -186,24 +188,78 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
             self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
         self.assertEqual(self.db.executions.count_documents({"run_id": self.run_id, "state": "finished"}), 2)
 
-    def test_admitted_plan_can_run_via_existing_resume(self):
-        context = RequestContext(request_id="local-registration", principal_id="operator", project_id="sample",
+    def admit_fix(self):
+        context = RequestContext(request_id=self._testMethodName, principal_id="operator", project_id="sample",
                                  project=self.root / "project", source_files=[Path("calculator.py")],
-                                 test_file=Path("test_calculator.py"), worker_path=str(self.root / "bin"))
+                                 test_file=Path("test_calculator.py"), worker_path=str(self.root / "bin"),
+                                 artifact_root=self.root / "logs")
         workers = {"codex": LocalWorker("codex", self.root / "engineer", frozenset({"engineer"})),
                    "claude": LocalWorker("claude", self.root / "reviewer", frozenset({"reviewer"}))}
-        submit = LocalPlanSubmission(self.db, context, workers).submit
+        submission = LocalPlanSubmission(self.db, context, workers)
         plan = {"project_id": "sample", "objective": "Fix subtraction", "tasks": [
             {"id": "T1", "role": "engineer", "objective": "Preserve signed results", "depends_on": []},
             {"id": "T2", "role": "reviewer", "objective": "Check all subtraction cases", "depends_on": ["T1"]},
         ]}
-        receipt = submit(**plan)
+        receipt = submission.submit(**plan)
+        return submission, plan, receipt
+
+    def test_admitted_plan_can_run_via_existing_resume(self):
+        submission, plan, receipt = self.admit_fix()
+        self.assertEqual(submission.get_task_status()["status"], "accepted")
         self.assertEqual(self.db.executions.count_documents({"run_id": receipt["run_id"]}), 0)
-        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=workers, worker_path=context.worker_path)
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
+                                    worker_path=submission.context.worker_path)
         self.assertEqual(workflow.resume(receipt["run_id"]).get("status"), "review_received")
-        self.assertEqual(submit(**plan), receipt)
+        self.assertEqual(submission.get_task_status(receipt["run_id"])["status"], "review_received")
+        self.assertEqual(submission.submit(**plan), receipt)
         for directory in ("engineer", "reviewer"):
             self.assertEqual((self.root / directory / "starts").read_text().splitlines(), ["start"])
+
+    def test_result_verifies_saved_artifacts_on_every_read(self):
+        submission, _, receipt = self.admit_fix()
+        run_id = receipt["run_id"]
+        workflow = MongoFixWorkflow(self.db, self.root / "logs", workers=submission.workers,
+                                    worker_path=submission.context.worker_path)
+        outcome = workflow.resume(run_id)
+        directory = outcome.get("run_dir")
+        ref = outcome.get("review_ref")
+        if directory is None or ref is None:
+            self.fail("Missing reviewer output")
+        run = self.root / "logs" / directory
+        patch = (run / "fix.patch").read_bytes()
+        with client(self.uri, username="reader", password=self.reader_password, authSource=DB) as reader:
+            query = LocalPlanSubmission(reader[DB], submission.context, {}).get_task_result
+            expected = {**submission.get_task_status(), "patch": patch.decode(),
+                        "patch_sha256": hashlib.sha256(patch).hexdigest(),
+                        "tests": {"file": "test_calculator.py", "before_exit_code": 1, "after_exit_code": 0},
+                        "review": {"worker_id": "claude", "engine": "claude", "text": "reviewed"}}
+            self.assertEqual(query(run_id), expected)
+            for path in [run / "fix.patch", run / "review-input.json", run / "workers.json",
+                         *run.glob("*/stdout.log"), run / ref, (run / ref).with_name("review.txt")]:
+                with self.subTest(artifact=path.name):
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"x")
+                    with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
+                        query()
+                    path.write_bytes(original)
+            source = run / "fix.patch"
+            moved = source.rename(self.root / "moved.patch")
+            source.symlink_to(moved)
+            with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
+                query()
+            source.unlink()
+            moved.rename(source)
+            self.assertEqual(query(), expected)
+            operation = {"_id": f"{run_id}/review"}
+            self.db.executions.update_one(operation, {"$set": {"result.input_sha256": "different"}})
+            with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
+                query()
+            self.db.executions.update_one(operation, {"$unset": {"result.input_sha256": "", "result.text_sha256": ""}})
+            with self.assertRaisesRegex(ValueError, "evidence could not be verified"):
+                query()
+            self.assertEqual(submission.get_task_status()["status"], "review_received")
+        for role in ("engineer", "reviewer"):
+            self.assertEqual((self.root / role / "starts").read_text().splitlines(), ["start"])
 
     def test_changed_or_missing_artifact_blocks_review(self):
         run = self.crash_with_verified_files()

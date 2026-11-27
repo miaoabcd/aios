@@ -1,7 +1,6 @@
 """Recover a verified local fix with a MongoDB execution ledger and LangGraph checkpoints."""
 
 import hashlib
-import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
@@ -13,12 +12,9 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 from typing_extensions import Required, TypedDict
 
-from .pipeline import LocalWorker, _read_file, _request_review, _select_worker, run_local_fix
+from .artifacts import RecoveryError, verified_review_input
+from .pipeline import LocalWorker, _request_review, _select_worker, run_local_fix
 from .plans import run_document
-
-
-class RecoveryError(RuntimeError):
-    """The controller lacks sufficient evidence to continue this execution."""
 
 
 class FixState(TypedDict, total=False):
@@ -131,27 +127,7 @@ class MongoFixWorkflow:
         if record is None or record["result"]["status"] != "ready_for_review":
             raise RecoveryError(f"{run_id}: missing verified execution record")
         saved = record["result"]
-        run_dir = self.log_root / saved["run_dir"]
-        if run_dir.parent != self.log_root or run_dir.is_symlink():
-            raise RecoveryError(f"{run_id}: invalid artifact directory")
-        materials = None
-        for name, expected in saved["artifacts"].items():
-            path = Path(name)
-            if path.is_absolute() or ".." in path.parts:
-                raise RecoveryError(f"{run_id}: invalid artifact path")
-            try:
-                data = _read_file(run_dir, path)
-            except (OSError, ValueError, RuntimeError) as exc:
-                raise RecoveryError(f"{run_id}: unreadable artifact {name}") from exc
-            if hashlib.sha256(data).hexdigest() != expected:
-                raise RecoveryError(f"{run_id}: changed artifact {name}")
-            if name == "review-input.json":
-                materials = data.decode("utf-8")
-        if materials is None:
-            raise RecoveryError(f"{run_id}: missing review input")
-        evidence = json.loads(materials)
-        if saved["artifacts"].get("fix.patch") != evidence["patch_sha256"]:
-            raise RecoveryError(f"{run_id}: saved fix.patch does not match review input patch_sha256")
+        run_dir, materials, evidence = verified_review_input(self.log_root, saved)
         assignment = evidence["workers"]["reviewer"]
         reader = _select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
         if reader.engine != assignment["engine"]:
@@ -159,8 +135,16 @@ class MongoFixWorkflow:
 
         def perform() -> dict:
             reply = _request_review(reader, materials, run_dir, self.worker_path, self.timeout)
-            return {"status": "review_received" if reply.status == "review_received" else "review_failed",
-                    "review_ref": str(reply.output.stdout_path.relative_to(run_dir)), "error": reply.error}
+            stdout = reply.output.stdout_path
+            result = {"status": "review_failed", "review_ref": str(stdout.relative_to(run_dir)), "error": reply.error}
+            if reply.status == "review_received" and reply.text is not None:
+                opinion = reply.text.encode("utf-8")
+                with stdout.with_name("review.txt").open("xb") as stream:
+                    stream.write(opinion)
+                result.update(status="review_received", text_sha256=hashlib.sha256(opinion).hexdigest(),
+                              stdout_sha256=hashlib.sha256(stdout.read_bytes()).hexdigest(),
+                              input_sha256=saved["artifacts"]["review-input.json"])
+            return result
 
         return self._review_state(run_id, self._once(run_id, "review", perform))
 
