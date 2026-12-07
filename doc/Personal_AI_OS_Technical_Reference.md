@@ -916,7 +916,7 @@ journalctl --user -u hermes-gateway -f
 
 当前用户执行 `sudo loginctl enable-linger "$(id -un)"`；在 [强制委派与结果验证](#ref-5b) 和 [隔离、运行维护与验收](#ref-9) 验收完成之前，不将 Gateway 接入真实工作项目。服务名以实际结果为准。不要同时启动多个使用同一 Bot Token 的 polling gateway。
 
-验收：重启后无需 SSH 登录即可通过 Telegram 对话；非授权用户无法调用；Gateway 无宿主机高权限。
+开机自启通过部署配置验收。核对部署用户已开启 linger，默认目标会拉起所用 Telegram 服务。验证私聊白名单和 Gateway 的普通用户权限。本项目部署使用 `aios-telegram.service`。[目标机验收记录](Local_Acceptance_and_Deployment.md#boot-config)
 
 <a id="ref-5a"></a>
 
@@ -1443,7 +1443,7 @@ mongorestore --host 127.0.0.1 --port 27018 \
 - [ ] Agent 并发与预算限制
 - [ ] 任务超时及进程树清理
 - [ ] 异常重试限制
-- [ ] 服务器重启恢复
+- [x] 目标机开机自启配置核验，以及服务重启后按原任务 ID 恢复。[第 13 项验收记录](Local_Acceptance_and_Deployment.md#boot-config)
 - [ ] MongoDB 单机认证、重启及备份恢复
 - [ ] 不使用 Change Streams 或多文档事务
 - [ ] 并发领取同一任务仅一个成功
@@ -2285,7 +2285,7 @@ Master 是独立 Agent Runtime，必须有可用模型；LangGraph 不需要配�
 | 协作模式与项目记忆 | 48 五种模式、项目记忆、工作区隔离、Agent 消息与自动路由 | 52 多角色综合任务 |
 | Dashboard、Telegram 控制与审批 | 49 实现审批，50 完成 Web、API、Bot 命令与 Skills 接入，51 验证全局急停 | 52 通过真实入口核验身份、审批与状态 |
 | 外部账号、身份与发布 | 49 用模拟网站和平台 API 验收账号、Persona、凭证及 Handler，50 接入管理端 | 52 用获授权的通用账号复验身份、只读访问及会话 |
-| 隔离、运行维护与验收 | 44–50 各功能落实权限，51 验证 systemd、急停、故障恢复、定时备份和独立还原 | 52 目标环境重启及恢复演练 |
+| 隔离、运行维护与验收 | 44–50 各功能落实权限，51 验证 systemd、急停、故障恢复、定时备份和独立还原 | 52 目标机自启配置核验及服务级恢复演练 |
 
 ## 开发分工
 
