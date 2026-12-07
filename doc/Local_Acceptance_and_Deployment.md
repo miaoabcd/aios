@@ -74,7 +74,7 @@ set +a
 .venv/bin/python -B -m tools.operations health
 ```
 
-定时备份通过维护标记关闭新写入，等活动任务退出，暂停本部署的写服务，完成数据库归档和文件校验后恢复之前运行的服务。直接调用 `tools.operations backup` 时先急停，再停用持有写锁的 API、Worker、调度等服务。密钥单独加密保管。将备份与密钥复制到另一存储介质属于部署者的保管责任。
+定时备份通过维护标记关闭新写入，等活动任务退出，暂停本部署的写服务，完成数据库归档和文件校验后恢复之前运行的服务。直接调用 `tools.operations backup` 时先急停，再停用持有写锁的 API、Worker、调度等服务。密钥单独加密保管。单机版通过本机的独立 MongoDB 实例验证恢复。
 
 ```bash
 .venv/bin/python -B -m tools.operations backup "$PWD/backups/manual-001" --files secrets/local/backup-files.json
@@ -107,7 +107,7 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 | 模型管理与强制委派 | 已安装 Hermes 调用受限 MCP，校验规划权限、预算、健康、故障切换、Worker 可用性和成果回执。见 [团队测试](../tests/team_runtime.py)、[Master 网关](../tests/master_gateway.py)、[Codex 规划模型](../tests/codex_master.py) | Claude 主模型与 Codex 备用模型均已认证，公开样例通过真实 Codex 切换与委派验收 |
 | 审批、凭证、账号及发布 | 冻结媒体、期限、重放、撤销、双 Worker 只读、隔离密钥与数据库、PKCE、网站登录失效、平台接受后进程崩溃与媒体 ID 对账。见 [审批](../tests/approval_runtime.py)、[保险库](../tests/vault_runtime.py)、[平台回执](../tests/control_runtime.py)、[认证与还原](../tests/management_acceptance.py)、[角色读取](../tests/study_runtime.py) | 第 10 项使用获准的通用网站或 API 核验外部身份、只读角色及会话 |
 | Web 和 Telegram | 真浏览器建项目、提交、执行、审批、查看结果、截图与接管；回环 Bot API 接收首条消息、草稿、编辑、multipart 附件，重投仍只交付一次；取消、无 Worker 和验证器故障仅发送状态。见 [控制台](../tests/dashboard_runtime.py)、[Bot 传输](../tests/local_scheduler.py) | 专用 Bot 已通过身份核验，白名单含一名管理员和一名普通用户。管理员在真实私聊核对了四种交付。`telegram-acceptance` 的成功任务送达了 Codex 的 `result.json`（消息 692，含 391 和 TG-OK-A）。第二条任务先后将消息 694 更新为 `waiting_worker` 和 `cancelled`，Worker 执行数为 0，项目已恢复默认 Worker 名单。`telegram-verifier` 的原始测试缺少数据文件，任务以 `verifier_error` 停止，消息 704 的文本回执为 `SENT`，本次未发送附件。 |
-| 安全与运维 | 非特权隔离、越权拒绝、超时清理、独占资源、持久急停、认证 standalone 的索引和恢复、补丁及审批核对、重复初始化后的账号权限。见 [调度](../tests/local_scheduler.py)、[恢复](../tests/management_acceptance.py)、[部署](../tests/deployment_runtime.py) | 第 13 项已核对开机自启配置及两个定时器的触发记录。异机备份和还原见第 15 项 |
+| 安全与运维 | 非特权隔离、越权拒绝、超时清理、独占资源、持久急停、认证 standalone 的索引和恢复、补丁及审批核对、重复初始化后的账号权限。见 [调度](../tests/local_scheduler.py)、[恢复](../tests/management_acceptance.py)、[部署](../tests/deployment_runtime.py) | 第 13 项已核对开机自启配置及两个定时器的触发记录。异机备份和还原列入未来升级（原第 15 项） |
 | 跨角色研究 | 一次提交历史研究任务，浏览器读取已保存的订单簿文档，两名工程 Worker 并行实现回放和统计，合并后用原始测试核对 8 个历史决策点。采购建议用例验证了审核返工、QA 拒绝和同一任务 ID 查询。见 [综合测试](../tests/study_runtime.py) | Telegram 消息 718 经真实 Codex 和 Claude Worker 完成全部 9 个阶段。消息 720 送达报告及两份实现，用交付源码独立复跑原始测试，4 项全部通过 |
 
 研究用例使用脚本化 Worker，检验分工、工具和证据链。模型以已收盘价格和持仓计算下一期报价，同根日线触及双边价时跳过。日线无法还原排队位置、盘中顺序、手续费或实际成交，结果仅用于历史验收。[订单簿机制](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/order-book) · [历史数据接口](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
@@ -133,10 +133,11 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 | 编号 | 待完成的交付 | 部署者需要参与的环节 |
 |---|---|---|
 | 10 | 通用网站与 API 账号的身份核验、按角色只读访问、会话恢复、失效和撤销 | 选定允许自动化只读访问且可以登录的网站，随后完成登录或 MFA |
-| 14（待核对 CPU 配额） | 部署身份隔离、资源互斥、超时清理与单任务容量实测已通过。线上 Worker 的内存和进程数上限已生效，四核 CPU 配额待核验 | 维护窗口内允许调整部署账号的 CPU 委派并复验 |
-| 15 | 异机备份、独立还原，核对权限、成果、审批和原生会话 | 提供独立介质或恢复主机，保管密钥 |
+| 14 | 让线上 Worker 的四核 CPU 配额生效，用多线程负载验证内核确实限速。隔离、资源互斥、超时清理及单任务容量实测已通过 | 确认可短暂中断该部署用户服务的维护窗口 |
 
-第 16 项的本地回归结果见[验收证据](#验收证据)。若要开始保存难以重建的数据，建议下一项做第 15 项异机还原。第 14 项在允许调整 CPU 委派的维护窗口复验。第 10 项在选定允许自动化只读访问的站点后验收。
+下一项为第 14 项，实施前确认维护窗口。第 10 项在选定允许自动化只读访问的站点后验收。第 16 项的本地回归结果见[验收证据](#验收证据)。
+
+**未来升级（原第 15 项）。** 届时再安排异机备份与还原，核对权限、成果、审批和原生会话。当前单机版使用本地备份，并在同一台主机的独立实例验证恢复。[本机还原测试](../tests/management_acceptance.py)
 
 第 12 项的修复任务由 Telegram 消息 707 提交，消息 709 的 `result.json` 已送达，部署者确认收到。Codex 把 `Ok(eth_ln + btc_ln)` 改为 `Ok(eth_ln - btc_ln)`。原始 Cargo 测试从 13 项通过、1 项失败变为 14 项全部通过。Claude 独立审核通过，同时指出原交付缺少测试子文件前后两份摘要和修改后源码的摘要。验收时将已送达的补丁应用到独立副本，逐次记录源码和 34 个固定输入的 SHA-256，重新运行前后两组测试，结果与附件一致。修复后的源码逐字节匹配 `eth-btc` 提交 `4e500d7` 中的版本。本机复验记录位于该验收项目的 `artifacts/delivered-patch-check-q16xojgn/receipt.json`。
 
@@ -176,7 +177,9 @@ systemd-analyze --user verify "$PWD"/artifacts/deployment/units/aios*
 
 上述六轮负载和一组回归期间共采样 132 次，线上 API 均返回 `ready`。五个常驻服务 PID 相同，每个测试 cgroup 都已回收，内存不足导致的终止与进程数触限计数均为 0。验收目录 `artifacts/deployment/acceptance/capacity-14/` 中，`20261207T110214Z-de4b84` 保存容量、控制层身份和 CPU 配额回执，`20261207T110441Z-1d3dc9` 保存六个运行时的隔离探针结果。
 
-线上 Worker 的内核文件 `memory.max` 为 `8589934592`，`pids.max` 为 `512`。虽然 systemd 单元声明 `CPUQuota=400%`，但本机 `user@1000.service` 只委派 `memory pids`，Worker cgroup 缺少 `cpu.max`。systemd 249 拒绝在线设置委派属性。临时配置重载后，管理器显示 CPU 已列入委派，内核仍未向 Worker 提供配额文件。临时配置已撤回。维护窗口内需复核实际 Worker 的 `cpu.max`，确认配额与周期为 4:1，并验证负载下内核节流计数。测试进程的 CPU 亲和性仅用于限定此次测量范围。
+线上 Worker 的内核文件 `memory.max` 为 `8589934592`，`pids.max` 为 `512`。虽然 systemd 单元声明 `CPUQuota=400%`，但本机 `user@1000.service` 只委派 `memory pids`，Worker cgroup 缺少 `cpu.max`。systemd 249 拒绝在线设置委派属性。临时配置重载后，管理器显示 CPU 已列入委派，内核仍未向 Worker 提供配额文件。临时配置已撤回。测试进程的 CPU 亲和性仅用于限定此次测量范围。
+
+第 14 项剩余工作是给线上 Worker 服务及其子进程合计设置相当于 4 个逻辑 CPU 的时间上限。实施时先等正在执行的任务结束，再让宿主机向部署账号的 systemd 用户管理器委派 `cpu` 控制器。若需要重新启动用户管理器，在已确认的维护窗口内进行。验收时从 `aios-worker.service` 的实际 cgroup 读取 `cpu.max`，确认配额与周期之比为 4。在这个 Worker 中运行一个短时、可使用超过四核的并行任务，确认 `cpu.stat` 的 `nr_throttled` 增长，并核对服务与队列恢复正常。
 
 ### 部署前准备
 
@@ -294,4 +297,4 @@ systemctl --user start aios-desktop.service
 (umask 077; .venv/bin/python -B -m tools.computer_use.admin grant --root "$AIOS_DESKTOP_ROOT" --display "$AIOS_DISPLAY" --seconds 900 --actions 150 > secrets/local/local-desktop.grant)
 ```
 
-首份本机备份位于 `backups/initial-20261127T230818Z`，包含数据库归档、配置、项目和成果校验清单。凭证库已初始化版本 1 密钥，目录权限为 `0700`、文件权限为 `0600`。将密钥备份到由部署者掌管的独立介质，真实账号录入时继续使用已初始化的库。
+首份本机备份位于 `backups/initial-20261127T230818Z`，包含数据库归档、配置、项目和成果校验清单。凭证库已初始化版本 1 密钥，目录权限为 `0700`、文件权限为 `0600`。真实账号录入时继续使用已初始化的凭证库，密钥由部署者单独保管。
