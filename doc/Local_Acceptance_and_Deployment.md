@@ -52,7 +52,7 @@ systemctl --user list-timers 'aios-*'
 ### 管理账号与发布
 
 1. 使用 `tools.team probe` 验证实际执行实例的角色。管理员在 Dashboard 的「外部账号」登记平台、固定 origin、外部账号 ID、策略版本、各角色权限及 Persona。API 账号的 `credential_ref` 指向凭证库。令牌由管理员在可信终端录入。[凭证管理](Personal_AI_OS_Implementation_v1.4.md#local-vault)
-2. 通用网站使用 `AIOS_LOGIN_DISPLAY` 和 `AIOS_LOGIN_AUTHORITY` 对应的独立管理员显示器。用「核验身份 / 授权」打开登录，人工完成 MFA 后选择「完成登录」。X 的 OAuth 使用预先登记的客户端及 `/oauth/callback`。只有核对外部身份后，控制器才会激活账号。
+2. 通用网站使用 `AIOS_LOGIN_DISPLAY` 和 `AIOS_LOGIN_AUTHORITY` 对应的独立管理员显示器。用「核验身份 / 授权」打开登录，人工完成 MFA 后选择「完成登录」。选用 X 发布时，使用预先登记的 OAuth 客户端及 `/oauth/callback`。只有核对外部身份后，控制器才会激活账号。
 3. 需要读某个账号的任务，在任务 JSON 中指定 `"account_reads":{"researcher":["账号ID"]}`。控制器在已分配角色的回合内调用固定读取操作，将选定的数据交给 Worker。凭证与浏览器登录状态留在控制器。
 4. 草稿记录来源、正文、附件和版本。经校验的 Researcher、Reviewer 执行记录可分别提交到 `/drafts/{ref}/from-research` 和 `/from-review`。人工查看账号、完整快照和媒体后批准。只有可信发布入口能消费批准。远端结果不明时在可信终端对账，禁止对同一未知动作自动重发。
 
@@ -105,7 +105,7 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 | 浏览器与 Computer Use | 实际 Chromium、受限网络、项目 Profile、XFCE 编辑器输入与截图、真实 noVNC、接管时拒绝旧授权。见 [浏览器](../tests/browser_runtime.py)、[桌面](../tests/desktop_runtime.py)、[Web 端到端](../tests/dashboard_runtime.py) | 两个原生 CLI 已访问获准网站。Claude 视觉 Worker 已在 `desktop:77` 依据截图编辑 Writer 文档，并从保存后的画面读回结果。主机重启后的远程接管随第 13 项复验。 |
 | 基础协作模式与项目记忆 | 隔离 Git 工作区、并发分工、分歧、轮数上限、可验证 Worker 证明与记忆。见 [协作测试](../tests/team_runtime.py) | 授权模型对真实任务的执行质量 |
 | 模型管理与强制委派 | 已安装 Hermes 调用受限 MCP，校验规划权限、预算、健康、故障切换、Worker 可用性和成果回执。见 [团队测试](../tests/team_runtime.py)、[Master 网关](../tests/master_gateway.py)、[Codex 规划模型](../tests/codex_master.py) | Claude 主模型与 Codex 备用模型均已认证，公开样例通过真实 Codex 切换与委派验收 |
-| 审批、凭证、账号及发布 | 冻结媒体、期限、重放、撤销、双 Worker 只读、隔离密钥与数据库、PKCE、网站登录失效、平台接受后进程崩溃与媒体 ID 对账。见 [审批](../tests/approval_runtime.py)、[保险库](../tests/vault_runtime.py)、[平台回执](../tests/control_runtime.py)、[认证与还原](../tests/management_acceptance.py)、[角色读取](../tests/study_runtime.py) | 真实 OAuth/MFA、平台的角色与应用能力、逐条获批的测试帖 |
+| 审批、凭证、账号及发布 | 冻结媒体、期限、重放、撤销、双 Worker 只读、隔离密钥与数据库、PKCE、网站登录失效、平台接受后进程崩溃与媒体 ID 对账。见 [审批](../tests/approval_runtime.py)、[保险库](../tests/vault_runtime.py)、[平台回执](../tests/control_runtime.py)、[认证与还原](../tests/management_acceptance.py)、[角色读取](../tests/study_runtime.py) | 第 10 项使用获准的通用网站或 API 核验外部身份、只读角色及会话 |
 | Web 和 Telegram | 真浏览器建项目、提交、执行、审批、查看结果、截图与接管；回环 Bot API 接收首条消息、草稿、编辑、multipart 附件，重投仍只交付一次；取消、无 Worker 和验证器故障仅发送状态。见 [控制台](../tests/dashboard_runtime.py)、[Bot 传输](../tests/local_scheduler.py) | 专用 Bot 已通过身份核验，白名单含一名管理员和一名普通用户。管理员在真实私聊核对了四种交付。`telegram-acceptance` 的成功任务送达了 Codex 的 `result.json`（消息 692，含 391 和 TG-OK-A）。第二条任务先后将消息 694 更新为 `waiting_worker` 和 `cancelled`，Worker 执行数为 0，项目已恢复默认 Worker 名单。`telegram-verifier` 的原始测试缺少数据文件，任务以 `verifier_error` 停止，消息 704 的文本回执为 `SENT`，本次未发送附件。 |
 | 安全与运维 | 非特权隔离、越权拒绝、超时清理、独占资源、持久急停、认证 standalone 的索引和恢复、补丁及审批核对、重复初始化后的账号权限。见 [调度](../tests/local_scheduler.py)、[恢复](../tests/management_acceptance.py)、[部署](../tests/deployment_runtime.py) | 主机登录与重启、systemd 计时器实际触发、异机离线备份介质 |
 | 跨角色研究 | 一次提交历史研究任务，浏览器读取已保存的订单簿文档，两名工程 Worker 并行实现回放和统计，合并后用原始测试核对 8 个历史决策点。采购建议用例验证了审核返工、QA 拒绝和同一任务 ID 查询。见 [综合测试](../tests/study_runtime.py) | Telegram 消息 718 经真实 Codex 和 Claude Worker 完成全部 9 个阶段。消息 720 送达报告及两份实现，用交付源码独立复跑原始测试，4 项全部通过 |
@@ -128,17 +128,16 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 
 ### 剩余工作
 
-以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级演练，整机重启另约窗口。第 14 项已按单任务并发完成隔离、清理与负载实测，线上 CPU 配额仍待生效。外部账号第 10、11 项暂缓。
+以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级演练，整机重启另约窗口。第 14 项已按单任务并发完成隔离、清理与负载实测，线上 CPU 配额仍待生效。原第 11 项的 X 发布（OAuth 授权、真实发帖和回执对账）已改为可选集成，移出项目验收清单。
 
 | 编号 | 待完成的交付 | 部署者需要参与的环节 |
 |---|---|---|
-| 10 | 通用网站与 API 账号的身份、角色读取、会话恢复、失效和撤销。已评估候选站点 `x.com`，X 将脚本操作网页列为禁止的自动化方式，项目已有第 11 项的官方 API 接入路径。[X 自动化规则](https://help.x.com/en/rules-and-policies/x-automation) | 选定允许自动化只读访问且可以登录的网站，随后完成登录或 MFA |
-| 11 | X 测试账号授权、审批发布和回执对账 | 授权 OAuth 应用，逐条审批测试内容 |
+| 10 | 通用网站与 API 账号的身份核验、按角色只读访问、会话恢复、失效和撤销 | 选定允许自动化只读访问且可以登录的网站，随后完成登录或 MFA |
 | 13（待维护窗口） | 服务级急停、重启、历史成果核对及进行中任务按原 ID 恢复均已通过。待验证整机重启后的停止标记、服务自启、成果和远程接管 | 另约整机重启窗口，重启后从 Mac 验证 SSH 和 noVNC |
 | 14（待核对 CPU 配额） | 部署身份隔离、资源互斥、超时清理与单任务容量实测已通过。线上 Worker 的内存和进程数上限已生效，四核 CPU 配额待核验 | 维护窗口内允许调整部署账号的 CPU 委派并复验 |
 | 15 | 异机备份、独立还原，核对权限、成果、审批和原生会话 | 提供独立介质或恢复主机，保管密钥 |
 
-第 16 项的本地回归结果见[验收证据](#验收证据)。若要开始保存难以重建的数据，建议下一项做第 15 项异机还原。第 13、14 项可合并到同一维护窗口。第 10、11 项等选定真实站点和账号后各自验收。
+第 16 项的本地回归结果见[验收证据](#验收证据)。若要开始保存难以重建的数据，建议下一项做第 15 项异机还原。第 13、14 项可合并到同一维护窗口。第 10 项在选定允许自动化只读访问的站点后验收。
 
 第 12 项的修复任务由 Telegram 消息 707 提交，消息 709 的 `result.json` 已送达，部署者确认收到。Codex 把 `Ok(eth_ln + btc_ln)` 改为 `Ok(eth_ln - btc_ln)`。原始 Cargo 测试从 13 项通过、1 项失败变为 14 项全部通过。Claude 独立审核通过，同时指出原交付缺少测试子文件前后两份摘要和修改后源码的摘要。验收时将已送达的补丁应用到独立副本，逐次记录源码和 34 个固定输入的 SHA-256，重新运行前后两组测试，结果与附件一致。修复后的源码逐字节匹配 `eth-btc` 提交 `4e500d7` 中的版本。本机复验记录位于该验收项目的 `artifacts/delivered-patch-check-q16xojgn/receipt.json`。
 
@@ -202,7 +201,7 @@ Web 管理员已登记项目 `eth-btc`，绑定 `~/work/eth-btc`。两个 Codex 
 1. **主机与 MacBook**。部署用户的 systemd 会话，必要时由管理员设置 linger。随后在 MacBook 上实际连接 SSH 和 noVNC，演练接管与宿主机重启。
 2. **模型与 Worker 身份**。新主机应选定主备模型、允许的数据分类和配额，完成原生 CLI 登录后，用真实网页和截图验证操作员能力。本机记录见上文第 7、8 项。
 3. **Telegram**。提供专用测试 Bot 和获准私聊用户的数字 ID，在主机私有文件录入 Bot token，从客户端发送验证消息。
-4. **网站与 X**。提供获准的站点、外部身份、OAuth 应用及回调地址；由账号所有人完成登录或 MFA，并核准每一条真实测试帖。
+4. **通用网站与 API 账号**。选择允许自动化只读访问的站点并提供测试身份，由账号所有人完成登录或 MFA。
 
 ### Hermes 主模型
 
