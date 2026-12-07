@@ -36,7 +36,7 @@ from core.project_permissions import (
 from core.resources import default_resource_root, use_resource
 from core.team_policy import digest
 from core.tool_receipts import record
-from tools.linux_runtime import isolated_command
+from tools.linux_runtime import isolated_command, socket_directory
 from tools.orchestrator_mcp.server import serve
 
 from .inside import PROXY_URL, copy, origin_socket
@@ -61,6 +61,7 @@ FIXTURE = LOCAL_SITE
 class Arguments(argparse.Namespace):
     project: str = ""
     permission_project: str | None = None
+    permission_root: Path | None = None
     root: Path = Path()
     site: Path | None = None
     origin: str | None = None
@@ -239,7 +240,7 @@ async def run(args: Arguments) -> None:
             )
         )
         permissions = files.enter_context(
-            session_permissions(args.resource_root, args.permission_project)
+            session_permissions(args.permission_root or args.resource_root, args.permission_project)
         )
         sites = effective_sites(args, permissions)
         request_scope = (
@@ -314,6 +315,7 @@ async def run(args: Arguments) -> None:
                         "Test site must contain only regular files and directories"
                     )
                 command += ["--ro-bind", str(site), "/site"]
+            socket_dir = files.enter_context(socket_directory(session))
             for index, origin in enumerate(sites.origins):
                 url = urlsplit(origin)
                 assert url.hostname is not None
@@ -321,7 +323,7 @@ async def run(args: Arguments) -> None:
                 routes.append(f"{host}:{port}")
                 sock = session / f"origin-{index}.sock"
                 relay = await asyncio.start_unix_server(
-                    partial(upstream, host, port), path=sock
+                    partial(upstream, host, port), path=socket_dir / sock.name
                 )
                 _ = await services.enter_async_context(relay)
                 command += ["--ro-bind", str(sock), origin_socket(index)]
@@ -366,6 +368,7 @@ def browser_arguments(argv: list[str] | None = None) -> Arguments:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--project", required=True)
     _ = parser.add_argument("--permission-project")
+    _ = parser.add_argument("--permission-root", type=Path)
     _ = parser.add_argument("--root", type=Path, required=True)
     _ = parser.add_argument("--chrome", type=Path, required=True)
     location = parser.add_mutually_exclusive_group(required=True)
@@ -402,6 +405,8 @@ def main() -> None:
             str(args.chrome.resolve()),
         ]
         params += ["--resource-root", str(args.resource_root.resolve())]
+        if args.permission_root:
+            params += ["--permission-root", str(args.permission_root)]
         if args.permission_project:
             params += ["--permission-project", args.permission_project]
         if args.scheduler_run:

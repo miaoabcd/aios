@@ -57,7 +57,7 @@ class BrowserRuntimeTest(WorkspaceTest):
                 "--chrome",
                 str(chrome_executable()),
                 "--root",
-                str(self.root / "browsers"),
+                str(self.root / ("project-" + "a" * 100) / "browsers"),
             ]
         )
         defaults = Permissions(

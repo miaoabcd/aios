@@ -18,6 +18,10 @@ from workflows.pipeline import LocalWorker, Role
 from workflows.plans import ProjectBinding, RequestContext
 
 
+def managed_projects_root() -> Path:
+    return Path.home() / "work" / "agentWorks"
+
+
 class WorkerConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     engine: Literal["codex", "claude"]
@@ -100,6 +104,7 @@ class Config(BaseModel):
     workers: dict[str, WorkerConfig]
     project_tools: dict[str, ProjectTools] = Field(default_factory=dict)
     permission_scopes: dict[str, str] = Field(default_factory=dict)
+    permission_roots: dict[str, Path] = Field(default_factory=dict)
     capacity: int = Field(default=1, ge=1, le=64)
     resource_root: Path = Field(default_factory=default_resource_root)
     lease_seconds: int = Field(default=15, ge=2, le=3600)
@@ -107,6 +112,20 @@ class Config(BaseModel):
 
     def permission_project(self, project: str) -> str:
         return self.permission_scopes.get(project, project)
+
+    def permission_root(self, project: str) -> Path:
+        return self.permission_roots.get(project, self.resource_root)
+
+    def permission_args(self, project: str) -> list[str]:
+        args = [
+            "--permission-project",
+            self.permission_project(project),
+            "--resource-root",
+            str(self.resource_root),
+        ]
+        if project in self.permission_roots:
+            args.extend(["--permission-root", str(self.permission_root(project))])
+        return args
 
     def gui_permissions(self, project: str) -> Permissions:
         browsers: dict[str, BrowserSites] = {}
@@ -150,10 +169,7 @@ class Config(BaseModel):
                         "-B",
                         "-m",
                         *binding.args(match[1]),
-                        "--permission-project",
-                        self.permission_project(project),
-                        "--resource-root",
-                        str(self.resource_root),
+                        *self.permission_args(project),
                     ),
                     env,
                 )

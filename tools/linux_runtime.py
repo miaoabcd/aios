@@ -1,7 +1,19 @@
 """Minimum filesystem for an unprivileged, network-isolated Linux GUI process."""
 
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def socket_directory(directory: Path) -> Generator[Path, None, None]:
+    """Bind Unix sockets inside long project paths through a short Linux fd path."""
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield Path(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
 
 
 def isolated_command(

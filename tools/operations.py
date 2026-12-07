@@ -13,6 +13,7 @@ from typing import cast
 from pymongo import MongoClient
 from pymongo.database import Database
 
+from core.controller_config import managed_projects_root
 from core.documents import Document, document, load_document, string_field
 from core.emergency import mark_stopped, private_state_dir, resume, stop_jobs, stopped
 from core.locks import locked
@@ -98,6 +99,20 @@ def backup(uri: str, dest: Path, files: dict[str, Path]) -> None:
                     _ = shutil.copytree(source, data / name, symlinks=True)
                 else:
                     _ = shutil.copy2(source, data / name)
+            for row in db.control_projects.find(
+                {"directory": {"$exists": True}}, {"directory": 1}
+            ):
+                project = Path(string_field(row, "directory"))
+                if (
+                    project.parent != managed_projects_root()
+                    or project.resolve() != project
+                    or not project.is_dir()
+                    or dest.is_relative_to(project)
+                ):
+                    raise ValueError("Invalid registered project backup source")
+                _ = shutil.copytree(
+                    project, data / "agentWorks" / project.name, symlinks=True
+                )
             archive = data / "database.mongoarchive.gz"
             _database_tool(
                 uri,

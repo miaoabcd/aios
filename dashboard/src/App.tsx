@@ -65,6 +65,7 @@ function App() {
     [error, setError] = useState(""),
     [input, setInput] = useState(""),
     [projectName, setProjectName] = useState(""),
+    [createdDirectory, setCreatedDirectory] = useState(""),
     [refresh, setRefresh] = useState(0),
     [health, setHealth] = useState<Row>({}),
     [busy, setBusy] = useState(false);
@@ -277,6 +278,7 @@ function App() {
     setToken("");
     setProjects([]);
     setProject("");
+    setCreatedDirectory("");
     setHealth({});
     setRows([]);
     setDetail(null);
@@ -380,7 +382,9 @@ function App() {
             onSubmit={(e) => {
               e.preventDefault();
               void act(async () => {
-                await api("/projects", "POST", { name: projectName });
+                setCreatedDirectory("");
+                const result = await api("/projects", "POST", { name: projectName });
+                setCreatedDirectory(result.directory || "");
                 setProject(projectName);
                 setProjectName("");
               });
@@ -395,6 +399,7 @@ function App() {
             />
             <button disabled={busy}>创建</button>
           </form>
+          {createdDirectory && <p role="status">项目目录 <code>{createdDirectory}</code></p>}
         </details>
         {tab === "tasks" && project && (
           <form

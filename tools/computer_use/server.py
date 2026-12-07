@@ -30,6 +30,7 @@ class Arguments(argparse.Namespace):
     resource_root: Path = Path()
     scheduler_run: str | None = None
     permission_project: str | None = None
+    permission_root: Path | None = None
     grant: str = ""
     grant_file: Path | None = None
     audit_file: Path | None = None
@@ -49,6 +50,7 @@ def main() -> None:
     _ = parser.add_argument("--audit-file", type=Path)
     _ = parser.add_argument("--scheduler-run")
     _ = parser.add_argument("--permission-project")
+    _ = parser.add_argument("--permission-root", type=Path)
     _ = parser.add_argument(
         "--resource-root", type=Path, default=default_resource_root()
     )
@@ -119,7 +121,7 @@ def main() -> None:
         use_resource(
             args.resource_root, f"desktop:{args.display}", args.scheduler_run
         ) as validate_owner,
-        session_permissions(args.resource_root, args.permission_project) as permissions,
+        session_permissions(args.permission_root or args.resource_root, args.permission_project) as permissions,
         policy.connect(args.grant),
     ):
         apps = permissions.desktops.get(f"desktop:{args.display}", args.applications)

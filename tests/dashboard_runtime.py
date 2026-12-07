@@ -192,6 +192,7 @@ class DashboardTests(CollaborationFixture):
         )
         with (
             patch.dict(os.environ, {"AIOS_STATE_DIR": str(self.root / "state")}),
+            patch("core.control.managed_projects_root", return_value=self.root / "agentWorks"),
             private_desktop(self.root) as desktop,
         ):
             resource = f"desktop:{desktop.policy.display}"
@@ -270,6 +271,7 @@ class DashboardTests(CollaborationFixture):
                     expect(page.get_by_label("当前项目")).to_have_value(
                         "console-created"
                     )
+                    expect(page.locator("details code")).to_have_text(str(self.root / "agentWorks/console-created"))
                     expect(
                         page.get_by_text("此项目尚未登记浏览器或桌面资源。")
                     ).to_be_visible()

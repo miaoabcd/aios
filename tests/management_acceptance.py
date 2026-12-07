@@ -216,6 +216,11 @@ class RecoveryTests(control_runtime.ManagementFixture):
         _ = self.db.account_leases.insert_one(
             {"_id": "account", "owner": "stale", "fence": 9}
         )
+        ctl = self.control()
+        _ = ctl.create("backup-example")
+        workspace = ctl.context("backup-example").project
+        _ = (workspace / "notes.txt").write_text("backup evidence")
+        (workspace.parent.parent / "unrelated").mkdir()
         mark_stopped()
         backup(
             uri(self),
@@ -231,6 +236,8 @@ class RecoveryTests(control_runtime.ManagementFixture):
         restored = self.root / "restored"
         restore(uri(other), root, restored)
         self.assertEqual((restored / "artifacts/fix.patch").read_bytes(), patch_bytes)
+        self.assertEqual((restored / "agentWorks/backup-example/workspace/notes.txt").read_text(), "backup evidence")
+        self.assertFalse((restored / "agentWorks/unrelated").exists())
         row = other.db.approvals.find_one({"_id": "pending"})
         assert row
         self.assertEqual(row["action_hash"], hashlib.sha256(patch_bytes).hexdigest())

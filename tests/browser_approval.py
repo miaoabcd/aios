@@ -33,6 +33,9 @@ class BrowserApprovalTests(CollaborationFixture):
         site = self.root / "site"
         site.mkdir()
         _ = (site / "index.html").write_text("<h1>Observation-7261</h1>")
+        settings = self.root / "agentWorks/p/settings"
+        cfg = self.cfg.model_copy(update={"permission_roots": {"p": settings}})
+        _ = (self.root / "controller.json").write_text(cfg.model_dump_json())
         self.bind_browser(site, "Observation-7261")
         cfg, policy = self.cfg, self.policy()
         owner = Identity(principal=cfg.principal_id, projects=frozenset({"p"}))
@@ -147,7 +150,7 @@ class BrowserApprovalTests(CollaborationFixture):
 
         with self.assertRaises(ValueError):
             _ = ctl.approval("p", ref).decide("reject", sha)
-        with session_permissions(cfg.resource_root, "p"):
+        with session_permissions(settings, "p"):
             resume_site_requests(self.db, cfg, "p")
             self.assertEqual(team.status()["status"], "waiting_site")
         _ = ctl.task("p", team.ctx.run_id, "pause")
@@ -164,6 +167,8 @@ class BrowserApprovalTests(CollaborationFixture):
         view = admin.permissions("p")
         self.assertEqual(view.permissions.browsers["browser:alpha"].origins, (origin,))
         self.assertNotIn(ref, str(ctl.pending("p")))
+        self.assertTrue((settings / "permissions/p.json").is_file())
+        self.assertFalse((cfg.resource_root / "permissions/p.json").exists())
         if live:
             self.assertEqual(self.dispatch(team), "completed")
             self.assertIn("Example Domain", str(team.result()))
@@ -212,7 +217,7 @@ class BrowserApprovalTests(CollaborationFixture):
         _ = admin.approval("p", pending).decide("approve", fingerprint)
         self.assertTrue(
             grant_requested_site(
-                cfg.resource_root,
+                settings,
                 "p",
                 cfg.gui_permissions("p"),
                 "browser:alpha",

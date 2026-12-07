@@ -4,9 +4,11 @@ import hashlib
 import json
 import multiprocessing
 import os
+import subprocess
 import threading
 import time
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from email import policy as mail_policy
 from email.parser import BytesParser
@@ -293,6 +295,61 @@ class ControlTests(ManagementFixture):
         for key, status in ((finished, "received"), (pending, "cancelled")):
             self.assertIsNotNone(self.db.team_requests.find_one({"_id": key, "status": status}))
 
+    def test_new_projects_use_named_private_directories_without_adopting_existing_files(
+        self,
+    ):
+        ctl = self.control()
+        root = Path.home() / "work/agentWorks"
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            records = list(pool.map(ctl.create, ["alpha"] * 3))
+        self.assertEqual(
+            records, [{"project_id": "alpha", "directory": str(root / "alpha")}] * 3
+        )
+        ctx = ctl.context("alpha")
+        self.assertEqual(ctx.project, root / "alpha/workspace")
+        self.assertTrue((ctx.project / ".git/HEAD").is_file())
+        self.assertEqual(ctx.artifact_root, root / "alpha/artifacts")
+        self.assertTrue((root / "alpha/artifacts").is_dir())
+        other = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="another"))
+        independent = Path(string_field(other.create("alpha"), "directory"))
+        self.assertEqual(independent.parent, root)
+        self.assertNotEqual(independent, root / "alpha")
+        self.assertEqual(str(independent), other.create("alpha")["directory"])
+        _ = (root / "alpha").rename(root / "temporarily-moved")
+        third = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="third"))
+        self.assertNotEqual(third.create("alpha")["directory"], str(root / "alpha"))
+        self.assertFalse((root / "alpha").exists())
+        (root / "mine").mkdir()
+        _ = (root / "mine/notes").write_text("keep")
+        self.assertNotEqual(ctl.create("mine")["directory"], str(root / "mine"))
+        self.assertEqual([p.name for p in (root / "mine").iterdir()], ["notes"])
+        (root / "linked").symlink_to(self.root, target_is_directory=True)
+        self.assertNotEqual(ctl.create("linked")["directory"], str(root / "linked"))
+        self.assertFalse((self.root / "workspace").exists())
+        with self.assertRaises(ValueError):
+            _ = ctl.create("../elsewhere")
+
+        with (
+            patch("core.control.subprocess.run", side_effect=subprocess.CalledProcessError(1, "git")),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            _ = ctl.create("interrupted")
+        self.assertNotIn("interrupted", ctl.projects())
+        self.assertEqual(ctl.create("interrupted")["directory"], str(root / "interrupted"))
+        self.assertTrue((root / "interrupted/workspace/.git/HEAD").is_file())
+
+        old_binding = ctl.cfg.projects["p"].model_copy(update={"project_id": "legacy"})
+        _ = self.db.control_projects.insert_one(
+            {
+                "name": "legacy",
+                "principal_id": ctl.actor.principal,
+                "binding": old_binding.model_dump(mode="json"),
+            }
+        )
+        self.assertEqual(ctl.create("legacy"), {"project_id": "legacy"})
+        self.assertEqual(ctl.context("legacy").project, old_binding.project)
+        self.assertFalse((root / "legacy").exists())
+
     def test_dynamic_project_browser_uses_its_owners_permissions(self):
         ctl = self.control()
         other = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="other", admin=True))
@@ -303,7 +360,7 @@ class ControlTests(ManagementFixture):
             _ = self.db.control_projects.update_one(
                 {"principal_id": actor.actor.principal, "name": name},
                 {"$set": {"project_tools": {key: {
-                    "root": str(self.root / actor.actor.principal), "chrome": "/test/chrome", "origin": origin,
+                    "chrome": "/test/chrome", "origin": origin,
                 }}}},
             )
         config = ctl.config(name)
@@ -311,11 +368,22 @@ class ControlTests(ManagementFixture):
         self.assertNotEqual(scope, other.config(name).permission_project(name))
         args = config.tool_servers()[name][key].args
         self.assertEqual(args[args.index("--permission-project") + 1], scope)
+        project_dir = Path.home() / "work/agentWorks" / name
+        self.assertEqual(args[args.index("--root") + 1], str(project_dir / "browsers"))
+        self.assertEqual(args[args.index("--permission-root") + 1], str(project_dir / "settings"))
+        self.assertEqual(args[args.index("--resource-root") + 1], str(ctl.cfg.resource_root))
         current = ctl.permissions(name)
         settings = current.permissions.model_copy(update={"browsers": {key: BrowserSites(local=False, origins=())}})
         _ = ctl.permissions(name, PermissionEdit(revision=current.revision, permissions=settings))
         self.assertEqual(ctl.permissions(name).permissions.browsers[key].allowed, ())
         self.assertEqual(other.permissions(name).permissions.browsers[key].allowed, (origin,))
+        self.assertTrue((project_dir / "settings/permissions" / (scope + ".json")).is_file())
+        _ = self.db.control_projects.update_one(
+            {"principal_id": ctl.actor.principal, "name": name},
+            {"$set": {"project_tools." + key + ".root": str(self.root / "outside")}},
+        )
+        with self.assertRaisesRegex(ValueError, "inside the project"):
+            _ = ctl.config(name)
 
     def test_gui_permissions_scope_versions_and_active_sessions(self):
         ctl = self.control()

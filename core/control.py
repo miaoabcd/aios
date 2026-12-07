@@ -9,14 +9,15 @@ import tempfile
 from pathlib import Path
 
 from pydantic import Field, TypeAdapter
+from pymongo.collection import Collection
 from pymongo.database import Database
 
 from core.accounts import Accounts
 from core.agent_registry import Registry
 from core.approvals import Approval
 from core.browser_access import SiteApproval
-from core.controller_config import Config, ProjectTools
-from core.documents import Document, string_field
+from core.controller_config import Config, ProjectTools, managed_projects_root
+from core.documents import Document, document, string_field
 from core.emergency import action_window, private_state_dir, stop_jobs
 from core.identifiers import Name
 from core.locks import locked
@@ -63,6 +64,40 @@ def private_file(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _new_project_directory(
+    projects: Collection[Document], name: str, owner_key: str
+) -> Path:
+    root = managed_projects_root()
+    if root.resolve() != root or (root.exists() and not root.is_dir()):
+        raise ValueError("Project storage must use a real directory")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o022:
+        raise ValueError("Project storage must be writable only by its owner")
+    # The marker lets an interrupted creation resume before registration in MongoDB.
+    for path in (root / name, root / f"{name}@{owner_key}"):
+        if projects.find_one({"directory": str(path)}, {"_id": 1}) is not None:
+            continue
+        marker = path / ".aios-project"
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            if (
+                path.is_dir()
+                and not path.is_symlink()
+                and path.stat().st_uid == os.getuid()
+                and not path.stat().st_mode & 0o077
+                and marker.is_file()
+                and not marker.is_symlink()
+                and marker.stat().st_size == len(owner_key)
+                and marker.read_bytes() == owner_key.encode()
+            ):
+                return path
+            continue
+        _ = marker.write_bytes(owner_key.encode())
+        return path
+    raise ValueError("The project directory names are already in use")
+
+
 class Control:
     def __init__(
         self, db: Database[Document], cfg: Config, policy: Management, actor: Identity
@@ -97,12 +132,27 @@ class Control:
                 raise PermissionError("Project unavailable")
             return {"project_id": name}
         key = digest([self.actor.principal, name])
-        base = private_state_dir() / "projects" / key
-        base.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with action_window(), locked(base / "init.lock"):
+        with action_window(), locked(private_state_dir() / "create-project.lock"):
+            existing = self.db.control_projects.find_one(
+                {"principal_id": self.actor.principal, "name": name}, {"directory": 1}
+            )
+            if existing is not None:
+                return (
+                    {"project_id": name, "directory": existing["directory"]}
+                    if "directory" in existing
+                    else {"project_id": name}
+                )
+            base = _new_project_directory(self.db.control_projects, name, key)
             path = base / "workspace"
-            path.mkdir(mode=0o700, exist_ok=True)
-            if not (path / ".git").exists():
+            artifacts = base / "artifacts"
+            for directory in (path, artifacts):
+                if directory.resolve() != directory:
+                    raise ValueError("Project directories cannot be symbolic links")
+                directory.mkdir(mode=0o700, exist_ok=True)
+            git = path / ".git"
+            if git.is_symlink() or (git.exists() and not git.is_dir()):
+                raise ValueError("Expected a project-owned Git repository")
+            if not git.exists():
                 _ = subprocess.run(
                     ["git", "init", "-q", "-b", "main", str(path)], check=True
                 )
@@ -131,7 +181,7 @@ class Control:
                 )
             binding = {
                 "project": str(path),
-                "artifact_root": str(base / "artifacts"),
+                "artifact_root": str(artifacts),
                 "project_id": name,
                 "worker_path": os.environ.get("AIOS_WORKER_PATH", os.environ["PATH"]),
             }
@@ -141,12 +191,13 @@ class Control:
                     "$setOnInsert": {
                         "principal_id": self.actor.principal,
                         "name": name,
+                        "directory": str(base),
                         "binding": binding,
                     }
                 },
                 upsert=True,
             )
-        return {"project_id": name}
+        return {"project_id": name, "directory": str(base)}
 
     def config(self, project: str) -> Config:
         name = safe_name(project)
@@ -160,13 +211,37 @@ class Control:
         if not row:
             raise PermissionError("Project unavailable")
         binding = ProjectBinding.model_validate_json(json.dumps(row["binding"]))
-        tools = _PROJECT_TOOLS.validate_json(json.dumps(row.get("project_tools", {})))
+        raw_tools = document(row.get("project_tools", {}))
+        permission_roots = self.cfg.permission_roots
+        if "directory" in row:
+            directory = Path(string_field(row, "directory"))
+            if (
+                not directory.is_absolute()
+                or directory.resolve() != directory
+                or binding.project.resolve() != directory / "workspace"
+                or binding.artifact_root is None
+                or binding.artifact_root.resolve() != directory / "artifacts"
+            ):
+                raise ValueError("Invalid managed project directory")
+            permission_roots = {**permission_roots, name: directory / "settings"}
+            for key, value in raw_tools.items():
+                settings = document(value)
+                default = "browsers" if key.startswith("browser:") else "desktops"
+                _ = settings.setdefault("root", str(directory / default))
+                root = Path(string_field(settings, "root"))
+                if root.resolve() != root or not root.is_relative_to(directory):
+                    raise ValueError(
+                        "Managed GUI data must be inside the project directory"
+                    )
+        tools = _PROJECT_TOOLS.validate_json(json.dumps(raw_tools))
         return self.cfg.model_copy(
             update={
                 "projects": {**self.cfg.projects, name: binding},
                 "project_tools": {**self.cfg.project_tools, name: tools},
+                "permission_roots": permission_roots,
                 "permission_scopes": {
-                    **self.cfg.permission_scopes, name: digest([self.actor.principal, name])
+                    **self.cfg.permission_scopes,
+                    name: digest([self.actor.principal, name]),
                 },
             }
         )
@@ -205,7 +280,7 @@ class Control:
         self.admin()
         config = self.config(project)
         return project_permissions(
-            config.resource_root, config.permission_project(project), config.gui_permissions(project), edit
+            config.permission_root(project), config.permission_project(project), config.gui_permissions(project), edit
         )
 
     def context(self, project: str, request: str = "control") -> RequestContext:

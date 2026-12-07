@@ -159,12 +159,12 @@ def resume_site_requests(db: Database[Document], config: Config, project: str) -
             try:
                 if site["status"] == "APPROVED":
                     if not grant_requested_site(
-                        config.resource_root, namespace, defaults, key, origin, ref
+                        config.permission_root(project), namespace, defaults, key, origin, ref
                     ):
                         grant_status = "REVOKED"
                 else:
                     view = project_permissions(
-                        config.resource_root, namespace, defaults, None
+                        config.permission_root(project), namespace, defaults, None
                     )
                     if origin not in view.permissions.browsers[key].origins:
                         continue

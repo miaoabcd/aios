@@ -23,6 +23,8 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 | 查看并决定一项待审批动作 | `/approvals`、`/approval <引用>`、`/approve <引用>`、`/reject <引用>` |
 | 干预执行 | `/pause <task_id>`、`/resume <task_id>`、`/stop <task_id>`。管理员可用 `/stopall` 全局急停 |
 
+用 `/new <项目名>` 或控制台的「创建项目」会在部署用户的 `~/work/agentWorks/` 下新建独立目录。`workspace/` 存放项目文件和 Git 仓库，`artifacts/` 存放任务产物和执行日志。创建回执显示实际目录。
+
 Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。项目的每日调用、每日事件和磁盘限额默认不限。FastAPI 和本地 CLI 也可提交任务和取回结果，各入口执行相同的项目权限。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 ### 智能体能做什么
@@ -59,6 +61,8 @@ For a coding task, send `/fix Correct the subtraction function for negative inpu
 | Inspect a task, its desktop, or its results | `/tasks`, `/status <task_id>`, `/logs <task_id>`, `/screenshot`, `/result <task_id>` |
 | Inspect and decide a pending action | `/approvals`, `/approval <reference>`, `/approve <reference>`, `/reject <reference>` |
 | Intervene in execution | `/pause <task_id>`, `/resume <task_id>`, `/stop <task_id>`. Administrators can issue a global emergency stop with `/stopall` |
+
+Use `/new <name>` or **Create project** in the dashboard to create a directory under the deployment user’s `~/work/agentWorks/`. Its `workspace/` contains the project files and Git repository. Task outputs and execution logs go in `artifacts/`. The creation response shows the directory used.
 
 The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Project limits on daily calls, daily events, and disk space default to unlimited. FastAPI and the local CLI also support task submission and result retrieval under the same project permissions. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 

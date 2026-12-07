@@ -88,10 +88,7 @@ class Viewers:
                     cmd += [
                         "--browser-args",
                         *browser.args(name.removeprefix("browser:")),
-                        "--permission-project",
-                        cfg.permission_project(project),
-                        "--resource-root",
-                        str(cfg.resource_root),
+                        *cfg.permission_args(project),
                     ]
                 proc = subprocess.Popen(
                     cmd,

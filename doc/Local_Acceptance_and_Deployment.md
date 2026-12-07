@@ -124,6 +124,12 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 
 ## 需要部署者提供的条件
 
+### 新项目的文件位置
+
+Telegram 的 `/new <项目名>` 和 Web 的「创建项目」使用部署用户的 `~/work/agentWorks/<项目名>/`。工作区及 Git 仓库位于 `workspace/`，任务成果、运行日志和导出文件位于 `artifacts/`。配置 GUI 资源后，默认用 `browsers/` 和 `desktops/` 保存运行数据，管理员也可指定同一项目目录内的资源路径；项目权限文件位于 `settings/permissions/`。服务共用的 MongoDB、资源锁和宿主账号凭证由部署统一管理。
+
+重复创建会返回原项目。名称被其他用户或已有文件占用时，新项目使用带 `@<标识>` 后缀的独立目录，以创建回执为准。已有项目继续使用原登记路径。本机备份会根据 MongoDB 登记逐个收录新项目；还原包中的 `agentWorks/<目录名>/` 对应原项目目录。原有项目沿用已配置的备份清单。
+
 <a id="remaining-work"></a>
 
 ### 剩余工作
@@ -278,7 +284,7 @@ Hermes 的主模型负责理解任务、提出计划和分工。控制器根据�
 
 项目 `local` 的 `desktop:77` 绑定使用 `"applications": ["editor", "writer"]`。Worker 获得限时授权后，可用 Writer 打开和保存桌面目录中的 Word 文档。管理员登录 Web 控制台，选择项目并打开「项目权限」，即可勾选 Worker 能操作的应用，或按浏览器资源编辑允许访问的 HTTPS 来源。每行填写一个来源，如 `https://example.org`，非默认端口须写明。只有已登记本地站点的资源会显示本地站点开关。清空来源并关闭本地站点后，已绑定该浏览器的 Worker 仍可针对任务所需的公开 HTTPS 来源提交首访申请；浏览器须取得授权后才能打开页面。网站依赖的子域、登录页和内容服务需要分别授权。
 
-点击「保存权限」后，新启动的 Worker 和桌面接管浏览器读取同一份设置。项目有正在使用的 GUI 会话时，先结束会话再保存。若另一位管理员已修改设置，点击「重新加载」后再编辑。静态项目在控制器配置的 `project_tools` 中登记资源。Web 创建的项目从其所属主体的 `control_projects` 记录读取 `project_tools`，浏览器和桌面使用相同的绑定格式。权限保存在 `resource_root/permissions/`，不同主体创建的同名项目分别保存设置。启用持久 Profile 的 Worker 在首次升级或更改允许站点集合后会使用独立 Profile，可能需要重新登录。
+点击「保存权限」后，新启动的 Worker 和桌面接管浏览器读取同一份设置。项目有正在使用的 GUI 会话时，先结束会话再保存。若另一位管理员已修改设置，点击「重新加载」后再编辑。静态项目在控制器配置的 `project_tools` 中登记资源。Web 创建的项目从其所属主体的 `control_projects` 记录读取 `project_tools`，浏览器和桌面使用相同的绑定格式。新项目的权限保存在项目目录内的 `settings/permissions/`，旧项目按原配置从 `resource_root/permissions/` 读取。不同主体创建的同名项目分别保存设置。启用持久 Profile 的 Worker 在首次升级或更改允许站点集合后会使用独立 Profile，可能需要重新登录。
 
 新部署的备份清单用 `gui_permissions` 收录该目录。升级已有部署时，将此字段添加到 `secrets/local/backup-files.json`，值为权限目录的绝对路径。恢复时将该目录放回配置的资源根目录。
 

@@ -15,7 +15,7 @@ from mcp.client.stdio import stdio_client
 
 from core.project_permissions import allows_navigation, session_permissions
 from tools.browser.server import browser_arguments, effective_sites
-from tools.linux_runtime import isolated_command
+from tools.linux_runtime import isolated_command, socket_directory
 
 from .xfce_browser import SOCKET_NAME
 
@@ -54,12 +54,13 @@ async def serve(home: Path, arguments: list[str]) -> None:
     browser = browser_arguments(arguments[1:])
     with (
         session_permissions(
-            browser.resource_root, browser.permission_project
+            browser.permission_root or browser.resource_root, browser.permission_project
         ) as permissions,
+        socket_directory(home) as socket_dir,
         socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener,
     ):
         origins = effective_sites(browser, permissions).allowed
-        listener.bind(str(address))
+        listener.bind(str(socket_dir / address.name))
         listener.listen(4)
         listener.setblocking(False)
         try:
