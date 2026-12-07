@@ -78,14 +78,31 @@ def stop_jobs(db: Database[Document]) -> None:
 
 
 def _invalidate(db: Database[Document]) -> None:
-    _ = db.team_requests.update_many(
-        {"status": {"$in": ["received", "waiting_worker", "waiting_master"]}},
-        {"$set": {"status": "cancelled"}},
-    )
+    pending = ["received", "waiting_worker", "waiting_master", "waiting_budget"]
+    # After admission the run owns cancellation; its original intake record is history.
+    for request in db.team_requests.aggregate([
+        {"$match": {"status": {"$in": pending}}},
+        {"$lookup": {
+            "from": "workflow_runs", "localField": "_id", "foreignField": "_id",
+            "pipeline": [{"$project": {"_id": 1}}], "as": "run",
+        }},
+        {"$match": {"run.0": {"$exists": False}}},
+        {"$project": {"_id": 1}},
+    ]):
+        _ = db.team_requests.update_one(
+            {"_id": request["_id"], "status": {"$in": pending}},
+            {"$set": {"status": "cancelled"}},
+        )
     _ = db.workflow_runs.update_many(
         {
             "queue.state": {
-                "$in": ["queued", "paused", "waiting_worker", "waiting_master"]
+                "$in": [
+                    "queued",
+                    "paused",
+                    "waiting_worker",
+                    "waiting_master",
+                    "waiting_budget",
+                ]
             }
         },
         {

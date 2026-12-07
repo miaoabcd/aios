@@ -742,7 +742,7 @@ execution:
   auto_deploy: false
 ```
 
-增加每项目/每日调用与成本预算、事件数上限，订阅模式无法精确计算费用时使用调用量等可观测限额。
+每个项目可独立设置 UTC 自然日调用上限、事件上限及磁盘字节上限。主模型和原生 Worker 共用项目调用预算，并继续遵守各自的共享配额组。MongoDB standalone 使用单条带稳定操作 ID 的记录同时提交调用数与事件数，项目和日期内的事件序号具有唯一索引。重投已登记事件复用原记录。达到上限后保留已完成阶段，原任务在额度恢复后可继续。项目卷的硬上限由 Linux 文件系统执行。管理员接口、计量口径和挂载要求见[项目资源限额](Local_Acceptance_and_Deployment.md#项目资源限额)。
 
 <a id="ref-6-8"></a>
 
@@ -1019,6 +1019,8 @@ workers:
 <a id="ref-5a-4"></a>
 
 #### 认证隔离与模型管理组件
+
+订阅模式支持 `claude_cli` 和 `codex_cli`。控制器按资料分类选择已授权的规划模型，并通过相同的网关白名单校验结构化决策。Claude CLI 提供模型用量回执。Codex CLI 通过标准输入输出的 app-server 建立临时线程，控制器核对 CLI 解析出的模型 ID、该轮的重路由通知、结束状态及用量。管理员可在控制台用公开探针验证并启用主模型和备用模型的新 ID。[配置说明](Local_Acceptance_and_Deployment.md#hermes-主模型)
 
 第 47 步的本地实现使用版本化 JSON 汇集上述配置。配置入口为 `config/team.example.json`，校验、额度和故障处理分别位于 `core/team_policy.py`、`core/agent_registry.py` 和 `core/model_manager.py`。Hermes 进程、Worker 与两个可信代理之间使用独立挂载和受限连接。运行及验收命令见[实施手册](Personal_AI_OS_Implementation_v1.4.md#local-team)。
 
@@ -1505,6 +1507,8 @@ mkdir -p -m 700 secrets
 (umask 077 && "${browser[@]}" --client claude > secrets/browser-demo.mcp.json)
 ```
 
+管理员可以在 Web 控制台的「项目权限」为每个浏览器选择已登记的本地站点，并添加多个公网 HTTPS 来源。每个外站通过独立的转发套接字连接，所属项目和站点权限共同限定持久 Profile 的复用范围。
+
 默认使用无头浏览器和一次性 Profile。`--persistent` 按项目保存登录状态，并持有独占文件锁。有头模式同时传入 `--display 10 --authority "$PWD/desktops/display-10/Xauthority"`。本地站点仅在私有网络命名空间内提供服务；`--origin https://example.org` 可指定一个经授权的 HTTPS 源，代理校验目标公网地址并连接已校验的 IP。调度器和两个 MCP 入口使用同一个 `--resource-root`，默认位于 `~/.local/state/multiagents/resources`。[本地控制器配置](Personal_AI_OS_Implementation_v1.4.md#local-controller)
 
 <a id="ref-3-4"></a>
@@ -1594,7 +1598,7 @@ AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" .venv/bin/python -B -m unittest
 
 #### Computer Use MCP
 
-Worker 可调用 screenshot、click、double_click、right_click、move_mouse、type_text、press_key、scroll、drag、get_screen_size、list_windows 和 open_application。当前开放的应用为 Mousepad，工具标识为 `editor`。服务检查桌面授权、坐标、应用窗口和动作额度。审计记录操作名、时间和结果，输入正文与截图保存在各自的任务通道中。[Worker 入口](../tools/computer_use/server.py) · [桌面动作](../tools/computer_use/desktop.py) · [授权与审计](../tools/computer_use/policy.py)
+Worker 可调用 screenshot、click、double_click、right_click、move_mouse、type_text、press_key、scroll、drag、get_screen_size、list_windows 和 open_application。项目的桌面绑定通过 `applications` 指定允许操作的应用。`editor` 对应 Mousepad，`writer` 对应 LibreOffice Writer；省略该字段时默认只有 `editor`。Writer 支持打开、编辑、保存 Word 文档，键盘和鼠标操作也识别属于 Writer 的文件对话框。服务检查桌面授权、坐标、应用窗口和动作额度。审计记录操作名、时间和结果，输入正文与截图保存在各自的任务通道中。[Worker 入口](../tools/computer_use/server.py) · [桌面动作](../tools/computer_use/desktop.py) · [授权与审计](../tools/computer_use/policy.py)
 
 <a id="ref-4-6"></a>
 
@@ -1678,7 +1682,7 @@ roles:
 
 <a id="ref-7-2"></a>
 
-#### 五种协作模式
+#### 协作模式
 
 | 模式 | 流程 | 验收 |
 |---|---|---|
@@ -1687,6 +1691,7 @@ roles:
 | Parallel | Master → 多 Worker → Aggregate | 并行且隔离，结果汇总 |
 | Debate | Codex 与 Claude 独立分析 → 交叉质疑 → Master 仲裁 | 最多三轮，保留分歧 |
 | Review & Repair | Engineer → Reviewer → 修复 → QA | 有限循环，未通过不得报告成功 |
+| Study | 研究 → 设计两个分工 → 并行执行 → 汇总报告 → 独立审核 → QA | 各阶段共用一个任务 ID。登记浏览器后可取证和复查。审核或 QA 要求修改时限轮返工 |
 
 ```mermaid
 flowchart LR
@@ -1697,7 +1702,7 @@ flowchart LR
   C -->|Issues, bounded| A
 ```
 
-本地协作入口为 `tools.team`。五种模式在 `workflows/collaboration.py` 中共用调度租约和按请求隔离的 LangGraph 检查点。`workflows/team_store.py` 管理 Git 快照、项目记忆及消息。实测用例见 `tests/team_runtime.py` 和 `tests/native_model_runtime.py`。
+本地协作入口为 `tools.team`。各模式在 `workflows/collaboration.py` 中共用调度租约和按请求隔离的 LangGraph 检查点。`workflows/team_store.py` 管理 Git 快照、项目记忆及消息。实测用例见 `tests/team_runtime.py` 和 `tests/native_model_runtime.py`。
 
 各入口沿用本地实现、审核分工。Engineer 提交补丁与测试结果，控制层验证并冻结该版本，通过任务记录中的成果引用交接。Reviewer 在只读挂载中审查这一版本，意见由 Adapter 从输出中收集。第 48 步实现五种模式、Agent 间消息、共享记忆和自动选择，并逐种验收。
 
@@ -1799,10 +1804,13 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | POST | /approvals/{id}/reject | 拒绝 |
 | GET | /events | 事件 |
 | GET | /health | 健康检查 |
-| GET | /models | 脱敏 Master/Worker profile 与健康状态 |
+| GET | /models | 规划模型配置、当前选择及健康状态。管理员还可查看各额度组的每日调用上限和当日计数 |
 | GET | /usage | 分 Master/Worker 及 quota_group 用量 |
 | POST | /plans | 提交结构化计划（Master 服务身份） |
 | POST | /admin/models/{id}/select | 管理员选择已验证 profile（如支持） |
+| PUT | /admin/models/{id}/claude-model | 管理员验证并启用 Claude CLI 主模型 ID |
+| PUT | /admin/models/{id}/codex-model | 管理员验证并启用已授权 Codex CLI 规划模型的新 ID |
+| PUT | /admin/model-groups/{group}/call-limit | 管理员设置跨项目的模型组每日调用上限。`max_calls` 必填，传整数设置上限，传 `null` 恢复不限额 |
 
 在已载入控制器私有环境的仓库根目录启动 API。
 
@@ -1851,10 +1859,11 @@ React + TypeScript + Vite + Tailwind CSS + SSE/WebSocket。
 
 | 命令 | 功能 |
 |---|---|
+| `/help`、`/start` | 在授权私聊中查看命令用法。首次使用即可查看，管理员另可看到项目权限与全局急停命令。 |
 | /new project_name | 创建项目 |
 | /projects | 项目列表 |
 | /use project_id | 切换项目 |
-| /mode single\|pipeline\|parallel\|debate | 工作模式 |
+| /mode single\|pipeline\|parallel\|debate\|review_repair\|study | 工作模式 |
 | /agent codex\|claude | 指定引擎 |
 | /agents | Agent 列表 |
 | /status | 系统状态 |
@@ -1862,6 +1871,8 @@ React + TypeScript + Vite + Tailwind CSS + SSE/WebSocket。
 | /logs task_id | 脱敏日志 |
 | /sessions | 会话 |
 | /desktop | 桌面访问说明 |
+| /permissions | 人工管理员查看当前项目的桌面应用、本地站点和 HTTPS 网站权限 |
+| `/permissions allow <资源> <值>`、`/permissions deny <资源> <值>` | 授予或收回一项权限，与 Web 共用项目配置、版本检查和会话锁 |
 | /screenshot | 授权桌面截图 |
 | /approve id | 批准具体请求 |
 | /reject id | 拒绝 |

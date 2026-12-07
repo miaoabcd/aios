@@ -8,21 +8,27 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from pymongo.database import Database
 
 from core.accounts import Accounts
+from core.agent_registry import Registry
 from core.approvals import Approval
-from core.controller_config import Config
+from core.controller_config import Config, ProjectTools
 from core.documents import Document, string_field
 from core.emergency import action_window, private_state_dir, stop_jobs
 from core.identifiers import Name
 from core.locks import locked
+from core.project_budget import ProjectBudget, ProjectLimits
+from core.project_permissions import PermissionEdit, PermissionView, project_permissions
+from core.project_workers import ProjectWorkers
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 from tools.team import Arguments, execute
 from workflows.collaboration import Collaboration
 from workflows.plans import ProjectBinding, RequestContext
 from workflows.publishing import Publishing
+
+_PROJECT_TOOLS = TypeAdapter(ProjectTools)
 
 
 class Identity(PolicyModel):
@@ -126,7 +132,7 @@ class Control:
                 "project": str(path),
                 "artifact_root": str(base / "artifacts"),
                 "project_id": name,
-                "worker_path": os.environ["PATH"],
+                "worker_path": os.environ.get("AIOS_WORKER_PATH", os.environ["PATH"]),
             }
             _ = self.db.control_projects.update_one(
                 {"_id": key},
@@ -143,7 +149,9 @@ class Control:
 
     def config(self, project: str) -> Config:
         name = safe_name(project)
-        if name in self.actor.projects and name in self.cfg.projects:
+        if name in self.cfg.projects:
+            if name not in self.actor.projects:
+                raise PermissionError("Project unavailable")
             return self.cfg
         row = self.db.control_projects.find_one(
             {"principal_id": self.actor.principal, "name": name}
@@ -151,12 +159,71 @@ class Control:
         if not row:
             raise PermissionError("Project unavailable")
         binding = ProjectBinding.model_validate_json(json.dumps(row["binding"]))
+        tools = _PROJECT_TOOLS.validate_json(json.dumps(row.get("project_tools", {})))
         return self.cfg.model_copy(
-            update={"projects": {**self.cfg.projects, name: binding}}
+            update={
+                "projects": {**self.cfg.projects, name: binding},
+                "project_tools": {**self.cfg.project_tools, name: tools},
+                "permission_scopes": {
+                    **self.cfg.permission_scopes, name: digest([self.actor.principal, name])
+                },
+            }
+        )
+
+    def workers(self, project: str, edit: ProjectWorkers | None = None) -> Document:
+        self.admin()
+        ctx = self.context(project)
+        if edit is None:
+            edit = ProjectWorkers.load(self.db, project, ctx.project)
+        else:
+            edit.save(self.db, project, ctx.project, self.policy)
+        return {
+            **edit.model_dump(),
+            "available": [
+                {
+                    "id": name,
+                    "engine": agent.engine,
+                    "roles": sorted(agent.roles),
+                    "models": sorted(agent.models),
+                }
+                for name, agent in self.policy.agents.items()
+                if agent.enabled
+            ],
+        }
+
+    def inventory(self, project: str) -> list[Document]:
+        ctx = self.context(project)
+        roster = ProjectWorkers.load(self.db, project, ctx.project)
+        return Registry(self.db, self.policy, ctx.worker_path, roster=roster).inventory(
+            "internal"
+        )
+
+    def permissions(
+        self, project: str, edit: PermissionEdit | None = None
+    ) -> PermissionView:
+        self.admin()
+        config = self.config(project)
+        return project_permissions(
+            config.resource_root, config.permission_project(project), config.gui_permissions(project), edit
         )
 
     def context(self, project: str, request: str = "control") -> RequestContext:
         return self.config(project).context(project, request)
+
+    def limits(self, project: str, policy: ProjectLimits | None = None) -> Document:
+        self.admin()
+        cfg = self.config(project)
+        ctx = cfg.context(project, "limits")
+        budget = ProjectBudget(self.db, project, ctx.project, ctx.artifact_root)
+        if policy is None:
+            return budget.status()
+        paths: list[Path] = []
+        for key, resource in cfg.project_tools.get(project, {}).items():
+            kind, _, name = key.partition(":")
+            paths.append(
+                resource.root / (name if kind == "browser" else "display-" + name)
+            )
+        return budget.configure(policy, tuple(paths))
 
     def scope(self, project: str) -> Document:
         ctx = self.context(project)
@@ -171,8 +238,10 @@ class Control:
     def submit(
         self, project: str, request: str, task: TeamRequest, *, planned: bool = False
     ) -> Document:
-        team = self.team(project, request)
         config = self.config(project)
+        team = Collaboration(
+            self.db, config.context(project, request), self.policy, config.timeout
+        )
         kind = task.task_kind()
         if not task.resources and kind in ("browser", "desktop"):
             matches = [
@@ -259,25 +328,41 @@ class Control:
     def approval(self, project: str, ref: str) -> Approval:
         kind, _, key = ref.partition(":")
         rows = self.db.platform_actions if kind == "platform" else self.db.approvals
+        ctx = self.context(project)
         row = rows.find_one(
-            {**self.scope(project), "_id": safe_name(key)}, {"request_id": 1}
+            {
+                "principal_id": ctx.principal_id,
+                "project_id": ctx.project_id,
+                "_id": safe_name(key),
+            },
+            {"request_id": 1},
         )
         if row is None:
             raise ValueError("Approval unavailable")
         return Approval(
             self.db,
-            self.context(project, string_field(row, "request_id")),
+            ctx.model_copy(
+                update={"request_id": safe_name(string_field(row, "request_id"))}
+            ),
             self.policy,
             ref,
         )
 
     def pending(self, project: str) -> list[Document]:
         items: list[Document] = []
+        ctx = self.context(project)
+        scope = {"principal_id": ctx.principal_id, "project_id": ctx.project_id}
         for rows in (self.db.approvals, self.db.platform_actions):
             for row in rows.find(
-                {**self.scope(project), "status": "WAITING_APPROVAL"}, {"reference": 1}
+                {**scope, "status": "WAITING_APPROVAL"},
+                {"reference": 1, "request_id": 1},
             ).limit(100):
-                detail = self.approval(project, string_field(row, "reference")).show()
+                request = ctx.model_copy(
+                    update={"request_id": safe_name(string_field(row, "request_id"))}
+                )
+                detail = Approval(
+                    self.db, request, self.policy, string_field(row, "reference")
+                ).show()
                 if detail["status"] == "WAITING_APPROVAL":
                     items.append(detail)
         return items
@@ -289,6 +374,7 @@ class Control:
 
     def events(self, project: str) -> list[Document]:
         items: list[Document] = []
+        scope = self.scope(project)
         for collection, fields in (
             ("executions", ["run_id", "stage", "state"]),
             (
@@ -300,7 +386,7 @@ class Control:
         ):
             for row in (
                 self.db[collection]
-                .find(self.scope(project), {k: 1 for k in fields})
+                .find(scope, {k: 1 for k in fields})
                 .sort("_id", -1)
                 .limit(100)
             ):

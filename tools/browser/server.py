@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import AsyncExitStack, ExitStack
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,12 +24,20 @@ from mcp.types import CallToolResult, Tool
 from core.documents import Document
 from core.emergency import check_running, epoch
 from core.locks import locked
+from core.project_permissions import (
+    LOCAL_SITE,
+    BrowserSites,
+    Permissions,
+    allows_navigation,
+    session_permissions,
+)
 from core.resources import default_resource_root, use_resource
+from core.team_policy import digest
 from core.tool_receipts import record
 from tools.linux_runtime import isolated_command
 from tools.orchestrator_mcp.server import serve
 
-from .inside import copy
+from .inside import PROXY_URL, copy, origin_socket
 
 ALLOWED = frozenset(
     {
@@ -44,11 +53,12 @@ ALLOWED = frozenset(
         "browser_close",
     }
 )
-FIXTURE = "http://127.0.0.1:8787"
+FIXTURE = LOCAL_SITE
 
 
 class Arguments(argparse.Namespace):
     project: str = ""
+    permission_project: str | None = None
     root: Path = Path()
     site: Path | None = None
     origin: str | None = None
@@ -64,7 +74,7 @@ class Arguments(argparse.Namespace):
 
 async def gateway(
     client: ClientSession,
-    origin: str,
+    origins: tuple[str, ...],
     validate_owner: Callable[[], None],
     audit: Path | None = None,
 ) -> None:
@@ -92,7 +102,9 @@ async def gateway(
             raise ValueError("Browser operation outside the allowed set")
         if name == "browser_navigate":
             url = arguments.get("url")
-            if not isinstance(url, str) or not url.startswith(origin + "/"):
+            if not isinstance(url, str) or not allows_navigation(url, origins):
+                if isinstance(url, str):
+                    record(audit, "browser_navigate_denied", url.encode())
                 raise ValueError("Navigation outside the configured origin")
         filename = arguments.get("filename")
         if filename is not None and (
@@ -134,6 +146,17 @@ async def upstream(
         writer.close()
 
 
+def effective_sites(args: Arguments, permissions: Permissions) -> BrowserSites:
+    sites = permissions.browsers.get("browser:" + args.project)
+    if sites is None:
+        return BrowserSites(
+            local=args.site is not None, origins=(args.origin,) if args.origin else ()
+        )
+    return BrowserSites(
+        local=sites.local and args.site is not None, origins=sites.origins
+    )
+
+
 async def run(args: Arguments) -> None:
     if (
         not re.fullmatch("[a-zA-Z0-9_-]{1,80}", args.project)
@@ -165,6 +188,12 @@ async def run(args: Arguments) -> None:
                 args.resource_root, "browser:" + args.project, args.scheduler_run
             )
         )
+        permissions = files.enter_context(
+            session_permissions(args.resource_root, args.permission_project)
+        )
+        sites = effective_sites(args, permissions)
+        if not sites.allowed:
+            raise ValueError("Browser access is disabled for this project")
         if args.persistent:
             _ = files.enter_context(locked(folder / "profile.lock", wait=False))
         session = Path(files.enter_context(tempfile.TemporaryDirectory(dir=folder)))
@@ -208,15 +237,19 @@ async def run(args: Arguments) -> None:
         if args.display is None:
             options += ["--headless"]
         if args.persistent:
-            profile = folder / "profile"
+            scope = digest([args.permission_project, sorted(sites.allowed)])
+            profile = folder / (
+                "profile-" + scope if args.permission_project else "profile"
+            )
             profile.mkdir(mode=0o700, exist_ok=True)
             command += ["--bind", str(profile), "/profile"]
             options += ["--user-data-dir", "/profile"]
         else:
             options += ["--isolated"]
         async with AsyncExitStack() as services:
-            if args.site is not None:
-                origin, destination = FIXTURE, "fixture"
+            routes: list[str] = []
+            if sites.local and args.site is not None:
+                routes.append("fixture")
                 site = args.site.resolve(strict=True)
                 if not site.is_dir() or any(
                     p.is_symlink() or not (p.is_file() or p.is_dir())
@@ -226,61 +259,49 @@ async def run(args: Arguments) -> None:
                         "Test site must contain only regular files and directories"
                     )
                 command += ["--ro-bind", str(site), "/site"]
-            else:
-                url = urlsplit(args.origin or "")
-                if (
-                    url.scheme != "https"
-                    or not url.hostname
-                    or not re.fullmatch(r"[a-zA-Z0-9.-]+", url.hostname)
-                    or url.username is not None
-                    or url.password is not None
-                    or url.path not in ("", "/")
-                    or url.query
-                    or url.fragment
-                ):
-                    raise ValueError("Use one approved HTTPS origin")
+            for index, origin in enumerate(sites.origins):
+                url = urlsplit(origin)
+                assert url.hostname is not None
                 host, port = url.hostname, url.port or 443
-                origin = f"https://{url.netloc}"
-                destination = f"{host}:{port}"
-
-                # The namespace receives only this socket; there is no general route to the host or LAN.
-                async def connect(
-                    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-                ):
-                    await upstream(host, port, reader, writer)
-
-                sock = session / "origin.sock"
-                relay = await asyncio.start_unix_server(connect, path=sock)
+                routes.append(f"{host}:{port}")
+                sock = session / f"origin-{index}.sock"
+                relay = await asyncio.start_unix_server(
+                    partial(upstream, host, port), path=sock
+                )
                 _ = await services.enter_async_context(relay)
-                command += ["--ro-bind", str(sock), "/run/origin.sock"]
+                command += ["--ro-bind", str(sock), origin_socket(index)]
+            if sites.origins:
                 options += [
                     "--proxy-server",
-                    "http://127.0.0.1:8787",
+                    PROXY_URL,
                     "--proxy-bypass",
-                    "<-loopback>",
+                    "<-loopback>;127.0.0.1:8787" if sites.local else "<-loopback>",
                 ]
             command += [
                 "--",
                 "/usr/bin/python3",
                 "-I",
                 "/opt/inside.py",
-                destination,
+                "sites",
+                *routes,
+                "--",
                 "/opt/node",
                 "/opt/mcp/cli.js",
                 "--allowed-origins",
-                origin,
+                ";".join(sites.allowed),
                 *options,
             ]
             params = StdioServerParameters(command=command[0], args=command[1:])
             streams = await services.enter_async_context(stdio_client(params))
             client = await services.enter_async_context(ClientSession(*streams))
             _ = await client.initialize()
-            await gateway(client, origin, validate_owner, args.audit_file)
+            await gateway(client, sites.allowed, validate_owner, args.audit_file)
 
 
-def main() -> None:
+def browser_arguments(argv: list[str] | None = None) -> Arguments:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--project", required=True)
+    _ = parser.add_argument("--permission-project")
     _ = parser.add_argument("--root", type=Path, required=True)
     _ = parser.add_argument("--chrome", type=Path, required=True)
     location = parser.add_mutually_exclusive_group(required=True)
@@ -299,7 +320,14 @@ def main() -> None:
         choices=["codex", "claude"],
         help="Print this worker's stdio MCP configuration",
     )
-    args = parser.parse_args(namespace=Arguments())
+    args = parser.parse_args(argv, namespace=Arguments())
+    if (args.display is None) != (args.authority is None):
+        parser.error("Provide both --display and --authority")
+    return args
+
+
+def main() -> None:
+    args = browser_arguments()
     if args.client is not None:
         params = [
             "--project",
@@ -310,6 +338,8 @@ def main() -> None:
             str(args.chrome.resolve()),
         ]
         params += ["--resource-root", str(args.resource_root.resolve())]
+        if args.permission_project:
+            params += ["--permission-project", args.permission_project]
         if args.scheduler_run:
             params += ["--scheduler-run", args.scheduler_run]
         if args.site is not None:
@@ -325,8 +355,7 @@ def main() -> None:
                 "--authority",
                 str(args.authority.resolve()),
             ]
-        elif args.display is not None or args.authority is not None:
-            parser.error("Provide both --display and --authority")
+
         executable = sys.executable
         # Running by module needs the trusted checkout, independent of a worker's task cwd.
         argv = ["-B", "-m", "tools.browser.server", *params]

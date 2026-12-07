@@ -1,22 +1,192 @@
-"""Acceptance for the installed Gemini client with a private Gemini API endpoint."""
+"""Exercise native clients and their isolated model transports."""
 
 import json
 import os
+import shutil
+import socket
+import ssl
 import subprocess
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import (
+    BaseHTTPRequestHandler,
+    SimpleHTTPRequestHandler,
+    ThreadingHTTPServer,
+)
 from pathlib import Path
+from unittest.mock import patch
 
 from typing_extensions import override
 
 from core.team_policy import Agent
-from workers.native_runtime import native_runtime
+from tools.stdio_binding import serve_local
+from workers.native_runtime import codex_permissions, native_runtime
 from workers.team_turn import run_turn
 
 
 class NativeModelTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("codex"), "Codex CLI is required")
+    def test_subscription_sandbox_keeps_login_outside_worker_commands(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            owner, work, home = root / "owner", root / "work", root / "worker"
+            for directory in (owner / ".codex", home, work):
+                directory.mkdir(parents=True)
+            login = owner / ".codex/auth.json"
+            _ = login.write_text("synthetic marker")
+            login.chmod(0o600)
+            agent = Agent(
+                engine="codex",
+                home=home,
+                model_origin="https://chatgpt.com",
+                roles=frozenset({"engineer"}),
+                max_calls=1,
+                max_concurrent=1,
+            )
+            with (
+                patch.object(Path, "home", return_value=owner),
+                native_runtime(
+                    agent, work, os.environ["PATH"], None, 15, writable=True
+                ) as (wrap, _),
+            ):
+                command = wrap(
+                    [
+                        "codex",
+                        "sandbox",
+                        "-P",
+                        "worker",
+                        *codex_permissions(True),
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        "echo ok > result && ! test -r /run/worker-cli/auth.json && ! test -r /proc/1/root/run/worker-cli/auth.json",
+                    ]
+                )
+                _ = subprocess.run(
+                    command, capture_output=True, env={}, check=True, timeout=15
+                )
+            self.assertEqual((work / "result").read_text().strip(), "ok")
+            self.assertEqual(login.read_text(), "synthetic marker")
+            placeholder = home / ".codex/auth.json"
+            self.assertFalse(placeholder.exists() and placeholder.stat().st_size)
+
+    def test_https_model_transport_allows_only_bound_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home, work, commands = root / "home", root / "work", root / "bin"
+            for path in (home, work, commands):
+                path.mkdir(mode=0o700)
+            # Exercise the worker launcher with a TLS client and no provider credentials.
+            (commands / "codex").symlink_to("/usr/bin/curl")
+            cert, key = work / "ca.pem", root / "key.pem"
+            _ = subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    str(key),
+                    "-out",
+                    str(cert),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=model.example",
+                    "-addext",
+                    "subjectAltName=DNS:model.example",
+                ],
+                capture_output=True,
+                check=True,
+            )
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert, key)
+            data = root / "provider"
+            data.mkdir()
+            _ = (data / "models").write_text("local TLS response")
+            agent = Agent(
+                engine="codex",
+                home=home,
+                roles=frozenset({"researcher"}),
+                max_concurrent=1,
+                max_calls=1,
+                model_origin="https://model.example:8443",
+            )
+            with ThreadingHTTPServer(
+                ("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(data))
+            ) as provider:
+                provider.socket = tls.wrap_socket(provider.socket, server_side=True)
+                # Substitute only the host-side DNS and dial. The namespace, proxy,
+                # socket mount, TLS handshake and hostname verification are real.
+                public_ip = "1.1.1.1"
+                with (
+                    serve_local(provider),
+                    socket.create_connection(
+                        ("127.0.0.1", provider.server_port)
+                    ) as local,
+                    patch(
+                        "workers.native_runtime.socket.getaddrinfo",
+                        return_value=[
+                            (
+                                socket.AF_INET,
+                                socket.SOCK_STREAM,
+                                0,
+                                "",
+                                (public_ip, 8443),
+                            )
+                        ],
+                    ) as resolve,
+                    patch(
+                        "workers.native_runtime.socket.create_connection",
+                        return_value=local,
+                    ) as dial,
+                    native_runtime(agent, work, str(commands), None, 10) as (
+                        wrap,
+                        _tools,
+                    ),
+                ):
+                    for origin, expected in (
+                        ("https://model.example:8443", "200"),
+                        ("https://other.example:8443", "403"),
+                        ("https://model.example:9443", "403"),
+                    ):
+                        with self.subTest(origin=origin):
+                            request = wrap(
+                                [
+                                    "codex",
+                                    "-sS",
+                                    "--max-time",
+                                    "5",
+                                    "--cacert",
+                                    "ca.pem",
+                                    "--write-out",
+                                    "%{http_connect}",
+                                    origin + "/models",
+                                ]
+                            )
+                            result = subprocess.run(
+                                request,
+                                env={},
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                timeout=10,
+                            )
+                            if expected == "200":
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                self.assertEqual(result.stdout, "local TLS response200")
+                            else:
+                                self.assertNotEqual(result.returncode, 0)
+                                self.assertEqual(result.stdout, expected, result.stderr)
+                    resolve.assert_called_once_with(
+                        "model.example", 8443, type=socket.SOCK_STREAM
+                    )
+                    dial.assert_called_once_with((public_ip, 8443), timeout=8)
+
     def test_installed_worker_versions_in_private_mount(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

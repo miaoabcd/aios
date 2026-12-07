@@ -22,6 +22,7 @@ from core.documents import Document, document, string_field
 from core.emergency import action_window, stopped
 from core.locks import ResourceBusy
 from core.model_manager import WaitingMaster
+from core.project_budget import ProjectLimitReached
 from core.resources import default_resource_root, reserve_resources
 from workers.mcp import StdioTool
 from workers.session import NativeSession
@@ -487,6 +488,7 @@ class Scheduler:
         servers: Mapping[str, StdioTool],
         team_execute: Callable[[Lease, Mapping[str, StdioTool]], str] | None,
     ) -> str:
+        changes: Document = {}
         try:
             if team_execute:
                 outcome = team_execute(lease, servers)
@@ -504,6 +506,9 @@ class Scheduler:
             if not outcome:
                 raise RecoveryError("Missing workflow outcome")
             state = "done"
+        except ProjectLimitReached as exc:
+            outcome = state = "waiting_budget"
+            changes["queue.limit"] = exc.resource
         except WaitingMaster:
             outcome = state = "waiting_master"
         except WorkerBlocked:
@@ -525,7 +530,7 @@ class Scheduler:
             if held.matched_count:
                 return "needs_reconciliation"
             raise
-        changes: Document = {"queue.state": state, "queue.outcome": outcome}
+        changes.update({"queue.state": state, "queue.outcome": outcome})
         condition = lease.run_filter()
         if team_execute is not None:
             condition["decision"] = {"$ne": "cancel_requested"}
@@ -630,10 +635,19 @@ class Scheduler:
             {
                 **base,
                 "queue.state": {
-                    "$in": ["paused", "queued", "waiting_master", "waiting_worker"]
+                    "$in": [
+                        "paused",
+                        "queued",
+                        "waiting_master",
+                        "waiting_worker",
+                        "waiting_budget",
+                    ]
                 },
             },
-            {"$set": {"queue.pause": False, "queue.state": "queued"}},
+            {
+                "$set": {"queue.pause": False, "queue.state": "queued"},
+                "$unset": {"queue.limit": "", "queue.outcome": ""},
+            },
         ).matched_count:
             return "queued"
         record = self.jobs.find_one(base)

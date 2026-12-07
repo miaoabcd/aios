@@ -27,7 +27,9 @@ from pymongo.errors import OperationFailure
 from core.control import private_file
 from core.documents import Document, load_document, string_field
 from core.locks import locked
+from core.resources import private_resource_dir
 from tools.services import ROOT, render
+from workers.native_runtime import SUBSCRIPTION_ORIGINS
 
 DATABASE = "personal_ai_os"
 
@@ -113,6 +115,8 @@ def prepare(root: Path) -> Path:
             entry = load_document(json.dumps(agents[name]))
             entry["home"] = str(home / name)
             entry["enabled"] = False
+            if name in SUBSCRIPTION_ORIGINS:
+                entry["model_origin"] = SUBSCRIPTION_ORIGINS[name]
             agents[name] = entry
         create_file(
             policy_path,
@@ -141,6 +145,7 @@ def prepare(root: Path) -> Path:
                 indent=2,
             ),
         )
+        permissions = private_resource_dir(data / "resources", "permissions")
         create_file(
             secrets_dir / "backup-files.json",
             json.dumps(
@@ -150,6 +155,7 @@ def prepare(root: Path) -> Path:
                     "artifacts": str(artifacts),
                     "projects": str(project),
                     "managed_projects": str(data / "state/projects"),
+                    "gui_permissions": str(permissions),
                     "skills": str(ROOT / "skills"),
                 },
                 indent=2,
@@ -167,6 +173,9 @@ def prepare(root: Path) -> Path:
             "AIOS_BACKUP_ROOT": str(root / "backups"),
             "AIOS_LOCAL_ROOT": str(root),
             "AIOS_API_PORT": "8080",
+            "AIOS_BROWSER_PATH": tools_path,
+            "AIOS_WORKER_PATH": tools_path,
+            **{"AIOS_" + engine.upper() + "_MODEL_ORIGIN": origin for engine, origin in SUBSCRIPTION_ORIGINS.items()},
         }
         chrome = (
             Path.home()

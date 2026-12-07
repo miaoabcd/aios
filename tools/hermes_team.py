@@ -20,8 +20,11 @@ import yaml
 from typing_extensions import override
 
 from core.documents import Document, document, load_document, string_field
+from core.emergency import state_dir
 from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
 from core.model_manager import WaitingMaster
+from core.native_login import login_path
+from core.project_budget import ProjectLimitReached
 from core.team_policy import PolicyModel, Proposal, TeamRequest
 from tools.linux_runtime import isolated_command
 from tools.team_gateway import TEAM_TOOLS
@@ -108,9 +111,13 @@ def plan_with_hermes(
                 reason = "stop"
                 if (
                     team.db.workflow_runs.find_one(team.scope)
-                    or team.status().get("status") == "waiting_worker"
+                    or (
+                        PREFIX + "submit_plan" in calls
+                        and team.status().get("status") == "waiting_worker"
+                    )
                 ):
                     message["content"] = "Plan recorded."
+                    calls.append("stop")
                 else:
                     history = query.get("messages")
                     if not isinstance(history, list):
@@ -146,7 +153,7 @@ def plan_with_hermes(
                         }
                     ]
                     reason = "tool_calls"
-                calls.append(reason)
+                    calls.append(choice.name)
                 self.send_response(200)
                 frame: Document = {
                     "id": "chatcmpl-" + uuid4().hex,
@@ -182,6 +189,10 @@ def plan_with_hermes(
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     _ = self.wfile.write(raw)
+            except ProjectLimitReached as exc:
+                _ = team.waiting("waiting_budget", limit=exc.resource)
+                faults.append("PROJECT_LIMIT")
+                self.send_error(429, "Project budget exhausted")
             except (ValueError, KeyError, TypeError, WaitingMaster) as exc:
                 faults.append(str(exc))
                 self.send_error(400, "Controller refused the planning call")
@@ -223,6 +234,11 @@ def plan_with_hermes(
                         "AIOS_MONGO_URI": os.environ["AIOS_MONGO_URI"],
                         "PATH": os.environ["PATH"],
                         "HOME": str(private),
+                        "AIOS_STATE_DIR": str(state_dir()),
+                        "AIOS_WORKER_PATH": os.environ.get("AIOS_WORKER_PATH", os.environ["PATH"]),
+                        "AIOS_BROWSER_PATH": os.environ.get("AIOS_BROWSER_PATH", os.environ["PATH"]),
+                        "CODEX_HOME": str(login_path("codex").parent),
+                        "CLAUDE_CONFIG_DIR": str(login_path("claude").parent),
                     },
                     timeout=100,
                     check=False,
@@ -320,8 +336,11 @@ def plan_with_hermes(
                 )
                 if faults or not team.db.workflow_runs.find_one(team.scope):
                     # Never publish unverified Hermes stdout.
-                    if team.status().get("status") == "waiting_worker":
-                        return team.status()
+                    status = team.status()
+                    if status["status"] == "waiting_budget" and "PROJECT_LIMIT" in faults:
+                        return status
+                    if PREFIX + "submit_plan" in calls and status["status"] in ("waiting_worker", "waiting_budget"):
+                        return status
                     if faults and faults[0] == "WAITING_MASTER":
                         return team.waiting("waiting_master")
                     raise ValueError(

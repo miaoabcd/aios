@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.identifiers import Name, Objective
 
-Mode = Literal["single", "pipeline", "parallel", "debate", "review_repair"]
+Mode = Literal["single", "pipeline", "parallel", "debate", "review_repair", "study"]
 Role = Literal[
     "pm", "architect", "engineer", "reviewer", "qa", "researcher", "operator"
 ]
@@ -102,21 +102,62 @@ class Agent(PolicyModel):
         return self
 
 
+DailyModelCalls = Annotated[int, Field(ge=0, le=1_000_000)]
+
+
+class ModelCallLimit(PolicyModel):
+    max_calls: Annotated[DailyModelCalls, Field(strict=True)] | None
+
+
 class Profile(PolicyModel):
     provider: Name
     model: Name
-    auth: Literal["api_key", "oauth", "local"]
-    endpoint: str
+    auth: Literal["api_key", "oauth", "local", "claude_cli", "codex_cli"]
+    endpoint: str | None = None
+    claude_executable: Path | None = None
+    codex_executable: Path | None = None
     credential_file: Path | None = None
     quota_group: Name
     classes: frozenset[DataClass] = frozenset({"public"})
-    max_calls: int = Field(50, ge=1, le=1000000)
+    max_calls: DailyModelCalls | None = None
     token_budget: int | None = Field(None, gt=0)
     max_seconds: int = Field(20, ge=1, le=120)
     enabled: bool = True
 
     @model_validator(mode="after")
     def secure_endpoint(self):
+        if self.auth == "codex_cli":
+            if self.codex_executable is None or not self.codex_executable.is_absolute():
+                raise ValueError("Configure the installed native Codex CLI binary")
+            if any(
+                value is not None
+                for value in (
+                    self.endpoint,
+                    self.credential_file,
+                    self.claude_executable,
+                )
+            ):
+                raise ValueError("Codex CLI manages its own provider and login")
+            return self
+        if self.codex_executable is not None:
+            raise ValueError("Only Codex CLI profiles take a Codex executable")
+        if self.auth == "claude_cli":
+            if (
+                self.claude_executable is None
+                or not self.claude_executable.is_absolute()
+            ):
+                raise ValueError(
+                    "Configure the absolute path to the installed Claude CLI"
+                )
+            if self.endpoint is not None or self.credential_file is not None:
+                raise ValueError(
+                    "Claude CLI manages its own provider endpoint and login"
+                )
+            if not self.model.startswith("claude-"):
+                raise ValueError("Use a full Claude model ID")
+            return self
+        if self.claude_executable is not None or not self.endpoint:
+            raise ValueError("Configure a chat endpoint for this profile")
         url = urlsplit(self.endpoint)
         if (
             (
@@ -166,8 +207,8 @@ class Management(PolicyModel):
             if i != j
         ) or any(not a.home.is_absolute() for a in self.agents.values()):
             raise ValueError("Each worker needs a distinct absolute HOME")
-        groups: dict[str, tuple[int, int | None]] = {}
-        owners: dict[Path, tuple[str, str]] = {}
+        groups: dict[str, tuple[int | None, int | None]] = {}
+        owners: dict[Path, tuple[str, str | None]] = {}
         for p in self.profiles.values():
             if p.credential_file and owners.setdefault(
                 p.credential_file.resolve(), (p.provider, p.endpoint)
@@ -201,7 +242,17 @@ class Management(PolicyModel):
             for name, agent in self.agents.items()
         }
         profiles = {
-            name: {**p.model_dump(mode="json"), "classes": sorted(p.classes)}
+            name: {
+                **p.model_dump(
+                    mode="json",
+                    exclude={
+                        key
+                        for key in ("claude_executable", "codex_executable")
+                        if getattr(p, key) is None
+                    },
+                ),
+                "classes": sorted(p.classes),
+            }
             for name, p in self.profiles.items()
         }
         return digest(
@@ -245,6 +296,8 @@ class TeamRequest(PolicyModel):
     def task_kind(self) -> Kind:
         if self.kind is not None:
             return self.kind
+        if self.resources and self.mode != "study" and not self.requests_study():
+            return "browser" if self.resources[0].startswith("browser:") else "desktop"
         patterns: tuple[tuple[Kind, str], ...] = (
             ("audit", r"安全审[核计查]|security (?:audit|review)"),
             ("bug", r"修复|修bug|修错|\b(?:bug|debug|regression)\b|\bfix\b"),
@@ -263,11 +316,38 @@ class TeamRequest(PolicyModel):
                 return kind
         return "question"
 
+    def requests_study(self) -> bool:
+        return bool(
+            re.search(
+                r"(?:比较|对比|研究|调研|compare|research).*(?:采购建议|生成.{0,8}报告|recommendation|reviewed report|并行实现|并行开发|parallel implementation|回测|backtest)",
+                self.objective,
+                re.IGNORECASE | re.DOTALL,
+            )
+        )
+
+    def study_role(self) -> Literal["researcher", "engineer"]:
+        if self.task_kind() in ("small_change", "development", "bug") or (
+            self.kind is None
+            and re.search(
+                r"并行实现|并行开发|parallel implementation|回测|backtest",
+                self.objective,
+                re.IGNORECASE,
+            )
+        ):
+            return "engineer"
+        return "researcher"
+
     def planned(self, proposal: Proposal) -> "TeamRequest":
+        mode = self.mode or ("study" if self.requests_study() else proposal.mode)
+        kind = self.kind or proposal.kind
+        if self.kind is None and self.resources and mode != "study":
+            kind = self.task_kind()
+        if mode == "study" and self.kind is None and self.study_role() == "engineer":
+            kind = "development"
         return self.model_copy(
             update={
-                "kind": self.kind or proposal.kind,
-                "mode": self.mode or proposal.mode,
+                "kind": kind,
+                "mode": mode,
                 "assignments": {**proposal.assignments, **self.assignments},
             }
         )

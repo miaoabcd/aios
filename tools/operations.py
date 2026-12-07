@@ -85,6 +85,7 @@ def backup(uri: str, dest: Path, files: dict[str, Path]) -> None:
                         "skills",
                         "sessions",
                         "managed_projects",
+                        "gui_permissions",
                         "projects",
                     }
                     or not source.is_absolute()

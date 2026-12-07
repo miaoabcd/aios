@@ -1,5 +1,6 @@
 """Versioned project notes, durable message delivery and private Git snapshots."""
 
+import hashlib
 import subprocess
 import tempfile
 from pathlib import Path
@@ -9,6 +10,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document
+from core.project_budget import ProjectBudget
 from core.team_policy import digest
 from workflows.pipeline import read_regular_file
 from workflows.plans import RequestContext
@@ -39,6 +41,7 @@ class ProjectStore:
     def __init__(self, db: Database[Document], ctx: RequestContext):
         self.db: Database[Document] = db
         self.ctx: RequestContext = ctx
+        self.budget: ProjectBudget = ProjectBudget(db, ctx.project_id, ctx.project, ctx.artifact_root)
         self.scope: Document = {
             "principal_id": ctx.principal_id,
             "project_id": ctx.project_id,
@@ -73,6 +76,7 @@ class ProjectStore:
             "sections": {**document(prev["sections"]), section: body},
         }
         try:
+            self.budget.reserve("memory/" + digest([self.scope, expected + 1]))
             _ = self.db.project_memory.insert_one(entry)
         except DuplicateKeyError:
             raise ValueError("Project memory version changed") from None
@@ -95,6 +99,7 @@ class ProjectStore:
                     raise
 
     def export(self, root: Path, version: int | None = None) -> Path:
+        self.budget.check_disk()
         snapshot = self.memory(version)
         target = root / "memory" / digest(self.scope) / str(snapshot["version"])
         target.mkdir(parents=True, exist_ok=True)
@@ -138,6 +143,7 @@ class ProjectStore:
             "requires_response": kind
             in ("question", "revision_request", "task_assignment"),
         }
+        self.budget.reserve("message/" + message)
         _ = self.db.agent_messages.update_one(
             {"_id": message, **row}, {"$setOnInsert": {"consumed": False}}, upsert=True
         )
@@ -172,7 +178,7 @@ class Workspaces:
         self.root: Path = root
         self.seed: Path = root / "baseline"
 
-    def git(self, cwd: Path, *args: str) -> bytes:
+    def git(self, cwd: Path, *args: str, index: Path | None = None) -> bytes:
         return subprocess.run(
             [
                 "/usr/bin/git",
@@ -191,6 +197,7 @@ class Workspaces:
                 "PATH": "/usr/bin:/bin",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_TERMINAL_PROMPT": "0",
+                **({"GIT_INDEX_FILE": str(index)} if index else {}),
             },
             check=True,
             capture_output=True,
@@ -210,7 +217,11 @@ class Workspaces:
                     raise ValueError("Reserved workspace path")
                 dest = seed / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                _ = dest.write_bytes(read_regular_file(ctx.project.resolve(), name))
+                data = read_regular_file(ctx.project.resolve(), name)
+                expected = ctx.cargo_inputs.get(str(name))
+                if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+                    raise ValueError(f"Cargo verification input changed: {name}")
+                _ = dest.write_bytes(data)
             _ = self.git(seed, "add", "--all")
             _ = self.git(
                 seed, "commit", "--allow-empty", "-qm", "Authorized project snapshot"
@@ -255,6 +266,44 @@ class Workspaces:
             str(name): self.git(self.seed, "show", rev + ":" + str(name)).decode()
             for name in ctx.files()
         }
+
+    def combine(self, stage: str, base: str, first: str, second: str) -> str:
+        if first == base:
+            return second
+        if second == base:
+            return first
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            index = Path(tmp) / "index"
+            _ = self.git(
+                self.seed, "read-tree", "-i", "-m", base, first, second, index=index
+            )
+            tree = self.git(self.seed, "write-tree", index=index).decode().strip()
+        ref = "refs/heads/" + stage
+        saved = (
+            self.git(self.seed, "for-each-ref", "--format=%(objectname)", ref)
+            .decode()
+            .strip()
+        )
+        if saved:
+            if (
+                self.git(self.seed, "show", "-s", "--format=%T %P", saved)
+                .decode()
+                .strip()
+                != f"{tree} {first} {second}"
+            ):
+                raise ValueError(
+                    "Integrated revision differs from the admitted branches"
+                )
+            return saved
+        revision = (
+            self.git(
+                self.seed, "commit-tree", tree, "-p", first, "-p", second, "-m", stage
+            )
+            .decode()
+            .strip()
+        )
+        _ = self.git(self.seed, "update-ref", ref, revision, "")
+        return revision
 
     def integration_tree(self, rev: str) -> Path:
         tree = self.root / ("verified-" + rev)

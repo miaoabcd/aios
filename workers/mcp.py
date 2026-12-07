@@ -30,6 +30,9 @@ def cli_tool_args(engine: str, servers: Mapping[str, StdioTool] | None) -> list[
         prefix = "mcp_servers." + key
         fields: dict[str, object] = {"command": server.command, "args": server.args}
         fields.update({"env." + name: value for name, value in server.env.items()})
+        if key.startswith("browser-"):
+            # The assigned project's broker validates the destination on every navigation.
+            fields["tools.browser_navigate.approval_mode"] = "approve"
         for field, value in fields.items():
             options += [
                 "-c",

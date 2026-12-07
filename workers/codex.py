@@ -94,12 +94,12 @@ def run_codex(
 
 def run_codex_review(
     materials: str, log_root: Path, *, worker_home: Path, worker_path: str, timeout: float = 1800,
-    session: NativeSession | None = None,
+    session: NativeSession | None = None, model: str | None = None,
 ) -> WorkerReply:
     """Review the evidence from stdin in a fresh directory with a read-only sandbox."""
     with turn_workspace(session) as directory:
         capture = run_codex(review_prompt(materials), Path(directory), log_root, worker_home=worker_home,
-                            worker_path=worker_path, timeout=timeout, read_only=True, session=session)
+                            worker_path=worker_path, timeout=timeout, read_only=True, session=session, model=model)
     turn = capture.parse_turn()
     output = CommandOutput(capture.returncode, capture.stdout_path, capture.stderr_path)
     return WorkerReply(output, "review_received" if turn.status == "completed" else turn.status,

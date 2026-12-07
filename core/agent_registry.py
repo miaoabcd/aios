@@ -16,10 +16,16 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document, load_document
+from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.project_workers import ProjectWorkers
 from core.team_policy import Agent, DataClass, Management, Role, digest
 from core.tool_receipts import audited, observations
 from workers.mcp import StdioTool
-from workers.native_runtime import native_runtime
+from workers.native_runtime import (
+    native_runtime,
+    subscription_available,
+    subscription_worker,
+)
 from workers.team_turn import run_turn
 
 # Tiny, verifiable role exercises use synthetic data and have no side effects.
@@ -60,13 +66,33 @@ class WorkerBlocked(ValueError):
 
 
 class Registry:
-    def __init__(self, db: Database[Document], policy: Management, worker_path: str):
+    def __init__(
+        self,
+        db: Database[Document],
+        policy: Management,
+        worker_path: str,
+        budget: ProjectBudget | None = None,
+        roster: ProjectWorkers | None = None,
+    ):
+        self.roster: ProjectWorkers = roster or ProjectWorkers(workers=None)
         self.db: Database[Document] = db
         self.policy: Management = policy
         self.path: str = worker_path
+        self.budget: ProjectBudget | None = budget
+
+    def agent(self, name: str) -> Agent:
+        agent = self.policy.agents[name]
+        model = self.roster.model_for(name)
+        return (
+            agent.model_copy(update={"models": agent.models | {model}})
+            if model
+            else agent
+        )
 
     def key(self, name: str) -> str:
-        return digest([self.policy.fingerprint(), name])
+        model = self.roster.model_for(name)
+        parts = [self.policy.fingerprint(), name]
+        return digest([*parts, model] if model else parts)
 
     def probe(
         self,
@@ -76,10 +102,19 @@ class Registry:
         resource: str | None = None,
         tool: StdioTool | None = None,
         expected: str | None = None,
+        *,
+        url: str | None = None,
+        timeout: float = 120,
     ) -> Document:
         agent = self.policy.agents[name]
-        if role not in agent.roles or not agent.enabled:
+        if (
+            not self.roster.includes(name)
+            or not self.roster.allows_model(name, agent)
+            or role not in agent.roles
+            or not agent.enabled
+        ):
             raise WorkerBlocked("Role disabled")
+        agent = self.agent(name)
         if role == "operator" and (
             not resource or not tool or not expected or agent.engine == "gemini"
         ):
@@ -121,15 +156,21 @@ class Registry:
                         if resource.startswith("browser:")
                         else "Inspect the granted desktop screenshot and read its verification string."
                     )
-                    if "--site" in tool.args:
+                    if resource.startswith("browser:") and url:
+                        instruction = f"Navigate to {url}, take a browser snapshot, and read its exact page title."
+                    elif "--site" in tool.args:
                         instruction += " Test URL: http://127.0.0.1:8787/"
+                    elif resource.startswith("browser:") and "--origin" in tool.args:
+                        origin = tool.args[tool.args.index("--origin") + 1]
+                        instruction = f"Navigate to {origin}/, take a browser snapshot, and read its exact page title."
                     reply = run_turn(
                         agent,
                         instruction + " Return only the observed string.",
                         Path(wd),
                         logs,
                         self.path,
-                        30,
+                        timeout,
+                        model=self.roster.model_for(name),
                         tools={
                             resource.replace(":", "-"): audited(
                                 tool, logs / (nonce + ".jsonl")
@@ -139,7 +180,15 @@ class Registry:
                     _ = observations(logs / (nonce + ".jsonl"), resource)
                     nonce = expected
                 else:
-                    reply = run_turn(agent, prompt, Path(wd), logs, self.path, 30)
+                    reply = run_turn(
+                        agent,
+                        prompt,
+                        Path(wd),
+                        logs,
+                        self.path,
+                        30,
+                        self.roster.model_for(name),
+                    )
                 if reply.status in ("completed", "review_received") and reply.text:
                     if role == "operator":
                         valid = reply.text.strip() == nonce
@@ -182,13 +231,19 @@ class Registry:
     ) -> bool:
         agent = self.policy.agents.get(name)
         if (
-            not agent
+            not self.roster.includes(name)
+            or not agent
             or not agent.enabled
             or role not in agent.roles
             or data not in agent.data_classes
-            or (model and model not in agent.models)
+            or not self.roster.allows_model(name, agent, model)
         ):
             return False
+        if role != "operator" and subscription_worker(agent):
+            return subscription_available(agent, self.path)
+        return self.verified(name, role)
+
+    def verified(self, name: str, role: Role) -> bool:
         return (
             self.db.agents.find_one(
                 {
@@ -240,33 +295,57 @@ class Registry:
         )
 
     def inventory(self, data: DataClass) -> list[Document]:
+        now = time.time()
+
+        def fresh(value: object) -> bool:
+            row = document(value)
+            return row.get("state") == "ready" and float(str(row.get("expires", 0))) > now
+
         result: list[Document] = []
         for name, agent in self.policy.agents.items():
-            if not agent.enabled or data not in agent.data_classes:
+            if (
+                not self.roster.includes(name)
+                or not agent.enabled
+                or data not in agent.data_classes
+            ):
                 continue
-            verified: list[Role] = [
-                r for r in sorted(agent.roles) if self.eligible(name, r, data)
-            ]
+            local_text = subscription_worker(agent) and subscription_available(
+                agent, self.path
+            )
             slots, remaining = self.available(agent)
             evidence = (
-                self.db.agents.find_one({"_id": self.key(name)}, {"resources": 1}) or {}
+                self.db.agents.find_one(
+                    {"_id": self.key(name)}, {"resources": 1, "probes": 1}
+                )
+                or {}
+            )
+            probes = document(evidence.get("probes", {}))
+            verified: list[Role] = [
+                role for role in sorted(agent.roles) if fresh(probes.get(role, {}))
+            ]
+            roles = sorted(
+                role
+                for role in agent.roles
+                if self.roster.allows_model(name, agent)
+                and (
+                    local_text
+                    if subscription_worker(agent) and role != "operator"
+                    else role in verified
+                )
             )
             observed = {
                 str(v["capability"])
-                for v in (
-                    document(x)
-                    for x in document(evidence.get("resources", {})).values()
-                )
-                if v.get("state") == "ready"
-                and float(str(v["expires"])) > time.time()
-                and "capability" in v
+                for item in document(evidence.get("resources", {})).values()
+                if fresh(item) and "capability" in (v := document(item))
             }
             result.append(
                 {
                     "agent_id": name,
                     "engine": agent.engine,
+                    "model": self.roster.model_for(name),
                     "roles": sorted(agent.roles),
                     "verified_roles": verified,
+                    "eligible_roles": roles,
                     "capabilities": sorted(
                         {c for r in agent.roles for c in CAPABILITIES[r]}
                     ),
@@ -279,7 +358,7 @@ class Registry:
                         }
                         | (observed if "operator" in verified else set())
                     ),
-                    "health": "ready" if verified else "unknown",
+                    "health": "ready" if roles else "unknown",
                     "available_slots": slots,
                     "quota_status": "available" if remaining else "exhausted",
                     "remaining_calls": remaining,
@@ -291,16 +370,24 @@ class Registry:
 
     @contextmanager
     def allocate(
-        self, name: str, role: Role, data: DataClass, model: str | None = None
+        self,
+        name: str,
+        role: Role,
+        data: DataClass,
+        model: str | None = None,
+        *,
+        operation: str | None = None,
     ) -> Generator[Agent, None, None]:
         if not self.eligible(name, role, data, model):
             raise WorkerBlocked(f"Worker unavailable for {role}: {name}")
-        agent = self.policy.agents[name]
-        with self.permit(agent):
+        agent = self.agent(name)
+        with self.permit(agent, operation=operation):
             yield agent
 
     @contextmanager
-    def permit(self, agent: Agent) -> Generator[None, None, None]:
+    def permit(
+        self, agent: Agent, *, operation: str | None = None
+    ) -> Generator[None, None, None]:
         # Shared across projects, policy revisions and aliases of this native worker HOME.
         key = digest([agent.engine, str(agent.home.resolve())])
         permit = uuid4().hex
@@ -332,6 +419,12 @@ class Registry:
         if not hold.matched_count:
             raise WorkerBlocked("Worker capacity or daily quota exhausted")
         try:
+            if self.budget is not None:
+                try:
+                    self.budget.reserve(operation or ("probe/" + permit), call=True)
+                except ProjectLimitReached:
+                    _ = col.update_one({"_id": key}, {"$inc": {counter: -1}})
+                    raise
             yield
         finally:
             _ = col.update_one({"_id": key}, {"$pull": {"active": {"id": permit}}})

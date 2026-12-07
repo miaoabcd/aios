@@ -1,15 +1,19 @@
 """Bounded X11 actions for an already isolated, controller-owned desktop."""
 
+import os
 import re
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
+from itertools import pairwise
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.documents import Document
+from core.resources import DEFAULT_DESKTOP_APPS, DesktopApp
 from tools.linux_runtime import isolated_command
 
 from .policy import Policy
@@ -49,6 +53,11 @@ class Key(Empty):
         "ctrl+a",
         "ctrl+c",
         "ctrl+v",
+        "ctrl+o",
+        "ctrl+l",
+        "ctrl+s",
+        "ctrl+shift+s",
+        "ctrl+q",
     ]
 
 
@@ -58,7 +67,7 @@ class Scroll(Empty):
 
 
 class Application(Empty):
-    application: Literal["editor"]
+    application: DesktopApp
 
 
 TOOLS: dict[str, type[Empty]] = {
@@ -78,8 +87,11 @@ TOOLS: dict[str, type[Empty]] = {
 
 
 class Desktop:
-    def __init__(self, policy: Policy):
+    def __init__(
+        self, policy: Policy, applications: frozenset[DesktopApp] = DEFAULT_DESKTOP_APPS
+    ):
         self.policy: Policy = policy
+        self.applications: frozenset[DesktopApp] = applications
         home = policy.directory / "home"
         self.env: dict[str, str] = {
             "HOME": str(home),
@@ -110,11 +122,13 @@ class Desktop:
             ) from None
 
     def sandbox(self) -> list[str]:
-        return isolated_command(
+        command = isolated_command(
             Path(self.env["HOME"]),
             display=self.policy.display,
             authority=Path(self.env["XAUTHORITY"]),
         )
+        # Ubuntu links Writer's document filters from /usr into /etc/libreoffice.
+        return [*command, "--ro-bind-try", "/etc/libreoffice", "/etc/libreoffice"]
 
     def size(self) -> tuple[int, int]:
         width, height = map(int, self.command("xdotool", "getdisplaygeometry").split())
@@ -124,15 +138,132 @@ class Desktop:
             raise ValueError("Unsupported screen dimensions")
         return width, height
 
-    def windows(self) -> dict[int, str]:
+    def windows(self, application: DesktopApp | None = None) -> dict[int, str]:
         windows: dict[int, str] = {}
-        for row in (
-            self.command("wmctrl", "-lx").decode("utf-8", "replace").splitlines()
-        ):
+        allowed = (
+            self.applications
+            if application is None
+            else self.applications.intersection({application})
+        )
+        writer_windows: set[int] = set()
+        dialogs: dict[int, tuple[int, str]] = {}
+        try:
+            listing = self.command("wmctrl", "-lx")
+        except RuntimeError:
+            # A file dialog can close while wmctrl is still querying its properties.
+            time.sleep(0.05)
+            listing = self.command("wmctrl", "-lx")
+        for row in listing.decode("utf-8", "replace").splitlines():
             fields = row.split(None, 4)
-            if len(fields) >= 4 and fields[2].lower().split(".")[-1] == "mousepad":
-                windows[int(fields[0], 16)] = fields[4][:160] if len(fields) > 4 else ""
+            if len(fields) < 4:
+                continue
+            wid = int(fields[0], 16)
+            title = fields[4][:160] if len(fields) > 4 else ""
+            app_class = fields[2].lower()
+            if "editor" in allowed and app_class.split(".")[-1] == "mousepad":
+                windows[wid] = title
+            elif "writer" in allowed and app_class == "libreoffice.libreoffice-writer":
+                writer_windows.add(wid)
+                windows[wid] = title
+            elif "writer" in allowed and app_class == "soffice.soffice":
+                try:
+                    props = self.command(
+                        "xprop",
+                        "-id",
+                        fields[0],
+                        "WM_TRANSIENT_FOR",
+                        "_NET_WM_WINDOW_TYPE",
+                    )
+                except RuntimeError:
+                    continue  # A transient window can disappear during enumeration.
+                parent = re.search(
+                    rb"WM_TRANSIENT_FOR\(WINDOW\): window id # (0x[0-9a-fA-F]+)", props
+                )
+                if parent and b"_NET_WM_WINDOW_TYPE_DIALOG" in props:
+                    dialogs[wid] = (int(parent[1], 16), title)
+        # LibreOffice shares a dialog class across components. Follow ownership back to Writer.
+        for wid, (parent, title) in dialogs.items():
+            visited = {wid}
+            while parent in dialogs and parent not in visited:
+                visited.add(parent)
+                parent = dialogs[parent][0]
+            if parent in writer_windows:
+                windows[wid] = title
         return windows
+
+    def _launch_command(
+        self, application: DesktopApp, resources: ExitStack
+    ) -> list[str]:
+        sandbox = self.sandbox()
+        if application == "editor":
+            return [*sandbox, "--", "/usr/bin/mousepad", "--disable-server"]
+
+        # Pin the private X server until Writer is ready. Only the controller holds this fd.
+        pid = int(Path(f"/tmp/.X{self.policy.display}-lock").read_text())
+        proc_fd = os.open(f"/proc/{pid}", os.O_DIRECTORY | os.O_NOFOLLOW)
+        _ = resources.callback(os.close, proc_fd)
+        proc = Path(f"/proc/{os.getpid()}/fd/{proc_fd}")
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        interfaces = {
+            row.split(":")[0].strip()
+            for row in (proc / "net/dev").read_text().splitlines()[2:]
+        }
+        if (
+            proc.stat().st_uid != os.getuid()
+            or (proc / "exe").resolve() != Path("/usr/bin/Xvfb").resolve()
+            or argv[1:2] != [self.env["DISPLAY"].encode()]
+            or (b"-auth", os.fsencode(self.env["XAUTHORITY"])) not in pairwise(argv)
+            or (proc / "ns/net").stat().st_ino
+            == Path("/proc/self/ns/net").stat().st_ino
+            or interfaces != {"lo"}
+        ):
+            raise ValueError("Writer requires the configured private Xvfb desktop")
+        return [
+            "/usr/bin/nsenter",
+            f"--user={proc}/ns/user",
+            f"--net={proc}/ns/net",
+            "--preserve-credentials",
+            "--",
+            *sandbox,
+            "--share-net",
+            "--",
+            "dbus-run-session",
+            "--",
+            "/usr/bin/libreoffice",
+            "-env:UserInstallation=file:///tmp/worker-writer",
+            "--norestore",
+            "--writer",
+        ]
+
+    def _open_application(self, application: DesktopApp) -> None:
+        if application not in self.applications:
+            raise ValueError("Application is not enabled for this desktop binding")
+        with ExitStack() as resources:
+            windows = self.windows(application)
+            if windows:
+                _ = self.command("wmctrl", "-ia", hex(next(iter(windows))))
+            else:
+                self.apps = [app for app in self.apps if app.poll() is None]
+                self.apps.append(
+                    subprocess.Popen(
+                        self._launch_command(application, resources),
+                        cwd=self.env["HOME"],
+                        env=self.env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                windows = self.windows(application)
+                if (
+                    windows
+                    and int(self.command("xdotool", "getactivewindow")) in windows
+                ):
+                    return
+                time.sleep(0.05)
+            raise RuntimeError("Requested application did not gain focus")
 
     def active(self) -> int:
         active = int(self.command("xdotool", "getactivewindow"))
@@ -227,30 +358,7 @@ class Desktop:
         if name == "list_windows":
             return "\n".join(f"{key} {title}" for key, title in self.windows().items())
         if isinstance(args, Application):
-            self.apps = [app for app in self.apps if app.poll() is None]
-            windows = self.windows()
-            if windows:
-                _ = self.command("wmctrl", "-ia", hex(next(iter(windows))))
-            elif not self.apps:
-                self.apps.append(
-                    subprocess.Popen(
-                        [
-                            *self.sandbox(),
-                            "--",
-                            "/usr/bin/mousepad",
-                            "--disable-server",
-                        ],
-                        cwd=self.env["HOME"],
-                        env=self.env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                )
-            deadline = time.monotonic() + 5
-            while not self.windows() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            _ = self.active()
+            self._open_application(args.application)
         elif isinstance(args, Drag):
             destination = self.point(args.to_x, args.to_y)
             if self.point(args.x, args.y) != destination:
@@ -282,7 +390,15 @@ class Desktop:
                 raise ValueError("Unsupported control character")
             self.paste(args.text)
         elif isinstance(args, Key):
-            _ = self.active()
+            active = self.active()
+            if args.key in (
+                "ctrl+o",
+                "ctrl+l",
+                "ctrl+s",
+                "ctrl+shift+s",
+                "ctrl+q",
+            ) and active not in self.windows("writer"):
+                raise ValueError("Document shortcuts require an enabled Writer window")
             _ = self.command("xdotool", "key", "--clearmodifiers", args.key)
         elif isinstance(args, Scroll):
             pos = (

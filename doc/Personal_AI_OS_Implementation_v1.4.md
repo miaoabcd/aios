@@ -77,6 +77,10 @@
 }
 ```
 
+Python 项目在 `test_file` 登记原始 unittest 文件。Rust 单 crate 项目可登记一个标准 Cargo 集成测试，例如 `tests/indicators.rs`。将允许修改的 `src/*.rs` 或 `src` 子目录中的 Rust 文件列入 `source_files`。在同一项目的 `cargo_inputs` 中，以项目相对路径为键、文件的 SHA-256 为值，登记 `Cargo.toml`、`Cargo.lock`、测试入口、入口引用的测试模块，以及构建目标所需的其他只读文件。可用 `sha256sum <文件>` 取得摘要。可编辑文件只列入 `source_files`。依赖或原始测试有意更新后，应从受信的项目版本更新对应摘要。
+
+部署用户须已安装 Rust 工具链，并在宿主持久 Cargo 缓存中备齐锁文件指定的 crates.io 依赖。控制器先核对登记的文件，再从只读工作副本断网运行 `cargo test --frozen --test <目标名>`。固定修复要求先复现用例失败，再以同一组原始用例验证补丁。如果基线全绿，任务以 `baseline_failed_to_reproduce` 结束，省去工程和审核调用。编译错误、缺少依赖或没有实际运行的用例会报告验证器错误。团队 QA 对交接的源码版本运行同一个目标，并记录用例名称、结果、锁文件和日志摘要。
+
 在 Bash 中执行。示例提交时指定两个岗位，并要求分配本项目登记的浏览器。桌面任务改用或追加 `--resource desktop:10`，先按技术参考启动显示并签发授权。指定资源按项目登记后，调度器给本次实现者的 CLI 显式传入对应 MCP 配置，审核者继续使用验证过的补丁和只读材料。仅声明资源名也可以用于工作流之间的互斥。
 
 ```bash
@@ -126,7 +130,7 @@ team=(.venv/bin/python -B -m tools.team --config secrets/controller.json \
 
 每个 Worker 使用独立 HOME。需要模型连接时，在 Worker 的 `model_origin` 登记一个 HTTPS 来源或明确的 IPv4 回环服务端口。原生账号材料由该 CLI 的私有 HOME 提供。Gemini API key 也可放在对应 HOME 的 `.gemini/api-key`，文件权限设为 `0600`。Master profile 通过兼容 Chat Completions 的接口调用模型，`auth` 可选 `local`、`api_key` 或 `oauth`。后两种使用各自的 `credential_file`。管理员以 `approved_fallback` 指定允许的备用模型，并在启用前使用 `probe-model PROFILE` 分别验证主备。
 
-`refresh-health` 检查到期的文本角色和模型，间隔取自 `health_seconds`。操作员须在指定资源上完成观察探针。例如 `probe claude operator --resource browser:demo --expect 页面上的校验文字`。桌面探针使用 `desktop:编号`，以实际截图上的文字作为期望值。每步结果保留 CLI 版本，失败和过期的能力不能接单。模型探针和实际决策共用额度，按 UTC 日期和 `quota_group` 记录调用次数。令牌数缺失记为 unknown；启用令牌预算时，未知用量会暂停该额度组后续调用。
+`refresh-health` 检查到期的规划模型和使用独立模型端点的文本角色。本机订阅 CLI 的文本角色直接按项目配置接单，手动角色探测可用于诊断。检查结果的有效期由 `health_seconds` 决定。操作员须在指定资源上完成观察探针。使用本地测试站点时可运行 `probe claude operator --resource browser:demo --expect 页面上的校验文字`。使用公开 HTTPS 文档时可指定页面并核对标题，例如 `probe codex operator --resource browser:eth-btc --url https://doc.rust-lang.org/cargo/commands/cargo-test.html --expect "cargo test - The Cargo Book"`。探测和正式任务遵循同一份项目网站权限。桌面探针使用 `desktop:编号`，以实际截图上的文字作为期望值。资源探测记录 CLI 版本，操作员须持有该资源有效的验证记录。模型探针和实际决策共用额度，按 UTC 日期和 `quota_group` 记录调用次数。令牌数缺失记为 unknown；启用令牌预算时，未知用量会暂停该额度组后续调用。
 
 以下任务示例保存到 `secrets/task.json`。纯文本项目可省略项目配置中的 `source_files` 和 `test_file`。工程师任务需要授权源码和原始回归测试。任务可只填 `objective`，由控制器匹配模式，或让 Hermes 建议计划。指定的角色、Worker、模型允许列表、数据分类及 GUI 资源均由控制器校验。
 

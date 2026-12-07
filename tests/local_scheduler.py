@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from core.documents import Document, document, load_document, string_field
 from core.locks import ResourceBusy
+from core.project_budget import ProjectBudget, ProjectLimits
 from core.resources import use_resource
 from tests.gui import chrome_executable
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
@@ -224,6 +225,29 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             self.assertIn("未注册", string_field(calls[-1], "text"))
             self.assertEqual([c["method"] for c in calls].count("sendDocument"), 1)
 
+    def test_fixed_plan_stops_before_review_and_resumes(self):
+        ctx = self.config.context(self.project, "budget")
+        budget = ProjectBudget(self.db, ctx.project_id, ctx.project, ctx.artifact_root)
+        _ = budget.configure(ProjectLimits(daily_calls=1))
+        run = self.submit("budget")
+        self.assertEqual(self.cli("run", run)["status"], "waiting_budget")
+        self.assertEqual(self.cli("status", run)["limit"], "daily_calls")
+        self.assertEqual(budget.status()["calls"], 1)
+        self.assertIsNone(self.db.executions.find_one({"_id": f"{run}/review"}))
+        _ = budget.configure(ProjectLimits(daily_calls=2))
+        self.assertEqual(self.cli("resume", run)["status"], "review_received")
+        self.assertEqual(budget.status()["calls"], 2)
+        stopped = self.submit("budget-cancel")
+        self.assertEqual(self.cli("run", stopped)["status"], "waiting_budget")
+        self.assertEqual(self.cli("cancel", stopped)["status"], "cancelled")
+        self.assertEqual(self.cli("status", stopped)["scheduler"], "done")
+        _ = (ctx.project / "calc.py").write_text("def value(): return 1\n")
+        clean = self.submit("clean")
+        self.assertEqual(
+            self.cli("run", clean)["status"], "baseline_failed_to_reproduce"
+        )
+        self.assertEqual(budget.status()["calls"], 2)
+
     def test_cli_priority_dependencies_and_results(self):
         first = self.submit("first", "--priority", "-5")
         second = self.submit("second", "--priority", "8")
@@ -277,6 +301,7 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
                     if option.startswith("mcp_servers.browser-alpha."):
                         name, value = option.removeprefix("mcp_servers.browser-alpha.").split("=", 1)
                         settings[name] = json.loads(value)
+                assert settings.pop("tools.browser_navigate.approval_mode") == "approve"
                 params = StdioServerParameters(command=settings["command"], args=settings["args"],
                     env={k[4:]:v for k,v in settings.items() if k.startswith("env.")})
                 async def check():

@@ -1,5 +1,6 @@
 """Run Claude Code edits and tool-free reviews inside configured Linux runtimes."""
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
@@ -21,6 +22,7 @@ def parse_claude_review(output: CommandOutput) -> ClaudeReview:
 
 def _parse_claude_reply(
     output: CommandOutput, success: Literal["completed", "review_received"],
+    *, structured: bool = False,
 ) -> WorkerReply:
     if output.returncode != 0:
         return WorkerReply(output, "process_failed", error=f"Claude exited with code {output.returncode}")
@@ -42,6 +44,11 @@ def _parse_claude_reply(
     if is_error or subtype != "success":
         detail = text if isinstance(text, str) and text.strip() else subtype
         return WorkerReply(output, "model_error", error=detail)
+    if structured:
+        data = reply.get("structured_output")
+        if not is_document(data):
+            return WorkerReply(output, "invalid_output", error="Missing Claude structured output")
+        return WorkerReply(output, success, text=json.dumps(data, ensure_ascii=False))
     if not isinstance(text, str):
         return WorkerReply(output, "invalid_output", error="Claude result must contain a string")
     if not text.strip():
@@ -53,6 +60,7 @@ def run_claude(
     prompt: str, workspace: Path, log_root: Path, *, worker_home: Path,
     worker_path: str, timeout: float = 1800, read_only: bool = False, session: NativeSession | None = None,
     servers: Mapping[str, StdioTool] | None = None, model: str | None = None,
+    response_schema: dict[str, object] | None = None,
 ) -> WorkerReply:
     """Edit existing task files or produce a tool-free reply in the supplied workspace."""
     tools = ["--tools", ""] if read_only else [
@@ -74,6 +82,7 @@ def run_claude(
             *persistence,
             "--output-format",
             "json",
+            *(["--json-schema", json.dumps(response_schema)] if response_schema is not None else []),
         ]
         output = capture_command(
             command,
@@ -85,7 +94,8 @@ def run_claude(
             timeout=timeout,
             stdout_name="stdout.json",
         )
-    reply = _parse_claude_reply(output, "review_received" if read_only else "completed")
+    reply = _parse_claude_reply(output, "review_received" if read_only else "completed",
+                                structured=response_schema is not None)
     if session is not None and reply.status in ("completed", "review_received"):
         session.completed(output.stdout_path, "claude")
     return reply
@@ -98,7 +108,7 @@ def run_claude_review(
     worker_home: Path,
     worker_path: str,
     timeout: float = 1800,
-    session: NativeSession | None = None,
+    session: NativeSession | None = None, model: str | None = None,
 ) -> ClaudeReview:
     """Review supplied patch/test evidence on stdin in a pre-isolated Linux runtime.
 
@@ -108,4 +118,4 @@ def run_claude_review(
     """
     with turn_workspace(session) as directory:
         return run_claude(review_prompt(materials), Path(directory), log_root, worker_home=worker_home,
-                          worker_path=worker_path, timeout=timeout, read_only=True, session=session)
+                          worker_path=worker_path, timeout=timeout, read_only=True, session=session, model=model)

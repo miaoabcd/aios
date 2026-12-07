@@ -14,6 +14,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from core.documents import Document, string_field
 from core.identifiers import Objective
+from core.project_budget import ProjectBudget
 from workflows.plans import (
     LocalPlanSubmission,
     ProjectBinding,
@@ -96,6 +97,7 @@ def receive_update(db: Database[Document], routes: TelegramRoutes, update: objec
 
     check_running()
     objective = _OBJECTIVE.validate_python(parts[1].strip())
+    ProjectBudget(db, context.project_id, context.project, context.artifact_root).reserve(context.run_id + "/admission")
     _record_message(db, context, {"source": "telegram", "objective": objective})
     return {"status": "received", "request_id": context.request_id, "project_id": context.project_id,
             "run_id": context.run_id, "objective": objective}

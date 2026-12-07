@@ -15,6 +15,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from core.documents import Document, document, load_document, string_field
+from core.project_workers import ProjectWorkers
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
 from tests.workspace import override
 from tools.telegram_ingress import TelegramRoutes, receive_update
@@ -435,6 +436,22 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                                  ("codex", "claude"))
 
         asyncio.run(scenario())
+
+    def test_fixed_plan_uses_project_defaults_and_replays_its_original_choice(self):
+        ctx = RequestContext.model_validate_json(self.context.read_bytes())
+        key = ProjectWorkers.key(ctx.project_id, ctx.project)
+        workers = {"codex": LocalWorker("codex", self.root, frozenset({"engineer"})),
+                   "second": LocalWorker("codex", self.root, frozenset({"engineer"})),
+                   "audit": LocalWorker("claude", self.root, frozenset({"reviewer"}))}
+        roster = {"second": "writer-model", "audit": "reader-model"}
+        _ = self.db.project_workers.insert_one({"_id": key, "workers": roster})
+        submission = LocalPlanSubmission(self.db, ctx, workers)
+        receipt = submission.submit(**example_plan())
+        self.assertEqual((receipt["engineer"], receipt["reviewer"]), ("second", "audit"))
+        _ = self.db.project_workers.update_one({"_id": key}, {"$set": {"workers": {}}})
+        self.assertEqual(receipt, submission.submit(**example_plan()))
+        saved = self.db.workflow_runs.find_one({"_id": ctx.run_id}) or {}
+        self.assertEqual(saved["project_workers"], roster)
 
     def test_named_worker_scoped_to_role_and_request_binding(self):
         plan = example_plan()

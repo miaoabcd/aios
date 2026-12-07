@@ -1,13 +1,16 @@
 """Exercise both worker configurations against a real browser on a private local site."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -20,12 +23,106 @@ from core.documents import (
     load_document,
     string_field,
 )
+from core.project_permissions import (
+    BrowserSites,
+    PermissionEdit,
+    Permissions,
+    project_permissions,
+)
 from tests.gui import chrome_executable, private_desktop
 from tests.workspace import WorkspaceTest
+from tools.browser import server
 from tools.browser.server import ALLOWED, FIXTURE
 
 
 class BrowserRuntimeTest(WorkspaceTest):
+    def test_browser_routes_only_configured_https_dependencies(self):
+        site = self.root / "site"
+        site.mkdir()
+        hosts = ("first.example", "second.example:8443", "unlisted.example")
+        _ = (site / "index.html").write_text(
+            "<title>Resource test</title>"
+            + "".join(f'<img src="https://{host}/icon">' for host in hosts)
+        )
+        args = server.browser_arguments(
+            [
+                "--project",
+                "desk",
+                "--permission-project",
+                "research",
+                "--resource-root",
+                str(self.root / "locks"),
+                "--site",
+                str(site),
+                "--chrome",
+                str(chrome_executable()),
+                "--root",
+                str(self.root / "browsers"),
+            ]
+        )
+        defaults = Permissions(
+            browsers={"browser:desk": BrowserSites(local=True, origins=())}, desktops={}
+        )
+        initial = project_permissions(args.resource_root, "research", defaults, None)
+        sites = BrowserSites(
+            local=True, origins=tuple("https://" + host for host in hosts[:2])
+        )
+        settings = Permissions(browsers={"browser:desk": sites}, desktops={})
+        _ = project_permissions(
+            args.resource_root,
+            "research",
+            defaults,
+            PermissionEdit(revision=initial.revision, permissions=settings),
+        )
+        seen: set[str] = set()
+
+        async def capture(
+            host: str,
+            port: int,
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ):
+            try:
+                if await asyncio.wait_for(reader.read(1), 5) == b"\x16":
+                    seen.add(f"{host}:{port}")
+            finally:
+                writer.close()
+
+        async def navigate(
+            client: ClientSession,
+            origins: tuple[str, ...],
+            owner: Callable[[], None],
+            _audit: Path | None,
+        ):
+            self.assertEqual(origins, sites.allowed)
+            owner()
+            result = await client.call_tool("browser_navigate", {"url": FIXTURE + "/"})
+            self.assertFalse(result.isError, result.content)
+            for _ in range(50):
+                if len(seen) == 2:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertEqual(seen, {"first.example:443", "second.example:8443"})
+
+        with (
+            patch.object(server, "upstream", capture),
+            patch.object(server, "gateway", navigate),
+        ):
+            asyncio.run(server.run(args))
+        disabled = Permissions(
+            browsers={"browser:desk": BrowserSites(local=False, origins=())},
+            desktops={},
+        )
+        saved = project_permissions(args.resource_root, "research", defaults, None)
+        _ = project_permissions(
+            args.resource_root,
+            "research",
+            defaults,
+            PermissionEdit(revision=saved.revision, permissions=disabled),
+        )
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            asyncio.run(server.run(args))
+
     def test_both_worker_clients_and_profile_isolation(self):
         site = self.root / "site"
         site.mkdir()
@@ -125,7 +222,7 @@ class BrowserRuntimeTest(WorkspaceTest):
             environment = document(binding["env"])
             params = StdioServerParameters(
                 command=string_field(binding, "command"),
-                args=argv,
+                args=[*argv, "--audit-file", str(client_home / "observations.jsonl")],
                 env={
                     key: string_field(environment, key)
                     for key in ("PATH", "PYTHONPATH")
@@ -158,6 +255,14 @@ class BrowserRuntimeTest(WorkspaceTest):
                             "browser_navigate", {"url": "http://169.254.169.254/"}
                         )
                     ).isError
+                )
+                audit = client_home / "observations.jsonl"
+                self.assertIn(
+                    {
+                        "operation": "browser_navigate_denied",
+                        "sha256": hashlib.sha256(b"http://169.254.169.254/").hexdigest(),
+                    },
+                    [load_document(line) for line in audit.read_bytes().splitlines()],
                 )
                 if not editing:
                     return page

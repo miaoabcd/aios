@@ -1,7 +1,9 @@
+import fcntl
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -93,6 +95,28 @@ class CodexWorkerTest(WorkspaceTest):
         self.assertEqual({path.read_text() for path in paths}, {"", " \n\t"})
 
     def test_timeout_raises_instead_of_returning_a_result(self):
-        self.install_cli("import time\ntime.sleep(30)\n")
+        self.install_cli("""
+            import fcntl, os, time
+            from pathlib import Path
+
+            role = "child" if os.fork() == 0 else "worker"
+            with (Path.home() / role).open("w") as marker:
+                fcntl.flock(marker, fcntl.LOCK_EX)
+                marker.write("locked")
+                marker.flush()
+                time.sleep(30)
+        """)
         with self.assertRaises(subprocess.TimeoutExpired):
-            _ = self.capture(timeout=0.1)
+            _ = self.capture(timeout=2)
+        deadline = time.monotonic() + 2
+        for role in ("worker", "child"):
+            with self.subTest(role=role), (self.worker_home / role).open() as marker:
+                self.assertEqual(marker.read(), "locked")
+                while True:
+                    try:
+                        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self.fail(f"Timed-out {role} retained its lock")
+                        time.sleep(0.02)

@@ -17,6 +17,7 @@ from core.approvals import ACTION_BYTES, Approval
 from core.controller_config import Config
 from core.documents import Document, document
 from core.model_manager import WaitingMaster
+from core.project_budget import ProjectLimitReached
 from core.team_policy import (
     DataClass,
     Management,
@@ -24,11 +25,11 @@ from core.team_policy import (
     Role,
     TeamRequest,
     bounded_response,
-    digest,
     safe_name,
 )
 from tools.orchestrator_mcp.server import serve
 from tools.team_gateway import gateway
+from workers.native_runtime import subscription_worker
 from workflows.collaboration import Collaboration
 from workflows.scheduling import Scheduler
 from workflows.team_store import MessageType, Section
@@ -48,6 +49,7 @@ class Arguments(argparse.Namespace):
     role: str = ""
     resource: str | None = None
     expect: str | None = None
+    url: str | None = None
     version: int = 0
     at_version: int | None = None
     section: str = ""
@@ -84,15 +86,16 @@ def execute(
             return action.request(raw, args.ttl)
         raise ValueError("Unknown approval command")
     team = Collaboration(db, ctx, policy, config.timeout)
+    project_tools = config.tool_servers()
     scheduler = Scheduler(
         db,
         capacity=config.capacity,
         ttl=config.lease_seconds,
         resource_root=config.resource_root,
-        project_tools=config.tool_servers(),
+        project_tools=project_tools,
     )
     command = args.command
-    tools = config.tool_servers().get(ctx.project_id, {})
+    tools = project_tools.get(ctx.project_id, {})
     if command == "agents":
         return {"agents": team.registry.inventory("internal")}
     if command == "probe":
@@ -108,6 +111,8 @@ def execute(
             args.resource,
             tools.get(args.resource or ""),
             args.expect,
+            url=args.url,
+            timeout=config.timeout,
         )
     if command in ("probe-model", "refresh-health"):
         names = (
@@ -121,9 +126,11 @@ def execute(
         )
         checks: list[Document] = []
         for name in names:
-            profile = policy.profiles[name]
+            profile = team.manager.profile(name)
             health = (
-                db.model_health.find_one({"_id": digest([name, policy.fingerprint()])})
+                db.model_health.find_one(
+                    {"_id": team.manager.health_key(name, profile)}
+                )
                 or {}
             )
             if command == "refresh-health" and (
@@ -155,11 +162,17 @@ def execute(
                         "sample": decision.model_dump(),
                     }
                 )
+            except ProjectLimitReached as exc:
+                checks.append(
+                    {"profile": name, "health": "waiting_budget", "limit": exc.resource}
+                )
             except WaitingMaster:
                 checks.append({"profile": name, "health": "unavailable"})
         if command == "refresh-health" and ctx.artifact_root:
             for name, agent in policy.agents.items():
-                if not agent.enabled:
+                if not team.registry.roster.includes(name) or not agent.enabled:
+                    continue
+                if subscription_worker(agent):
                     continue
                 for role in sorted(agent.roles - {"operator"}):
                     registered = db.agents.find_one(
@@ -185,10 +198,11 @@ def execute(
                     "enabled": v.enabled,
                     "auth": v.auth,
                     "health": db.model_health.find_one(
-                        {"_id": digest([k, policy.fingerprint()])}, {"_id": 0}
+                        {"_id": team.manager.health_key(k, v)}, {"_id": 0}
                     ),
                 }
-                for k, v in policy.profiles.items()
+                for k in policy.profiles
+                for v in [team.manager.profile(k)]
             ],
             "usage": list(db.model_usage.find({"run_id": ctx.run_id}, {"_id": 0})),
         }
@@ -239,6 +253,8 @@ def execute(
                     {"objective": req.objective, "kind": req.kind},
                     Proposal,
                 )
+            except ProjectLimitReached as exc:
+                return team.waiting("waiting_budget", limit=exc.resource)
             except WaitingMaster:
                 return team.waiting("waiting_master")
             req = req.planned(choice)
@@ -272,7 +288,13 @@ def execute(
             {
                 **team.scope,
                 "queue.state": {
-                    "$in": ["queued", "paused", "waiting_master", "waiting_worker"]
+                    "$in": [
+                        "queued",
+                        "paused",
+                        "waiting_master",
+                        "waiting_worker",
+                        "waiting_budget",
+                    ]
                 },
             },
             {
@@ -357,6 +379,7 @@ def main() -> None:
     _ = probe.add_argument("role")
     _ = probe.add_argument("--resource")
     _ = probe.add_argument("--expect")
+    _ = probe.add_argument("--url", help="Allowed browser page whose title should match --expect")
     mem = subs.add_parser("remember")
     _ = mem.add_argument("version", type=int)
     _ = mem.add_argument("section")
@@ -382,6 +405,7 @@ def main() -> None:
         PyMongoError,
         RecoveryError,
         WorkerBlocked,
+        ProjectLimitReached,
         WaitingMaster,
         ValueError,
         OSError,

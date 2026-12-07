@@ -2,21 +2,29 @@
 
 import asyncio
 import base64
+import errno
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import time
+import zipfile
 from contextlib import ExitStack
 from http.client import HTTPResponse
 from pathlib import Path
 from typing import cast
 from urllib.request import urlopen
+from xml.etree import ElementTree
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import ImageContent
+from mcp.types import ImageContent, TextContent
 
+from core.controller_config import DesktopBinding
+from core.documents import Document
+from core.project_permissions import PermissionEdit, Permissions, project_permissions
 from tests.gui import ADMIN, chrome_executable, private_desktop
 from tests.workspace import WorkspaceTest
 from tools.computer_use.desktop import TOOLS
@@ -24,6 +32,148 @@ from tools.computer_use.policy import Policy
 
 
 class DesktopRuntimeTest(WorkspaceTest):
+    def test_writer_document_and_application_scope(self):
+        with private_desktop(self.root) as desktop:
+            docs = Path(desktop.env["HOME"]) / "Desktop"
+            docs.mkdir(exist_ok=True)
+            _ = (docs / "review.txt").write_text("Original document")
+            _ = subprocess.run(
+                [
+                    *desktop.sandbox(),
+                    "--",
+                    "libreoffice",
+                    "-env:UserInstallation=file:///tmp/fixture",
+                    "--headless",
+                    "--convert-to",
+                    "docx",
+                    "--outdir",
+                    "/home/desktop/Desktop",
+                    "/home/desktop/Desktop/review.txt",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            grant = self.root / "writer.grant"
+            grant.touch(mode=0o600)
+            _ = grant.write_text(desktop.policy.grant(120, 250))
+            binding = DesktopBinding(root=self.root, grant_file=grant)
+            resource = f"desktop:{desktop.policy.display}"
+            locks = self.root / "resources"
+            baseline = Permissions(browsers={}, desktops={resource: ("editor",)})
+            current = project_permissions(locks, "documents", baseline, None)
+            edit_policy = PermissionEdit(
+                revision=current.revision,
+                permissions=Permissions(browsers={}, desktops={resource: ("writer",)}),
+            )
+            _ = project_permissions(locks, "documents", baseline, edit_policy)
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=[
+                    "-B",
+                    "-m",
+                    *binding.args(str(desktop.policy.display)),
+                    "--permission-project",
+                    "documents",
+                    "--resource-root",
+                    str(locks),
+                ],
+            )
+
+            async def edit():
+                async with (
+                    stdio_client(params) as pipes,
+                    ClientSession(*pipes) as client,
+                ):
+                    _ = await client.initialize()
+
+                    async def call(name: str, arguments: Document) -> str:
+                        result = await client.call_tool(name, dict(arguments))
+                        self.assertFalse(result.isError, result.content)
+                        return " ".join(
+                            block.text
+                            for block in result.content
+                            if isinstance(block, TextContent)
+                        )
+
+                    async def focused(title: str) -> bool:
+                        windows = (await call("list_windows", {})).splitlines()
+                        matching = {
+                            int(window.split()[0])
+                            for window in windows
+                            if title in window
+                        }
+                        active = re.search(
+                            rb"0x[\da-fA-F]+",
+                            desktop.command("xprop", "-root", "_NET_ACTIVE_WINDOW"),
+                        )
+                        return active is not None and int(active[0], 16) in matching
+
+                    async def wait_window(title: str) -> None:
+                        deadline = time.monotonic() + 8
+                        while not await focused(title):
+                            if time.monotonic() >= deadline:
+                                self.fail(f"Expected Writer window {title}")
+                            await asyncio.sleep(0.15)
+
+                    self.assertTrue(
+                        (
+                            await client.call_tool(
+                                "open_application", {"application": "editor"}
+                            )
+                        ).isError
+                    )
+                    _ = await call("open_application", {"application": "writer"})
+                    self.assertFalse(
+                        desktop.windows()
+                    )  # A legacy editor-only binding cannot target Writer.
+                    with self.assertRaises(ValueError):
+                        _ = desktop.perform("type_text", {"text": "unpermitted"})
+                    await asyncio.sleep(0.8)
+                    if "Tip of the Day" in await call("list_windows", {}):
+                        _ = await call("press_key", {"key": "Escape"})
+                    _ = await call("press_key", {"key": "ctrl+o"})
+                    await wait_window("Open")
+                    _ = await call("press_key", {"key": "ctrl+l"})
+                    _ = await call(
+                        "type_text", {"text": "/home/desktop/Desktop/review.docx"}
+                    )
+                    _ = await call("press_key", {"key": "Return"})
+                    await wait_window("review.docx")
+                    _ = await call("press_key", {"key": "ctrl+a"})
+                    _ = await call("type_text", {"text": "Worker 已验证 Writer"})
+                    _ = await call("press_key", {"key": "ctrl+s"})
+                    deadline = time.monotonic() + 8
+                    confirmed = False
+                    while True:
+                        with zipfile.ZipFile(docs / "review.docx") as package:
+                            document = ElementTree.fromstring(
+                                package.read("word/document.xml")
+                            )
+                        if "Worker 已验证 Writer" in "".join(document.itertext()):
+                            break
+                        if not confirmed and await focused("Confirm File Format"):
+                            _ = await call("press_key", {"key": "Return"})
+                            confirmed = True
+                        if time.monotonic() > deadline:
+                            self.fail(
+                                f"Writer did not persist the edit (format confirmed={confirmed})"
+                            )
+                        await asyncio.sleep(0.15)
+                    _ = await call("open_application", {"application": "writer"})
+                    await wait_window("review.docx")
+                    _ = await call("press_key", {"key": "ctrl+q"})
+                    desktop.policy.change_mode("idle")
+                    self.assertTrue(
+                        (
+                            await client.call_tool(
+                                "open_application", {"application": "writer"}
+                            )
+                        ).isError
+                    )
+
+            asyncio.run(edit())
+
     def test_real_editor_takeover(self):
         root = self.root
         evidence = Path(os.environ.get("AIOS_DESKTOP_EVIDENCE", str(root / "evidence")))
@@ -32,6 +182,11 @@ class DesktopRuntimeTest(WorkspaceTest):
             policy = desktop.policy
             display = policy.display
             flags = ["--root", str(root), "--display", str(display)]
+            # XFCE's abstract X11 socket belongs only to the private desktop network.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                self.assertEqual(
+                    probe.connect_ex(f"\0/tmp/.X11-unix/X{display}"), errno.ECONNREFUSED
+                )
 
             def launch(args: list[str]):
                 log = stack.enter_context((root / f"{args[0]}.log").open("wb"))

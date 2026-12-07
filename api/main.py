@@ -21,17 +21,31 @@ from pymongo.errors import PyMongoError
 
 from core.account_oauth import begin, finish
 from core.accounts import AccountSpec
-from core.agent_registry import Registry
 from core.approvals import PublishDraft
 from core.control import Access, Control, private_file
 from core.controller_config import Config, DesktopBinding
 from core.documents import Document, string_field
 from core.emergency import mark_stopped, resume, stopped
 from core.identifiers import Name
-from core.team_policy import Management, PolicyModel, TeamRequest, digest
+from core.locks import ResourceBusy
+from core.model_manager import ModelManager, WaitingMaster
+from core.project_budget import ProjectLimitReached, ProjectLimits
+from core.project_permissions import PermissionEdit, PermissionView, RevisionChanged
+from core.project_workers import ProjectWorkers
+from core.team_policy import (
+    Management,
+    ModelCallLimit,
+    PolicyModel,
+    Proposal,
+    TeamRequest,
+)
 from tools.desktop_control import Viewers, screenshot
 from tools.web_login import WebLogins
 from workflows.verification import RecoveryError
+
+
+class CliModelEdit(PolicyModel):
+    model: Name
 
 
 class NewProject(PolicyModel):
@@ -123,12 +137,18 @@ def application(
     async def database_error(_: Request, _exc: PyMongoError) -> JSONResponse:
         return JSONResponse({"detail": "Control database unavailable"}, status_code=503)
 
+    @app.exception_handler(ProjectLimitReached)
+    async def budget_exhausted(_: Request, exc: ProjectLimitReached) -> JSONResponse:
+        return JSONResponse(
+            {"detail": "Project limit reached", "limit": exc.resource}, status_code=429
+        )
+
     @app.get("/health")
     def health(control: Annotated[Control, Depends(session)]) -> Document:
         _ = control.db.command("ping")
         return {
             "status": "stopped" if stopped() else "ready",
-            "admin": control.actor.admin,
+            "admin": control.actor.admin and not control.actor.service,
         }
 
     @app.get("/projects")
@@ -151,6 +171,49 @@ def application(
             "tasks": len(control.tasks(project)),
             "resources": sorted(config.project_tools.get(project, {})),
         }
+
+    @app.get("/projects/{project}/workers")
+    def project_workers(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.workers(project)
+
+    @app.put("/projects/{project}/workers")
+    def configure_workers(
+        project: str,
+        body: ProjectWorkers,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        return control.workers(project, body)
+
+    @app.get("/projects/{project}/permissions")
+    def permissions(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> PermissionView:
+        return control.permissions(project)
+
+    @app.get("/projects/{project}/limits")
+    def limits(project: str, control: Annotated[Control, Depends(session)]) -> Document:
+        return control.limits(project)
+
+    @app.put("/projects/{project}/limits")
+    def configure_limits(
+        project: str, body: ProjectLimits, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.limits(project, body)
+
+    @app.put("/projects/{project}/permissions")
+    def update_permissions(
+        project: str,
+        body: PermissionEdit,
+        control: Annotated[Control, Depends(session)],
+    ) -> PermissionView:
+        try:
+            return control.permissions(project, body)
+        except RevisionChanged:
+            raise HTTPException(412, "Reload the project permissions") from None
+        except ResourceBusy:
+            raise HTTPException(423, "Project GUI permissions are in use") from None
 
     @app.post("/tasks")
     def submit(body: Task, control: Annotated[Control, Depends(session)]) -> Document:
@@ -195,9 +258,7 @@ def application(
     def agents(
         project: str, control: Annotated[Control, Depends(session)]
     ) -> list[Document]:
-        return Registry(db, policy, control.context(project).worker_path).inventory(
-            "internal"
-        )
+        return control.inventory(project)
 
     @app.get("/sessions")
     def sessions(
@@ -308,27 +369,109 @@ def application(
         fingerprint = policy.fingerprint()
         selection = db.model_selection.find_one({"_id": fingerprint}) or {}
         profiles: list[Document] = []
-        for name, profile in policy.profiles.items():
+        manager = ModelManager(db, policy)
+        for name in policy.profiles:
+            profile = manager.profile(name)
             health = db.model_health.find_one(
-                {"_id": digest([name, fingerprint])},
+                {"_id": manager.health_key(name, profile)},
                 {"_id": 0, "state": 1, "checked": 1},
             ) or {"state": "unprobed"}
             profiles.append(
                 {
                     "id": name,
                     "model": profile.model,
+                    "auth": profile.auth,
                     "provider": profile.provider,
                     "enabled": profile.enabled,
                     "health": health,
                     "selectable": name in (policy.primary, policy.approved_fallback),
                 }
             )
-        return {
+        result: Document = {
             "primary": policy.primary,
             "fallback": policy.approved_fallback,
             "selected": selection.get("profile", policy.primary),
             "profiles": profiles,
         }
+        if control.actor.admin and not control.actor.service:
+            limits: list[Document] = []
+            for group, profile in {
+                p.quota_group: p for p in policy.profiles.values()
+            }.items():
+                usage = (
+                    db.model_budgets.find_one(
+                        {"_id": manager.daily_group_key(group)}, {"calls": 1}
+                    )
+                    or {}
+                )
+                limits.append(
+                    {
+                        "group": group,
+                        "max_calls": manager.call_limit(profile),
+                        "calls": usage.get("calls", 0),
+                    }
+                )
+            result["call_limits"] = limits
+        return result
+
+    @app.put("/admin/model-groups/{group}/call-limit")
+    def set_model_call_limit(
+        group: Name,
+        project: str,
+        body: ModelCallLimit,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.admin()
+        _ = control.scope(project)
+        if not any(p.quota_group == group for p in policy.profiles.values()):
+            raise HTTPException(404, "Unknown model quota group")
+        _ = db.model_group_limits.update_one(
+            {"_id": group},
+            {
+                "$set": {
+                    "max_calls": body.max_calls,
+                    "updated_by": control.actor.principal,
+                }
+            },
+            upsert=True,
+        )
+        return {"group": group, "max_calls": body.max_calls}
+
+    @app.put("/admin/models/{name}/{client}-model")
+    def set_cli_model(
+        name: str,
+        client: Literal["claude", "codex"],
+        project: str,
+        body: CliModelEdit,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        control.admin()
+        team = control.team(project, "model-check-" + os.urandom(8).hex())
+        registered = policy.profiles.get(name)
+        if (
+            not registered
+            or name not in (policy.primary, policy.approved_fallback)
+            or registered.auth != client + "_cli"
+            or not registered.enabled
+        ):
+            raise ValueError("Expected an approved native planning profile")
+        try:
+            _ = team.manager.decide(
+                team.ctx.run_id,
+                "public",
+                {"objective": "Classify a greeting as question/single."},
+                Proposal,
+                probe=name,
+                candidate=body.model,
+            )
+        except WaitingMaster:
+            raise HTTPException(409, "Candidate model did not pass its probe") from None
+        _ = db.model_selection.update_one(
+            {"_id": team.manager.model_override_key(name)},
+            {"$set": {"model": body.model, "selected_by": control.actor.principal}},
+            upsert=True,
+        )
+        return {"profile": name, "model": body.model}
 
     @app.post("/admin/models/{name}/select")
     def select_model(
@@ -340,9 +483,10 @@ def application(
             or not policy.profiles[name].enabled
         ):
             raise ValueError("Profile is outside the configured fallback policy")
+        manager = ModelManager(db, policy)
         if not db.model_health.find_one(
             {
-                "_id": digest([name, policy.fingerprint()]),
+                "_id": manager.health_key(name, manager.profile(name)),
                 "state": "ok",
                 "checked": {"$gte": time.time() - policy.health_seconds},
             }
@@ -440,11 +584,11 @@ def application(
         command: Literal["authorize", "finish-login", "revoke"],
         control: Annotated[Control, Depends(session)],
     ) -> Document:
+        if command == "finish-login":
+            return logins.finish(control, project, account)
         control.admin()
         handler = control.publishing(project)
         spec = handler.spec(account)
-        if command == "finish-login":
-            return logins.finish(control, project, account)
         if command == "authorize" and spec.platform == "generic_website":
             return logins.start(control, project, account)
         if command == "authorize" and spec.oauth_client_id:

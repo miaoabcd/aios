@@ -23,6 +23,7 @@ from core.controller_config import Config
 from core.documents import string_field
 from tests.gui import chrome_executable, private_desktop
 from tests.team_runtime import CollaborationFixture
+from tools.computer_use.xfce_browser import SOCKET_NAME
 
 
 @contextmanager
@@ -51,6 +52,128 @@ def serve(app: FastAPI) -> Generator[str, None, None]:
 
 
 class DashboardTests(CollaborationFixture):
+    def test_limits_are_unlimited_by_default_and_scoped_to_the_selected_project(self):
+        cfg = self.cfg
+        other = cfg.projects["p"].model_copy(
+            update={"project_id": "other", "project": self.root / "other"}
+        )
+        cfg = cfg.model_copy(update={"projects": {**cfg.projects, "other": other}})
+        tokens = {role: role * 40 for role in ("admin", "reader")}
+        access = Access.model_validate(
+            {
+                "tokens": {
+                    hashlib.sha256(token.encode()).hexdigest(): {
+                        "principal": role,
+                        "projects": ["p", "other"],
+                        "admin": role == "admin",
+                    }
+                    for role, token in tokens.items()
+                }
+            }
+        )
+        with (
+            serve(
+                application(self.db, cfg, self.policy("http://127.0.0.1"), access)
+            ) as url,
+            sync_playwright() as pw,
+        ):
+            browser = pw.chromium.launch(
+                executable_path=str(chrome_executable()), headless=True
+            )
+            try:
+                page = browser.new_page()
+                _ = page.goto(url)
+                page.get_by_label("访问令牌").fill(tokens["admin"])
+                page.get_by_role("button", name="登录", exact=True).click()
+                current = page.get_by_label("当前项目")
+                _ = current.select_option("p")
+                page.get_by_role("button", name="项目 Worker", exact=True).click()
+                inherit = page.get_by_label("使用部署默认 Worker 和模型")
+                expect(inherit).to_be_checked()
+                inherit.uncheck()
+                model = page.get_by_role("group", name="codex · codex", exact=True).get_by_label("模型 ID")
+                model.fill("project-model")
+                page.get_by_role("button", name="保存项目 Worker").click()
+                expect(page.get_by_role("status")).to_have_text("已保存，新任务将使用此配置。")
+                _ = current.select_option("other")
+                expect(inherit).to_be_checked()
+                _ = current.select_option("p")
+                expect(model).to_have_value("project-model")
+                limits = page.get_by_role("button", name="项目限额", exact=True)
+                limits.click()
+                calls = page.get_by_label("每日调用上限")
+                events = page.get_by_label("每日事件上限")
+                disk = page.get_by_label("磁盘上限", exact=True)
+                save = page.get_by_role("button", name="保存限额")
+                expect(calls).to_have_value("")
+                expect(events).to_have_value("")
+                expect(disk).to_have_value("")
+                budget = self.db.project_limits
+                initial = budget.count_documents({})
+                calls.fill("9223372036854775807")
+                events.fill("0")
+                save.click()
+                expect(page.get_by_role("status")).to_have_text("项目限额已保存")
+                self.assertEqual(budget.count_documents({}), initial + 1)
+                self.assertIsNotNone(
+                    budget.find_one(
+                        {"limits.daily_calls": 2**63 - 1, "limits.daily_events": 0}
+                    )
+                )
+                _ = current.select_option("other")
+                expect(calls).to_have_value("")
+                expect(events).to_have_value("")
+                self.assertEqual(budget.count_documents({}), initial + 1)
+                _ = current.select_option("p")
+                expect(calls).to_have_value("9223372036854775807")
+                expect(events).to_have_value("0")
+                disk.fill("1")
+                save.click()
+                expect(page.get_by_role("alert")).to_contain_text("专用卷")
+                expect(disk).to_have_value("1")
+                page.get_by_role("button", name="全部设为不限额").click()
+                save.click()
+                expect(page.get_by_role("status")).to_have_text("项目限额已保存")
+                page.get_by_role("button", name="重新加载").click()
+                expect(calls).to_have_value("")
+                expect(events).to_have_value("")
+                self.assertIsNotNone(
+                    budget.find_one(
+                        {
+                            "limits": {
+                                "daily_calls": None,
+                                "daily_events": None,
+                                "disk_bytes": None,
+                            }
+                        }
+                    )
+                )
+                models = page.get_by_role("button", name="模型", exact=True)
+                models.click()
+                model_calls = page.get_by_label("模型组每日调用上限")
+                save_model = page.get_by_role("button", name="保存调用上限")
+                expect(model_calls).to_have_value("")
+                model_calls.fill("0")
+                save_model.click()
+                expect(page.get_by_text("当前上限为 0 次", exact=False)).to_be_visible()
+                _ = current.select_option("other")
+                expect(model_calls).to_have_value("0")
+                model_calls.fill("")
+                save_model.click()
+                expect(page.get_by_text("当前不限额", exact=False)).to_be_visible()
+                page.get_by_role("button", name="退出登录").click()
+                page.get_by_label("访问令牌").fill(tokens["reader"])
+                page.get_by_role("button", name="登录", exact=True).click()
+                expect(current).to_be_visible()
+                expect(limits).to_have_count(0)
+                models.click()
+                expect(
+                    page.get_by_role("heading", name="模型", exact=True)
+                ).to_be_visible()
+                expect(model_calls).to_have_count(0)
+            finally:
+                browser.close()
+
     def test_browser_project_task_approval_and_takeover(self):
         policy = self.policy()
         cfg = self.cfg
@@ -73,7 +196,6 @@ class DashboardTests(CollaborationFixture):
         ):
             resource = f"desktop:{desktop.policy.display}"
             token_file = self.root / "worker.grant"
-            _ = token_file.write_text(desktop.policy.grant(180, 20))
             password = self.root / "vncpasswd"
             _ = subprocess.run(
                 ["x11vnc", "-storepasswd", "testonly", str(password)],
@@ -85,15 +207,23 @@ class DashboardTests(CollaborationFixture):
                 web.bind(("127.0.0.1", 0))
                 ports = [cast(tuple[str, int], s.getsockname())[1] for s in (rfb, web)]
             raw = cfg.model_dump(mode="json")
+            site = self.root / "desk-site"
+            site.mkdir()
+            _ = (site / "index.html").write_text("<title>Private desk material</title>")
             raw["project_tools"] = {
                 "p": {
+                    "browser:p": {
+                        "root": str(self.root / "browsers"),
+                        "site": str(site),
+                        "chrome": str(chrome_executable()),
+                    },
                     resource: {
                         "root": str(self.root),
                         "grant_file": str(token_file),
                         "viewer_password_file": str(password),
                         "rfb_port": ports[0],
                         "web_port": ports[1],
-                    }
+                    },
                 }
             }
             cfg = Config.model_validate_json(json.dumps(raw))
@@ -116,13 +246,36 @@ class DashboardTests(CollaborationFixture):
                     _ = page.goto(url)
                     page.get_by_label("访问令牌").fill(token)
                     page.get_by_role("button", name="登录", exact=True).click()
+                    page.get_by_role("button", name="项目权限", exact=True).click()
+                    writer = page.get_by_label("LibreOffice Writer")
+                    expect(writer).not_to_be_checked()
+                    writer.check()
+                    websites = page.get_by_label("允许访问的 HTTPS 网站")
+                    websites.fill("http://127.0.0.1")
+                    page.get_by_role("button", name="保存权限").click()
+                    expect(page.get_by_role("alert")).to_contain_text("公网 HTTPS")
+                    websites.fill(
+                        "https://one.example.org\nhttps://two.example.org:8443/"
+                    )
+                    page.get_by_role("button", name="保存权限").click()
+                    expect(page.get_by_role("status")).to_have_text("项目权限已保存")
+                    page.get_by_role("button", name="重新加载").click()
+                    expect(writer).to_be_checked()
+                    expect(websites).to_have_value(
+                        "https://one.example.org\nhttps://two.example.org:8443"
+                    )
                     page.get_by_text("创建项目", exact=True).click()
                     page.get_by_label("项目 ID").fill("console-created")
                     page.get_by_role("button", name="创建", exact=True).click()
                     expect(page.get_by_label("当前项目")).to_have_value(
                         "console-created"
                     )
+                    expect(
+                        page.get_by_text("此项目尚未登记浏览器或桌面资源。")
+                    ).to_be_visible()
                     _ = page.get_by_label("当前项目").select_option("p")
+                    expect(writer).to_be_checked()
+                    page.get_by_role("button", name="任务", exact=True).click()
                     page.get_by_placeholder("希望智能体完成什么任务？").fill(
                         "summarize the admitted material"
                     )
@@ -168,18 +321,65 @@ class DashboardTests(CollaborationFixture):
                     self.assertEqual(action.show()["status"], "APPROVED")
                     page.get_by_role("button", name="桌面", exact=True).click()
                     page.get_by_role("button", name=resource, exact=False).click()
+                    with page.expect_response(
+                        lambda r: "/screenshot?" in r.url
+                    ) as missing_grant:
+                        page.get_by_role("button", name="查看截图").click()
+                    self.assertEqual(missing_grant.value.status, 409)
+                    expect(page.get_by_role("alert")).to_contain_text("接管桌面")
+                    _ = token_file.write_text(desktop.policy.grant(180, 20))
                     page.get_by_role("button", name="查看截图").click()
                     expect(page.get_by_alt_text("授权桌面截图")).to_be_visible()
+                    expect(page.get_by_role("alert")).to_have_count(0)
                     with page.context.expect_page() as opened:
                         page.get_by_role("button", name="接管桌面").click()
                     viewer = opened.value
                     expect(viewer).to_have_title("noVNC")
+                    expect(viewer.locator("#noVNC_password_input")).to_be_visible()
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                        peer.settimeout(5)
+                        peer.connect(
+                            str(desktop.policy.directory / "home" / SOCKET_NAME)
+                        )
+                        peer.sendall(b"https://outside.invalid/")
+                        self.assertEqual(peer.recv(8), b"denied")
+                    # exo-open detaches the helper. Keep its desktop namespace alive.
+                    with subprocess.Popen(
+                        [
+                            *desktop.sandbox(),
+                            "--",
+                            "sh",
+                            "-c",
+                            "exo-open --launch WebBrowser && cat >/dev/null",
+                        ],
+                        stdin=subprocess.PIPE,
+                    ) as launcher:
+                        try:
+                            deadline = time.monotonic() + 20
+                            while b"Private desk material" not in desktop.command(
+                                "wmctrl", "-l"
+                            ):
+                                if (
+                                    launcher.poll() is not None
+                                    or time.monotonic() >= deadline
+                                ):
+                                    self.fail(
+                                        "XFCE browser did not show the project page"
+                                    )
+                                time.sleep(0.1)
+                        finally:
+                            _ = launcher.communicate(timeout=5)
                     with (
                         self.assertRaises(ValueError),
                         desktop.policy.action(token_file.read_text(), "screenshot"),
                     ):
                         self.fail("Worker retained desktop control")
                     page.get_by_role("button", name="结束接管").click()
+                    deadline = time.monotonic() + 12
+                    while b"Private desk material" in desktop.command("wmctrl", "-l"):
+                        if time.monotonic() >= deadline:
+                            self.fail("Browser outlived human takeover")
+                        time.sleep(0.1)
                     page.get_by_role("button", name="事件", exact=True).click()
                     expect(page.locator("button.row").first).to_be_visible()
                 finally:

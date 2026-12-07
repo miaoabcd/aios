@@ -4,27 +4,166 @@ import hashlib
 import json
 import os
 import shutil
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
-from typing import ClassVar
+from unittest import TestCase
 from unittest.mock import patch
 
-from pydantic import SecretStr
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
 
+from api.main import application
 from core.accounts import Accounts, AccountSpec
-from core.documents import document, string_field
+from core.control import Access, Control, Identity
+from core.documents import document, load_document, string_field
 from core.team_policy import TeamRequest
 from tests.control_runtime import platform
 from tests.team_runtime import CollaborationFixture
-from workflows.collaboration import Collaboration
+from tools.local_tasks import Arguments, execute
+from workflows.collaboration import Collaboration, StudyDesign
 from workflows.publishing import Publishing
+from workflows.verification import RecoveryError
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+class StudyDesignTests(TestCase):
+    def test_claude_schema_and_reader_require_two_work_packages(self):
+        schema = document(StudyDesign.model_json_schema())
+        fields = document(schema["properties"])
+        branches = document(fields["branches"])
+        self.assertNotIn("prefixItems", branches)
+        self.assertEqual(branches["items"], {"$ref": "#/$defs/StudyBranch"})
+        self.assertEqual((branches["minItems"], branches["maxItems"]), (2, 2))
+        packages = [{"objective": "Implement replay"}, {"objective": "Measure exposure"}]
+        raw = {"text": "Review both packages", "branches": packages}
+        self.assertEqual(len(StudyDesign.model_validate(raw).branches), 2)
+        for invalid in (packages[:1], packages + packages[:1]):
+            with self.subTest(count=len(invalid)), self.assertRaises(ValidationError):
+                _ = StudyDesign.model_validate({**raw, "branches": invalid})
+
+
 class StudyTests(CollaborationFixture):
-    capacity: ClassVar[int] = 2
+    def test_quote_report_requires_review_and_qa_on_the_same_revision(self):
+        quotes = "A: 100, net 30; B: 95, prepaid; C: 105, net 60"
+        _ = (self.root / "project/quotes.txt").write_text(quotes)
+        raw = self.cfg.model_dump(mode="json")
+        raw["projects"]["p"]["source_files"] = ["quotes.txt"]
+        del raw["projects"]["p"]["test_file"]
+        policy = self.policy()
+        policy_file = self.root / "study-policy.json"
+        _ = policy_file.write_text(policy.model_dump_json())
+        raw["team_policy"] = str(policy_file)
+        _ = (self.root / "controller.json").write_text(json.dumps(raw))
+        hook = dedent("""
+            prior={v["stage"]:v["text"] for v in material["verified_inputs"]}
+            if stage=="research":
+                answer["text"]=material["files"]["quotes.txt"]
+            if stage=="design":
+                answer["branches"]=[{"objective":"Compare prices"},{"objective":"Compare terms"}]
+            if "branch_objective" in material:
+                assert "A: 100" in prior["research"]
+                answer["text"]="B costs 95" if material["branch_objective"]=="Compare prices" else "B requires prepayment"
+                if stage.endswith("-2"):
+                    assert "Explain prepayment" in prior["reviewer-1"]
+            if stage.startswith("report-"):
+                n=stage.split("-")[-1]
+                answer["text"]=prior["branch-1-"+n]+"; "+prior["branch-2-"+n]
+            if stage=="reviewer-1" and "retry" in material["objective"]:
+                answer.update(verdict="revise",text="Explain prepayment")
+            if role=="qa":
+                n=stage.split("-")[-1]
+                assert "B requires prepayment" in prior["report-"+n] and "reviewer-"+n in prior
+                if "fail QA" in material["objective"]:
+                    answer.update(verdict="revise",text="Missing approval for prepaid terms")
+        """)
+        for name in ("codex", "claude", "gemini"):
+            worker = self.root / "bin" / name
+            _ = worker.write_text(
+                worker.read_text().replace(
+                    "    answer=json.dumps(answer)",
+                    "\n".join("    " + line for line in hook.splitlines())
+                    + "\n    answer=json.dumps(answer)",
+                )
+            )
+        for request, objective, outcome in (
+            ("rework", "比较三家供应商的报价并生成采购建议 retry", "completed"),
+            (
+                "blocked",
+                "比较三家供应商的报价并生成采购建议 fail QA",
+                "changes_required",
+            ),
+        ):
+            team = self.setup_team(policy, request)
+            ctl = Control(
+                self.db,
+                self.cfg,
+                policy,
+                Identity(principal=team.ctx.principal_id, projects=frozenset({"p"})),
+            )
+            req = TeamRequest(
+                objective=objective, rounds=2 if request == "rework" else 1
+            )
+            token = "study-local-fixture" * 2
+            access = Access(
+                tokens={hashlib.sha256(token.encode()).hexdigest(): ctl.actor}
+            )
+            with TestClient(
+                application(self.db, self.cfg, policy, access),
+                headers={"Authorization": "Bearer " + token},
+            ) as http:
+                response = http.post(
+                    "/tasks",
+                    json={
+                        "project": "p",
+                        "request": request,
+                        "task": req.model_dump(mode="json"),
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                run = string_field(load_document(response.content), "run_id")
+                path = "/tasks/" + run
+                # The persistent worker uses the same queue consumer without a run ID.
+                result = execute(
+                    self.db, self.cfg, Arguments(action="work", project="p", once=True)
+                )
+                self.assertEqual(result, {"run_id": run, "status": outcome})
+                report = load_document(
+                    http.get(path + "/result", params={"project": "p"}).content
+                )
+            if request == "blocked":
+                self.assertEqual(
+                    document(report["feedback"])["text"],
+                    "Missing approval for prepaid terms",
+                )
+                self.assertNotIn("worker_results", report)
+                self.assertNotIn("summary", report)
+                continue
+            self.assertEqual(report["summary"], "B costs 95; B requires prepayment")
+            self.assertEqual(team.proof("reviewer-1")["verdict"], "revise")
+            self.assertEqual(team.proof("qa-2")["verdict"], "pass")
+            self.assertIsNone(
+                self.db.executions.find_one({"run_id": run, "stage": "qa-1"})
+            )
+            times: list[tuple[float, float]] = []
+            for stage in ("branch-1-1", "branch-2-1"):
+                worker = string_field(team.proof(stage), "worker_id")
+                lines = (self.root / worker / "timing").read_text().splitlines()
+                start, end = (
+                    float(line.split()[2])
+                    for line in lines
+                    if line.startswith(stage + " ")
+                )
+                times.append((start, end))
+            self.assertLess(
+                max(start for start, _ in times), min(end for _, end in times)
+            )
+            _ = self.db.executions.update_one(
+                {"run_id": run, "stage": "reviewer-2"},
+                {"$set": {"evidence.input_artifacts.report-2": "wrong-version"}},
+            )
+            with self.assertRaises(RecoveryError):
+                _ = ctl.task("p", run, "result")
 
     def test_two_authorized_workers_read_a_bound_api_resource(self):
         policy = self.policy()
@@ -85,32 +224,14 @@ class StudyTests(CollaborationFixture):
         )
         self.bind_browser(site, "Observation-7261")
         policy = self.policy()
-        tools = self.cfg.tool_servers()["p"]
-        browse = self.setup_team(policy, "sources")
-        _ = browse.submit(
-            TeamRequest(
-                objective="Read the saved order book documentation",
-                kind="browser",
-                resources=("browser:alpha",),
-                assignments={"operator": "claude"},
-            ),
-            tools,
-        )
-        self.assertEqual(self.dispatch(browse), "completed")
-        source = browse.proof("operator-1")
-        self.assertIn("price and then time", string_field(source, "text"))
-        self.assertIn("browser_snapshot", str(source["gui_observations"]))
-
-        # The source material and run identifiers pass through admitted project files.
         model = (FIXTURES / "inventory_model.py").read_text()
         candles = (FIXTURES / "hyperliquid-eth-2025-01.json").read_text()
         _ = (project / "candles.json").write_text(candles)
-        _ = (project / "research.txt").write_text(string_field(source, "text"))
         raw = self.cfg.model_dump(mode="json")
         raw["projects"]["p"]["source_files"] = [
             "calc.py",
             "candles.json",
-            "research.txt",
+            "metrics.py",
         ]
         _ = (self.root / "controller.json").write_text(json.dumps(raw))
         metrics = "def summarize(trace):\n    return {'sessions':len(trace),'max_inventory':max((abs(row['position']) for row in trace),default=0)}\n"
@@ -122,21 +243,33 @@ class StudyTests(CollaborationFixture):
                 dedent("""
                 if "inventory" in material["objective"]:
                     bars=json.loads(material["files"]["candles.json"])
-                    assert "price and then time" in material["files"]["research.txt"]
-                    if role=="researcher":
+                    prior={v["stage"]:v for v in material["verified_inputs"]}
+                    if stage!="browse" and stage!="design":
+                        assert "price and then time" in prior["browse"]["text"]
+                    if stage=="research":
                         answer["text"]="Nine daily ETH bars; queue position unavailable."
-                    if role=="architect":
-                        answer["text"]="Center quotes on previous close, skew by signed inventory, enforce position cap."
+                        answer["messages"]=[{"recipient":"branch_2","type":"handoff","content":"Measure absolute exposure."}]
+                    if stage=="design":
+                        assert "queue position unavailable" in prior["research"]["text"]
+                        answer["text"]="Use the previous close and enforce the position cap."
+                        answer["branches"]=[{"objective":"Implement replay","files":["calc.py"]},
+                                            {"objective":"Compute inventory statistics","files":["metrics.py"]}]
                     if role=="engineer":
-                        answer["files"]={"metrics.py":METRICS} if "statistics" in material["objective"] else {"calc.py":MODEL}
-                        if "integrate" in material["objective"]:
-                            answer["files"]={"calc.py": material["files"]["calc.py"]+"\\n# Statistics supplied by metrics.summarize.\\n"}
-                        answer["text"]="Delivered daily-bar simulator with lagged decision inputs."
+                        target=material["editable_files"]
+                        assert len(target)==1
+                        if stage=="branch-2-1":
+                            assert any(note["content"]=="Measure absolute exposure." for note in material["inputs"])
+                        answer["files"]={target[0]: METRICS if target==["metrics.py"] else MODEL}
+                    if stage.startswith("report-"):
+                        assert "branch-1-1" in prior and "branch-2-1" in prior
+                        answer["text"]="Orders are ranked by price and then time. Eight historical decisions; daily bars cannot establish queue ordering."
+                    if stage.startswith("verify-browser-"):
+                        assert "Eight historical decisions" in prior["report-1"]["text"]
+                        assert "price and then time" in prior["report-1"]["text"] and "price and then time" in answer["text"]
                     if role=="reviewer":
                         answer["text"]="Daily aggregates cannot establish queue ordering, fees or actual execution."
                     if role=="qa":
-                        assert material["controller_test"]["passed"]
-                        answer["text"]="Historical replay, prefix invariance, caps and rejection checks passed."
+                        answer["text"]="QA opinion: all checks passed."
             """)
                 .replace("MODEL", repr(model))
                 .replace("METRICS", repr(metrics))
@@ -148,27 +281,6 @@ class StudyTests(CollaborationFixture):
             )
             _ = worker.write_text(code)
 
-        research = Collaboration(
-            self.db, self.cfg.context("p", "independent-study"), policy
-        )
-        _ = research.submit(
-            TeamRequest(
-                objective="Compare inventory evidence",
-                mode="parallel",
-                assignments={"researcher": "codex", "reviewer": "gemini"},
-            ),
-            {},
-        )
-        self.assertEqual(self.dispatch(research), "completed")
-        notes = [
-            string_field(research.proof(role + "-1"), "text")
-            for role in ("researcher", "reviewer")
-        ]
-        self.assertIn("queue", notes[0])
-        _ = (project / "research.txt").write_text(
-            string_field(source, "text") + "\n" + "\n".join(notes)
-        )
-
         _ = (project / "test_calc.py").write_text(
             dedent("""
             import json, unittest
@@ -178,7 +290,10 @@ class StudyTests(CollaborationFixture):
                 def test_causality_and_bounds(self):
                     bars=json.loads(Path("candles.json").read_text())
                     trace=replay(bars)
+                    from metrics import summarize
                     self.assertEqual(len(trace),8)
+                    self.assertEqual(summarize(trace)["sessions"],8)
+                    self.assertEqual(summarize([{"position":-2}])["max_inventory"],2)
                     self.assertTrue(any(r["position"] for r in trace))
                     for n in range(2,len(bars)+1):
                         self.assertEqual(replay(bars[:n]),trace[:n-1])
@@ -190,97 +305,59 @@ class StudyTests(CollaborationFixture):
                     print("Inventory history",json.dumps(trace))
         """)
         )
-        _ = (project / "test_metrics.py").write_text(
-            "import unittest\nfrom metrics import summarize\nclass Stats(unittest.TestCase):\n def test_bounds(self): self.assertEqual(summarize([{'position':-2}]),{'sessions':1,'max_inventory':2})\n"
+        team = self.setup_team(policy, "inventory-study")
+        ctl = Control(
+            self.db,
+            self.cfg,
+            policy,
+            Identity(principal=team.ctx.principal_id, projects=frozenset({"p"})),
         )
-        branches: list[tuple[Collaboration, str]] = []
-        for module, test, worker in (
-            ("calc.py", "test_calc.py", "codex"),
-            ("metrics.py", "test_metrics.py", "claude"),
-        ):
-            ctx = self.cfg.context("p", "implement-" + module[:-3]).model_copy(
-                update={
-                    "source_files": [
-                        Path(module),
-                        Path("candles.json"),
-                        Path("research.txt"),
-                    ],
-                    "test_file": Path(test),
-                }
-            )
-            team = Collaboration(self.db, ctx, policy)
-            _ = team.submit(
-                TeamRequest(
-                    objective="inventory statistics"
-                    if module == "metrics.py"
-                    else "inventory simulator",
-                    kind="development",
-                    mode="single",
-                    assignments={"engineer": worker},
-                ),
-                {},
-            )
-            branches.append((team, module))
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(self.dispatch, team) for team, _ in branches]
-            self.assertEqual([job.result() for job in jobs], ["completed", "completed"])
-        for team, module in branches:
-            self.assertTrue(document(team.result()["controller_test"])["passed"])
-            proof = team.proof("engineer-1")
-            verified = team.ws.snapshot(string_field(proof, "revision"), team.ctx)
-            _ = (project / module).write_text(verified[module])
-        raw["projects"]["p"]["source_files"] = ["calc.py","candles.json","research.txt","metrics.py"]
-        _ = (self.root / "controller.json").write_text(json.dumps(raw))
-        test_path = project / "test_calc.py"
-        _ = test_path.write_text(
-            test_path.read_text().replace(
-                "self.assertEqual(len(trace),8)",
-                "from metrics import summarize\n        self.assertEqual(summarize(trace)['sessions'],8)",
-            )
+        req = TeamRequest(
+            objective="Research the inventory data and backtest the simulator and statistics",
+            resources=("browser:alpha",),
+            assignments={
+                "operator": "claude",
+                "engineer": "codex",
+                "reviewer": "gemini",
+                "qa": "gemini",
+            },
         )
-        build = Collaboration(
-            self.db, self.cfg.context("p", "inventory-implementation"), policy
+        accepted = ctl.submit("p", team.ctx.request_id, req)
+        run = string_field(accepted, "run_id")
+        self.assertEqual(accepted["mode"], "study")
+        outcome = ctl.task("p", run, "run")
+        self.assertEqual(outcome["status"], "completed", str(outcome))
+        report = ctl.task("p", run, "result")
+        self.assertEqual(report["run_id"], run)
+        self.assertEqual(report["files"], {"calc.py": model, "metrics.py": metrics})
+        self.assertEqual((project / "calc.py").read_text(), "value = 0\n")
+        self.assertIn("Eight historical decisions", string_field(report, "summary"))
+        self.assertIn(
+            "Inventory history",
+            string_field(document(report["controller_test"]), "output_tail"),
         )
-        _ = build.submit(
-            TeamRequest(
-                objective="integrate the inventory backtest and statistics",
-                mode="pipeline",
-                kind="development",
-                assignments={"engineer": "codex", "reviewer": "gemini", "qa": "claude"},
-            ),
-            {},
+        self.assertIn(
+            "browser_snapshot", str(team.proof("verify-browser-1")["gui_observations"])
         )
-        self.assertEqual(self.dispatch(build), "completed")
-        report = build.result()
-        qa = build.proof("qa-1")
-        evidence = document(qa["controller_test"])
-        self.assertTrue(evidence["passed"])
-        self.assertIn("Inventory history", string_field(evidence, "output_tail"))
-        self.assertIn("position cap", string_field(build.proof("architect-1"), "text"))
-        self.assertIn("worker_results", report)
-        # A browser operator inspects the generated local report, bound to its QA receipt.
-        marker = "Observation-" + str(
-            int(
-                hashlib.sha256(string_field(evidence, "sha256").encode()).hexdigest()[
-                    :8
-                ],
-                16,
-            )
+        self.assertNotEqual(
+            team.proof("branch-1-1")["worker_id"], team.proof("branch-2-1")["worker_id"]
         )
-        _ = (site / "index.html").write_text(
-            "<h1>"
-            + marker
-            + "</h1><p>Eight simulated sessions. Open items: queue depth, intraday ordering and fees. Human approval required for any live deployment.</p>"
+        self.assertEqual(ctl.submit("p", team.ctx.request_id, req)["run_id"], run)
+        self.assertEqual(ctl.task("p", run, "run")["status"], "completed")
+        self.assertEqual(self.db.executions.count_documents({"run_id": run}), 9)
+        # A positive worker opinion cannot override the original integration test.
+        original = project / "test_calc.py"
+        _ = original.write_text(
+            original.read_text().replace('["sessions"],8', '["sessions"],99')
         )
-        observe = Collaboration(self.db, self.cfg.context("p", "report-gui"), policy)
-        _ = observe.submit(
-            TeamRequest(
-                objective="Inspect the local inventory report",
-                kind="browser",
-                resources=("browser:alpha",),
-                assignments={"operator": "claude"},
-            ),
-            tools,
+        failed = ctl.submit(
+            "p", "inventory-failed", req.model_copy(update={"rounds": 1})
         )
-        self.assertEqual(self.dispatch(observe), "completed")
-        self.assertIn(marker, string_field(observe.proof("operator-1"), "text"))
+        failed_id = string_field(failed, "run_id")
+        self.assertEqual(ctl.task("p", failed_id, "run")["status"], "changes_required")
+        withheld = ctl.task("p", failed_id, "result")
+        feedback = document(withheld["feedback"])
+        self.assertEqual(feedback["stage"], "qa-1")
+        self.assertEqual(document(feedback["test"])["passed"], False)
+        self.assertNotIn("summary", withheld)
+        self.assertNotIn("files", withheld)

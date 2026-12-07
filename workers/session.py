@@ -39,9 +39,9 @@ class NativeSession:
 
 
 @contextmanager
-def turn_workspace(session: NativeSession | None) -> Generator[Path, None, None]:
+def turn_workspace(session: NativeSession | None, *, root: Path | None = None) -> Generator[Path, None, None]:
     if session is None:
-        with tempfile.TemporaryDirectory(prefix="worker-turn-") as temp:
+        with tempfile.TemporaryDirectory(dir=root, prefix="worker-turn-") as temp:
             yield Path(temp).resolve()
         return
     session.directory.mkdir(mode=0o700, exist_ok=True, parents=True)

@@ -9,7 +9,7 @@ import threading
 import time
 
 from core.control import Control
-from core.controller_config import DesktopBinding
+from core.controller_config import BrowserBinding, DesktopBinding
 from core.documents import Document
 from core.emergency import check_running
 from tools.computer_use.desktop import Desktop
@@ -26,7 +26,10 @@ def binding(ctl: Control, project: str, key: str) -> tuple[DesktopBinding, Polic
 
 def screenshot(ctl: Control, project: str, key: str) -> bytes:
     item, policy = binding(ctl, project, key)
-    token = item.grant_file.read_text().strip()
+    try:
+        token = item.grant_file.read_text().strip()
+    except FileNotFoundError:
+        raise ValueError("Desktop screenshot requires an active grant") from None
     with policy.action(token, "screenshot"):
         result = Desktop(policy).perform("screenshot", {})
     if not isinstance(result, bytes):
@@ -66,6 +69,30 @@ class Viewers:
                     "--rfb-port",
                     str(item.rfb_port or 5900 + policy.display),
                 ]
+                cfg = ctl.config(project)
+                browsers = {
+                    name: b
+                    for name, b in cfg.project_tools[project].items()
+                    if name.startswith("browser:") and isinstance(b, BrowserBinding)
+                }
+                default = "browser:" + project
+                if default in browsers or len(browsers) == 1:
+                    name = default if default in browsers else next(iter(browsers))
+                    browser = browsers[name].model_copy(
+                        update={
+                            "display": policy.display,
+                            "authority": policy.directory / "Xauthority",
+                            "persistent": False,
+                        }
+                    )
+                    cmd += [
+                        "--browser-args",
+                        *browser.args(name.removeprefix("browser:")),
+                        "--permission-project",
+                        cfg.permission_project(project),
+                        "--resource-root",
+                        str(cfg.resource_root),
+                    ]
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
@@ -73,7 +100,13 @@ class Viewers:
                     stderr=subprocess.DEVNULL,
                     env={
                         k: os.environ[k]
-                        for k in ("HOME", "PATH", "LANG", "AIOS_STATE_DIR")
+                        for k in (
+                            "HOME",
+                            "PATH",
+                            "LANG",
+                            "AIOS_STATE_DIR",
+                            "AIOS_BROWSER_PATH",
+                        )
                         if k in os.environ
                     },
                 )

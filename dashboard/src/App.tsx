@@ -1,13 +1,20 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { parse, stringify, parseNumberAndBigInt } from "lossless-json";
+import { ProjectWorkers } from "./ProjectWorkers";
+import { ProjectLimits } from "./ProjectLimits";
 import { createRoot } from "react-dom/client";
 import "./style.css";
+import { ProjectPermissions } from "./ProjectPermissions";
 
 type Row = Record<string, unknown>;
 type Tab =
   | "tasks"
   | "approvals"
+  | "workers"
   | "agents"
   | "sessions"
+  | "limits"
+  | "permissions"
   | "desktops"
   | "accounts"
   | "drafts"
@@ -19,8 +26,11 @@ const tabs: Record<Tab, string> = {
   tasks: "任务",
   approvals: "审批",
   agents: "智能体",
+  workers: "项目 Worker",
   sessions: "会话",
   desktops: "桌面",
+  permissions: "项目权限",
+  limits: "项目限额",
   accounts: "外部账号",
   drafts: "草稿",
   publications: "发布记录",
@@ -28,6 +38,15 @@ const tabs: Record<Tab, string> = {
   models: "模型",
   usage: "用量",
 };
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 function App() {
   const [secret, setSecret] = useState(""),
     [token, setToken] = useState(""),
@@ -49,31 +68,63 @@ function App() {
     [refresh, setRefresh] = useState(0),
     [health, setHealth] = useState<Row>({}),
     [busy, setBusy] = useState(false);
-  async function api(
-    path: string,
-    method = "GET",
-    body?: unknown,
-    signal?: AbortSignal,
-  ) {
-    const res = await fetch(path, {
-      method,
-      signal,
-      headers: {
-        Authorization: "Bearer " + token,
-        ...(body ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok)
-      throw Error(
-        res.status === 401
-          ? "身份令牌无效"
-          : res.status === 403
-            ? "当前身份无权执行此操作"
-            : "操作未完成，请核对参数和当前状态",
-      );
-    return res.json();
-  }
+  const api = useCallback(
+    async (
+      path: string,
+      method = "GET",
+      body?: unknown,
+      signal?: AbortSignal,
+    ) => {
+      const quota = /^\/projects\/[^/]+\/limits$/.test(path);
+      const res = await fetch(path, {
+        method,
+        signal,
+        headers: {
+          Authorization: "Bearer " + token,
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        body: body
+          ? quota
+            ? stringify(body)
+            : JSON.stringify(body)
+          : undefined,
+      });
+      if (quota && method === "PUT" && res.status === 429)
+        throw new ApiError(
+          429,
+          "磁盘上限无法启用，请核对项目专用卷的挂载、容量和资源目录",
+        );
+      if (quota && method === "PUT" && res.status === 409)
+        throw new ApiError(
+          409,
+          "无法保存限额，请检查该挂载卷是否已分配给其他项目",
+        );
+      if (/\/(claude|codex)-model\?/.test(path) && res.status === 409)
+        throw new ApiError(
+          409,
+          "模型验证未通过，请核对模型 ID、本机 CLI 登录和可用额度",
+        );
+      if (!res.ok)
+        throw new ApiError(
+          res.status,
+          res.status === 401
+            ? "身份令牌无效"
+            : res.status === 403
+              ? "当前身份无权执行此操作"
+              : res.status === 423
+                ? "项目权限正在使用，请结束本项目的浏览器、桌面会话或接管后再保存"
+                : res.status === 412
+                  ? "权限已被修改，请重新加载后再编辑"
+                  : res.status === 422 && path.endsWith("/permissions")
+                    ? "请填写有效的公网 HTTPS 来源，每行一个，仅包含主机和可选端口"
+                    : "操作未完成，请核对参数和当前状态",
+        );
+      return quota
+        ? parse(await res.text(), null, parseNumberAndBigInt)
+        : await res.json();
+    },
+    [token],
+  );
   function url(path: string) {
     return (
       path +
@@ -119,11 +170,12 @@ function App() {
       });
     return () => a.abort();
   }, [token, project]);
+  const projectSettings = tab === "permissions" || tab === "limits" || tab === "workers";
   useEffect(() => {
     setRows([]);
     setDetail(null);
     setImage("");
-    if (!project || !token) return;
+    if (!project || !token || projectSettings) return;
     const a = new AbortController();
     if (tab === "events") {
       let retry: ReturnType<typeof setTimeout>;
@@ -217,6 +269,7 @@ function App() {
         "详情",
     );
   const signout = () => {
+    setTab("tasks");
     setToken("");
     setProjects([]);
     setProject("");
@@ -266,15 +319,20 @@ function App() {
           </select>
         </label>
         <nav>
-          {Object.entries(tabs).map(([k, t]) => (
-            <button
-              key={k}
-              className={tab === k ? "sel" : ""}
-              onClick={() => setTab(k as Tab)}
-            >
-              {t}
-            </button>
-          ))}
+          {Object.entries(tabs)
+            .filter(
+              ([k]) =>
+                (k !== "permissions" && k !== "limits" && k !== "workers") || !!health.admin,
+            )
+            .map(([k, t]) => (
+              <button
+                key={k}
+                className={tab === k ? "sel" : ""}
+                onClick={() => setTab(k as Tab)}
+              >
+                {t}
+              </button>
+            ))}
         </nav>
         <button onClick={signout}>退出登录</button>
       </aside>
@@ -345,9 +403,7 @@ function App() {
                   request: crypto.randomUUID(),
                   task: {
                     objective: input,
-                    ...(resource
-                      ? { kind: resource.split(":")[0], resources: [resource] }
-                      : {}),
+                    ...(resource ? { resources: [resource] } : {}),
                     ...(mode ? { mode } : {}),
                     ...(agent ? { assignments: { [role]: agent } } : {}),
                   },
@@ -366,9 +422,10 @@ function App() {
                   "parallel",
                   "debate",
                   "review_repair",
+                  "study",
                 ].map((m) => (
                   <option key={m} value={m}>
-                    {m || "自动"}
+                    {m === "study" ? "综合研究与交付" : m || "自动"}
                   </option>
                 ))}
               </select>
@@ -425,6 +482,106 @@ function App() {
             </button>
           </form>
         )}
+        {tab === "models" &&
+          !!health.admin &&
+          ((rows[0]?.profiles as Row[]) || [])
+            .filter(
+              (p) =>
+                (p.auth === "claude_cli" || p.auth === "codex_cli") &&
+                p.selectable &&
+                p.enabled,
+            )
+            .map((p) => (
+              <section key={String(p.id) + ":" + String(p.model)}>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const model = String(
+                      new FormData(e.currentTarget).get("model") || "",
+                    ).trim();
+                    void act(() =>
+                      api(
+                        url(
+                          "/admin/models/" +
+                            encodeURIComponent(String(p.id)) +
+                            (p.auth === "codex_cli"
+                              ? "/codex-model"
+                              : "/claude-model"),
+                        ),
+                        "PUT",
+                        { model },
+                      ),
+                    );
+                  }}
+                >
+                  <label>
+                    {p.auth === "codex_cli" ? "Codex" : "Claude"} CLI{" "}
+                    {p.id === rows[0]?.primary ? "主模型" : "备用模型"} ID
+                    <input
+                      name="model"
+                      required
+                      defaultValue={String(p.model)}
+                    />
+                  </label>
+                  <button disabled={busy}>
+                    {busy ? "正在验证…" : "验证并启用"}
+                  </button>
+                </form>
+                <small>
+                  通过本机 CLI
+                  登录发送公开测试样例。验证成功后，此配置对所有项目生效。
+                </small>
+              </section>
+            ))}
+        {tab === "models" &&
+          !!health.admin &&
+          ((rows[0]?.call_limits as Row[]) || []).map((limit) => (
+            <section key={String(limit.group)}>
+              <h3>模型额度组 · {String(limit.group)}</h3>
+              <p>
+                所有项目共用，按 UTC 日计数。今日已调用 {String(limit.calls)}{" "}
+                次， 当前
+                {limit.max_calls == null
+                  ? "不限额"
+                  : `上限为 ${limit.max_calls} 次`}
+                。
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const value = String(
+                    new FormData(e.currentTarget).get("max_calls") ?? "",
+                  );
+                  void act(() =>
+                    api(
+                      url(
+                        "/admin/model-groups/" +
+                          encodeURIComponent(String(limit.group)) +
+                          "/call-limit",
+                      ),
+                      "PUT",
+                      { max_calls: value === "" ? null : Number(value) },
+                    ),
+                  );
+                }}
+              >
+                <label>
+                  模型组每日调用上限
+                  <input
+                    key={String(limit.max_calls)}
+                    name="max_calls"
+                    type="number"
+                    min={0}
+                    max={1000000}
+                    step={1}
+                    placeholder="留空即不限额"
+                    defaultValue={String(limit.max_calls ?? "")}
+                  />
+                </label>
+                <button disabled={busy}>保存调用上限</button>
+              </form>
+            </section>
+          ))}
         {((tab === "accounts" && !!health.admin) || tab === "drafts") && (
           <details>
             <summary>{tab === "accounts" ? "登记账号" : "录入草稿"}</summary>
@@ -451,28 +608,40 @@ function App() {
             </form>
           </details>
         )}
-        <section>
-          {rows.length === 0 ? (
-            <p className="empty">暂无{tabs[tab]}记录</p>
+        {projectSettings ? (
+          project &&
+          !!health.admin &&
+          (tab === "workers" ? (
+            <ProjectWorkers key={project} project={project} api={api} />
+          ) : tab === "limits" ? (
+            <ProjectLimits key={project} project={project} api={api} />
           ) : (
-            rows.map((r, i) => (
-              <button className="row" key={i} onClick={() => void inspect(r)}>
-                <strong>{label(r)}</strong>
-                <span>
-                  {String(
-                    r.status ||
-                      (r.queue as Row)?.outcome ||
-                      (r.queue as Row)?.state ||
-                      r.platform ||
-                      r.state ||
-                      "查看",
-                  )}
-                </span>
-              </button>
-            ))
-          )}
-        </section>
-        {detail && (
+            <ProjectPermissions key={project} project={project} api={api} />
+          ))
+        ) : (
+          <section>
+            {rows.length === 0 ? (
+              <p className="empty">暂无{tabs[tab]}记录</p>
+            ) : (
+              rows.map((r, i) => (
+                <button className="row" key={i} onClick={() => void inspect(r)}>
+                  <strong>{label(r)}</strong>
+                  <span>
+                    {String(
+                      r.status ||
+                        (r.queue as Row)?.outcome ||
+                        (r.queue as Row)?.state ||
+                        r.platform ||
+                        r.state ||
+                        "查看",
+                    )}
+                  </span>
+                </button>
+              ))
+            )}
+          </section>
+        )}
+        {!projectSettings && detail && (
           <article>
             <button className="close" onClick={() => setDetail(null)}>
               关闭
@@ -632,7 +801,9 @@ function App() {
                 <>
                   <button
                     disabled={busy}
-                    onClick={() =>
+                    onClick={() => {
+                      setError("");
+                      setImage("");
                       void api(
                         url(
                           "/desktops/" +
@@ -642,8 +813,14 @@ function App() {
                         "POST",
                       )
                         .then((v) => setImage(v.png))
-                        .catch((e) => setError(e.message))
-                    }
+                        .catch((e) =>
+                          setError(
+                            e instanceof ApiError && e.status === 409
+                              ? "截图需要有效的桌面操作授权。要直接查看桌面，请点击“接管桌面”。"
+                              : e.message,
+                          ),
+                        );
+                    }}
                   >
                     查看截图
                   </button>
@@ -676,6 +853,7 @@ function App() {
                       return;
                     }
                     viewer.opener = null;
+                    setError("");
                     void api(
                       url(
                         "/desktops/" +

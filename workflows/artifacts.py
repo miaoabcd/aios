@@ -77,7 +77,11 @@ def verified_task_result(root: Path, prepare: Document, review: Document) -> Doc
     text_ref = Path(ref).with_name("review.txt").as_posix()
     opinion = _verified_file(run_dir, text_ref, string_field(review, "text_sha256")).decode("utf-8")
     reviewer = evidence["workers"]["reviewer"]
+    tests: Document = {"file": evidence["test_file"], "before_exit_code": evidence["before"]["exit_code"],
+                       "after_exit_code": evidence["after"]["exit_code"]}
+    if cargo := evidence.get("cargo"):
+        tests.update(command=cargo["command"], lock_sha256=cargo["inputs"]["Cargo.lock"],
+                     before=cargo["before"], after=cargo["after"])
     return {"patch": evidence["patch"], "patch_sha256": evidence["patch_sha256"],
-            "tests": {"file": evidence["test_file"], "before_exit_code": evidence["before"]["exit_code"],
-                      "after_exit_code": evidence["after"]["exit_code"]},
+            "tests": tests,
             "review": {"worker_id": reviewer["id"], "engine": reviewer["engine"], "text": opinion}}

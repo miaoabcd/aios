@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from core.documents import load_document, string_field
 from tests.workspace import WorkspaceTest, override
-from workers.claude import run_claude_review
+from workers.claude import run_claude, run_claude_review
 
 
 class ClaudeReviewTest(WorkspaceTest):
@@ -20,7 +20,7 @@ class ClaudeReviewTest(WorkspaceTest):
         self.home.mkdir()
         self.bin_dir.mkdir()
 
-    def review(self, stdout: str, exit_code: int = 0):
+    def install_reply(self, stdout: str, exit_code: int = 0):
         # Record the real subprocess invocation separately from its simulated reply.
         cli = self.bin_dir / "claude"
         _ = cli.write_text(
@@ -35,10 +35,31 @@ sys.exit({exit_code})
             encoding="utf-8",
         )
         cli.chmod(0o700)
+
+    def review(self, stdout: str, exit_code: int = 0):
+        self.install_reply(stdout, exit_code)
         return run_claude_review(
             "补丁、原测试和验证日志", self.root / "logs",
             worker_home=self.home, worker_path=str(self.bin_dir),
         )
+
+    def test_structured_turn_requires_a_separate_result_object(self):
+        work = self.root / "work"
+        work.mkdir()
+        envelope: dict[str, object] = {"type": "result", "subtype": "success", "is_error": False,
+                                       "result": 'Prose followed by {"text":"unverified"}'}
+        schema: dict[str, object] = {"type": "object", "properties": {"text": {"type": "string"}}}
+        for structured in (None, {"text": "verified"}):
+            if structured is not None:
+                envelope["structured_output"] = structured
+            self.install_reply(json.dumps(envelope))
+            reply = run_claude("Observe the page", work, self.root / "logs", worker_home=self.home,
+                               worker_path=str(self.bin_dir), read_only=True, response_schema=schema)
+            if structured is None:
+                self.assertEqual(reply.status, "invalid_output")
+            else:
+                self.assertEqual(reply.status, "review_received")
+                self.assertEqual(load_document(reply.text or ""), structured)
 
     def test_receives_review_with_tools_disabled_and_only_supplied_materials(self):
         text = "需修改。\n\n请核对负数用例。"

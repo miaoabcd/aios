@@ -18,6 +18,7 @@ from workflows.verification import VerifierError
 _STATUS_TEXT = {
     "received": "已收到任务请求。",
     "accepted": "计划已受理。",
+    "waiting_budget": "已达项目限额。额度恢复后可用 /resume 和任务 ID 继续。",
     "cancel_requested": "已请求取消，正在等待执行停止确认。",
     "cancelled": "任务已取消。",
     "prepare_started": "控制层已领取实现与验证任务。",

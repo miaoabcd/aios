@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -16,8 +17,10 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from typing_extensions import NotRequired, Required, TypedDict
 
 from core.cancellation import TaskCancelled, monitor_cancellation
-from core.documents import Document, document
+from core.documents import Document, document, string_field
 from core.emergency import stopped
+from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.project_workers import ProjectWorkers
 from workers.mcp import StdioTool
 from workers.session import NativeSession
 
@@ -45,6 +48,7 @@ class _Task(TypedDict):
     engineer: str
     reviewer: str
     worker_engines: NotRequired[dict[str, str]]
+    cargo_inputs: NotRequired[dict[str, str]]
 
 
 _TASK = TypeAdapter(_Task)
@@ -142,10 +146,18 @@ class MongoFixWorkflow:
         if decision is not None:
             raise TaskCancelled()
 
+    def _reserve(self, run_id: str, stage: str, *, call: bool = False) -> None:
+        row = self.runs.find_one({"_id": run_id}, {"project_id": 1, "project": 1})
+        if row and isinstance(project_id := row.get("project_id"), str):
+            budget = ProjectBudget(self.runs.database, project_id, Path(string_field(row, "project")), self.log_root)
+            budget.reserve(f"{run_id}/{stage}", call=call)
+
     def _once(self, run_id: str, stage: str, execute: Callable[[], Document]) -> Document:
         operation = f"{run_id}/{stage}"
         if self.lease is not None:
             self.lease.check(boundary=True)
+        if not self.executions.find_one({"_id": operation}, {"_id": 1}):
+            self._reserve(run_id, stage)
         guard = self.lease.stage_fields() if self.lease is not None else {}
         try:
             _ = self.executions.insert_one({"_id": operation, "run_id": run_id, "stage": stage,
@@ -169,6 +181,11 @@ class MongoFixWorkflow:
                 if sealed.matched_count != 1:
                     self._check_cancel(run_id)
                     raise RecoveryError(f"{operation}: missing run")
+        except ProjectLimitReached:
+            # The call reservation runs before the native process starts. Release only our claim.
+            fence = self.lease.stage_filter() if self.lease is not None else {}
+            _ = self.executions.delete_one({"_id": operation, "state": "started", **fence})
+            raise
         except TaskCancelled:
             result = {"status": "cancelled"}
         guard = self.lease.stage_filter() if self.lease is not None else {}
@@ -206,11 +223,14 @@ class MongoFixWorkflow:
                 worker = self.workers.get(task[role])
                 if worker is None or worker.engine != task["worker_engines"][role]:
                     raise RecoveryError(f"{run_id}: registered {role} engine differs from the admitted plan")
+        roster = ProjectWorkers.model_validate({"workers": record.get("project_workers")})
+        workers = {name: replace(worker, model=roster.model_for(name)) for name, worker in self.workers.items() if roster.includes(name)}
         result = run_local_fix(
             task["task"], Path(task["project"]), self.log_root,
             source_files=[Path(name) for name in task["sources"]], test_file=Path(task["test"]),
-            engineer=task["engineer"], reviewer=task["reviewer"], workers=self.workers,
+            engineer=task["engineer"], reviewer=task["reviewer"], workers=workers, cargo_inputs=task.get("cargo_inputs"),
             worker_path=self.worker_path, timeout=self.timeout, defer_review=True, engineer_tools=self.engineer_tools,
+            before_engineer=lambda: self._reserve(run_id, "prepare/call", call=True),
             engineer_session=self.lease.session("engineer", task["engineer"], self.workers[task["engineer"]]) if self.lease else None,
         )
         saved: Document = {"status": result.status, "run_dir": result.run_dir.name, "error": result.error}
@@ -243,11 +263,15 @@ class MongoFixWorkflow:
             failure: Document = {"status": "verifier_error", "review_ref": None, "error": str(exc)}
             return self._review_state(run_id, self._once(run_id, "review", lambda: failure))
         reader = select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
+        plan = self.runs.find_one({"_id": run_id}, {"project_workers": 1}) or {}
+        roster = ProjectWorkers.model_validate({"workers": plan.get("project_workers")})
+        reader = replace(reader, model=roster.model_for(assignment["id"]))
         if reader.engine != assignment["engine"]:
             raise RecoveryError(f"{run_id}: registered reviewer engine has changed")
 
         def perform() -> Document:
             session = self.lease.session("reviewer", assignment["id"], reader) if self.lease else None
+            self._reserve(run_id, "review/call", call=True)
             reply = request_review(reader, materials, run_dir, self.worker_path, self.timeout, session)
             stdout = reply.output.stdout_path
             result: Document = {"status": "review_failed", "review_ref": str(stdout.relative_to(run_dir)), "error": reply.error}

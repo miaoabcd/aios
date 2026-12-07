@@ -18,11 +18,50 @@ from core.control import Access, Control, private_file
 from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
 from core.locks import locked
+from core.project_budget import ProjectLimitReached
+from core.project_workers import ProjectWorkers
 from core.team_policy import Management, Role, TeamRequest
 from tools.local_tasks import Arguments, execute
 from tools.telegram_ingress import TelegramRoutes, receive_update
+from tools.telegram_permissions import manage_permissions
 from tools.telegram_reply import build_reply
 from workflows.verification import RecoveryError
+
+
+def _command_help(ctl: Control, chat: int) -> str:
+    lines = [
+        "用 /projects 查看项目，用 /use <项目> 切换，或用 /new <名称> 创建项目。",
+        "选好项目后，直接发送任务描述即可，例如「整理上月报表并列出三项主要变化」。",
+        "",
+        "选择团队和工具",
+        "/agents 查看 Worker 和角色，/agent <Worker> [角色] 指定执行者。",
+        "/mode <模式> 选择 single、pipeline、parallel、debate、review_repair 或 study（综合研究与交付）。",
+        "/resource 查看浏览器和桌面资源，/resource <资源> 选择，/resource auto 恢复自动选择。",
+        "",
+        "跟进任务",
+        "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
+        "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
+        "/pause <任务ID> 暂停，/resume <任务ID> 恢复，/stop <任务ID> 停止。",
+        "/sessions 列出会话，/desktop 查看接管方式，/screenshot [桌面资源] 获取截图。",
+        "",
+        "审批和发布",
+        "/approvals 列出待办，/approval <引用> 查看详情。核对后用 /approve <引用> 或 /reject <引用>。",
+        "/accounts 查看账号，/account_status <账号ID> 查看状态，/drafts 查看草稿，/publications 查看发布记录。",
+    ]
+    if ctl.actor.principal == f"telegram-{chat}":
+        lines.extend(["", "/fix <修复描述> 提交代码修复任务。"])
+    if ctl.actor.admin:
+        lines.extend(
+            [
+                "",
+                "管理员命令",
+                "/permissions 查看项目允许的网站和桌面应用。",
+                "查看后用 /permissions allow <资源> <值> 授权，或用 /permissions deny <资源> <值> 收回权限。",
+                "/stopall 紧急停止所有任务。",
+            ]
+        )
+    lines.extend(["", "随时发送 /help 可以再次查看。"])
+    return "\n".join(lines)
 
 
 class Bot:
@@ -61,6 +100,7 @@ class Bot:
                     )
                 elif method == "sendDocument":
                     attachment = document(params.pop("document"))
+                    filename = string_field(attachment, "filename")
                     response = client.post(
                         self.base + method,
                         data={
@@ -71,9 +111,11 @@ class Bot:
                         },
                         files={
                             "document": (
-                                string_field(attachment, "filename"),
+                                filename,
                                 string_field(attachment, "content").encode(),
-                                "application/json",
+                                "text/plain"
+                                if filename.endswith(".txt")
+                                else "application/json",
                             )
                         },
                     )
@@ -104,12 +146,22 @@ class Gateway:
         self.access: Access = access
         self.bot: Bot = bot
 
-    def deliver(self, key: str, payload: Document) -> str:
+    def delivery_id(self, key: str) -> str:
+        return f"{self.access.bot_id}/{key}"
+
+    def deliver(
+        self, key: str, payload: Document, *, receipt_only: bool = False
+    ) -> str:
         # Telegram has no idempotency header. Uncertain deliveries stay on the ledger.
-        ident = f"{self.access.bot_id}/{key}"
+        ident = self.delivery_id(key)
         try:
             _ = self.db.bot_deliveries.insert_one(
-                {"_id": ident, "status": "SENDING", "chat_id": payload["chat_id"]}
+                {
+                    "_id": ident,
+                    "status": "SENDING",
+                    "chat_id": payload["chat_id"],
+                    "receipt_only": receipt_only,
+                }
             )
         except DuplicateKeyError:
             row = self.db.bot_deliveries.find_one({"_id": ident}, {"status": 1})
@@ -162,10 +214,12 @@ class Gateway:
             or sender.get("is_bot") is not False
             or room.get("type") != "private"
             or {"sender_chat", "business_connection_id", "via_bot"} & msg.keys()
-            or str(chat) not in self.access.telegram
         ):
             return
-        control = self.control(chat)
+        try:
+            control = self.control(chat)
+        except PermissionError:
+            return
         text = msg.get("text")
         if not isinstance(text, str) or not text.strip():
             return
@@ -198,7 +252,16 @@ class Gateway:
             if not row:
                 return
             if row["status"] == "PREPARED":
-                _ = self.deliver(source, document(row["reply"]))
+                reply = document(row["reply"])
+                if cmd in ("/help", "/start"):
+                    reply["text"] = _command_help(control, chat)
+                if cmd == "/permissions":
+                    try:
+                        control.admin()
+                        _ = control.config(string_field(row, "project"))
+                    except (PermissionError, ValueError):
+                        return
+                _ = self.deliver(source, reply)
                 return
             if cmd.startswith("/") and cmd != "/fix":
                 reply = {
@@ -206,7 +269,9 @@ class Gateway:
                     "method": "sendMessage",
                     "text": "此指令已被领取。请通过状态或审批记录核对执行结果。",
                 }
-                _ = self.deliver(source, reply)
+                if cmd == "/permissions":
+                    reply["text"] = "此指令已被领取，请发送 /permissions 核对当前权限。"
+                _ = self.deliver(source, reply, receipt_only=True)
                 return
             project = string_field(row, "project")
             prefs = document(row["prefs"])
@@ -226,15 +291,22 @@ class Gateway:
                     **address,
                     "method": "sendDocument",
                     "caption": cmd,
-                    "document": {"filename": "details.json", "content": body},
+                    "document": {
+                        "filename": "permissions.txt"
+                        if cmd == "/permissions"
+                        else "details.json",
+                        "content": body,
+                    },
                 }
             else:
                 reply = {**address, "method": "sendMessage", "text": body}
+        except ProjectLimitReached as exc:
+            reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
         except (ValueError, PermissionError, KeyError):
             reply = {
                 **address,
                 "method": "sendMessage",
-                "text": "请求未获受理，请核对权限、项目和当前状态。",
+                "text": "请求未获受理，请核对权限、项目和当前状态。发送 /help 查看用法。",
             }
         _ = self.db.bot_commands.update_one(
             {"_id": source}, {"$set": {"status": "PREPARED", "reply": reply}}
@@ -262,7 +334,19 @@ class Gateway:
         args: str,
         update: Document,
     ) -> object:
-        pref = {"_id": f"{self.access.bot_id}/{chat}"}
+        pref_id = f"{self.access.bot_id}/{chat}"
+        pref = {"_id": pref_id}
+        if cmd in ("/help", "/start"):
+            return _command_help(ctl, chat)
+        if cmd == "/permissions":
+            return manage_permissions(
+                ctl,
+                project,
+                pref_id,
+                self.delivery_id(f"{pref_id}/{number}"),
+                prefs,
+                args,
+            )
         if cmd == "/projects":
             return ctl.projects()
         if cmd == "/new":
@@ -271,13 +355,15 @@ class Gateway:
             _ = ctl.config(args)
             _ = self.db.bot_preferences.update_one(
                 pref,
-                {"$set": {"project": args}, "$unset": {"resource": ""}},
+                {
+                    "$set": {"project": args},
+                    "$unset": {"resource": "", "permission_view": "", "agent": "", "agent_role": ""},
+                },
                 upsert=True,
             )
             return {"project": args}
         if cmd == "/stopall":
             return ctl.stop()
-        scope = ctl.scope(project)
         request = f"tg-{self.access.bot_id}-{chat}-{number}"
         if cmd == "/resource":
             choices = ctl.config(project).project_tools.get(project, {})
@@ -292,20 +378,24 @@ class Gateway:
             )
             return {"resource": args}
         if cmd in ("/mode", "/agent"):
+            ctx = ctl.context(project)
             if cmd == "/mode" and args not in (
                 "single",
                 "pipeline",
                 "parallel",
                 "debate",
                 "review_repair",
+                "study",
             ):
                 raise ValueError("Unknown mode")
             if cmd == "/agent":
                 name, _, position = args.partition(" ")
-                if name not in ctl.policy.agents:
+                roster = ProjectWorkers.load(self.db, project, ctx.project)
+                agent = ctl.policy.agents.get(name)
+                if not agent or not agent.enabled or not roster.includes(name):
                     raise ValueError("Unknown agent")
                 role = TypeAdapter(Role).validate_python(position) if position else None
-                if role and role not in ctl.policy.agents[name].roles:
+                if role and role not in agent.roles:
                     raise ValueError("Role unavailable")
                 _ = self.db.bot_preferences.update_one(
                     pref, {"$set": {"agent": name, "agent_role": role}}, upsert=True
@@ -354,7 +444,7 @@ class Gateway:
                         project=project,
                         request=request,
                         task=args,
-                        engineer=str(prefs.get("agent", "codex")),
+                        engineer=string_field(prefs, "agent") if prefs.get("agent") else None,
                     ),
                 )
             return "已收到任务请求。\n任务 " + receipt["run_id"]
@@ -375,11 +465,11 @@ class Gateway:
         if cmd == "/logs":
             return [r for r in ctl.events(project) if r.get("run_id") == args]
         if cmd == "/agents":
-            return ctl.team(project, request).registry.inventory("internal")
+            return ctl.inventory(project)
         if cmd == "/sessions":
             return list(
                 self.db.sessions.find(
-                    scope, {"_id": 0, "role": 1, "worker": 1, "run_id": 1}
+                    ctl.scope(project), {"_id": 0, "role": 1, "worker": 1, "run_id": 1}
                 )
             )
         if cmd == "/screenshot":
@@ -394,7 +484,7 @@ class Gateway:
             return base64.b64encode(screenshot(ctl, project, key)).decode()
         if cmd == "/desktop":
             return {
-                "resources": list(ctl.cfg.project_tools.get(project, {})),
+                "resources": list(ctl.config(project).project_tools.get(project, {})),
                 "access": "通过本机控制台或 SSH 隧道接管",
             }
         if cmd in ("/approval", "/approvals"):
@@ -414,7 +504,7 @@ class Gateway:
                     {
                         "$set": {
                             "hash": row["action_hash"],
-                            "delivery": f"{self.access.bot_id}/{self.access.bot_id}/{chat}/{number}",
+                            "delivery": self.delivery_id(f"{pref_id}/{number}"),
                         }
                     },
                     upsert=True,
@@ -436,7 +526,7 @@ class Gateway:
             service = ctl.publishing(project).accounts
             return [
                 service.info(string_field(row, "_id"))
-                for row in self.db.accounts.find(scope, {"_id": 1})
+                for row in self.db.accounts.find(service.scope, {"_id": 1})
             ]
         if cmd == "/account_status":
             return ctl.publishing(project).accounts.info(args)
@@ -444,16 +534,21 @@ class Gateway:
             return list(
                 self.db["content_drafts" if cmd == "/drafts" else "publications"]
                 .find(
-                    scope, {"_id": 1, "snapshot": 1, "status": 1, "external_post_id": 1}
+                    ctl.scope(project), {"_id": 1, "snapshot": 1, "status": 1, "external_post_id": 1}
                 )
                 .limit(100)
             )
         if cmd.startswith("/"):
-            raise ValueError("Unknown command")
+            return "未知命令。发送 /help 查看可用命令。"
         task: Document = {"objective": cmd + (" " + args if args else "")}
         if isinstance(prefs.get("resource"), str):
             resource = string_field(prefs, "resource")
-            task.update(kind=resource.partition(":")[0], resources=[resource])
+            task["resources"] = [resource]
+            if (
+                prefs.get("mode") != "study"
+                and not TeamRequest.model_validate(task).requests_study()
+            ):
+                task["kind"] = resource.partition(":")[0]
         if "mode" in prefs:
             task["mode"] = prefs["mode"]
         if "agent" in prefs:
@@ -535,7 +630,7 @@ class Gateway:
                 }
             first = f"{self.access.bot_id}/{chat}/{row['number']}"
             sent = self.db.bot_deliveries.find_one(
-                {"_id": f"{self.access.bot_id}/{first}", "status": "SENT"}
+                {"_id": self.delivery_id(first), "status": "SENT"}
             )
             if not sent:
                 continue

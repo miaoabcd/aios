@@ -15,7 +15,8 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document, is_document, load_document, string_field
-from core.team_policy import DataClass, Management, Profile, digest
+from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.team_policy import DataClass, Management, ModelCallLimit, Profile, digest
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -42,13 +43,59 @@ def retry_delay(value: str | None) -> float:
 
 
 class ModelManager:
-    def __init__(self, db: Database[Document], policy: Management):
+    def __init__(
+        self,
+        db: Database[Document],
+        policy: Management,
+        budget: ProjectBudget | None = None,
+    ):
         self.db: Database[Document] = db
         self.policy: Management = policy
+        self.budget: ProjectBudget | None = budget
+
+    def model_override_key(self, name: str) -> str:
+        auth = self.policy.profiles[name].auth
+        return digest(
+            [auth.replace("_", "-") + "-model", self.policy.fingerprint(), name]
+        )
+
+    def profile(self, name: str, candidate: str | None = None) -> Profile:
+        profile = self.policy.profiles[name]
+        if profile.auth not in ("claude_cli", "codex_cli"):
+            if candidate is not None:
+                raise ValueError("Model ID editing requires a native CLI profile")
+            return profile
+        if candidate is None:
+            saved = self.db.model_selection.find_one(
+                {"_id": self.model_override_key(name)}
+            )
+            if not saved:
+                return profile
+            candidate = string_field(saved, "model")
+        return Profile.model_validate({**profile.model_dump(), "model": candidate})
+
+    def health_key(self, name: str, profile: Profile) -> str:
+        identity = [name, self.policy.fingerprint()]
+        if profile.auth in ("claude_cli", "codex_cli"):
+            identity.append(profile.model)
+        return digest(identity)
+
+    def call_limit(self, profile: Profile) -> int | None:
+        saved = self.db.model_group_limits.find_one(
+            {"_id": profile.quota_group}, {"_id": 0, "max_calls": 1}
+        )
+        return (
+            ModelCallLimit.model_validate(saved).max_calls
+            if saved is not None
+            else profile.max_calls
+        )
+
+    @staticmethod
+    def daily_group_key(group: str) -> str:
+        return digest(["master", group, datetime.now(timezone.utc).date().isoformat()])
 
     def _reserve(self, p: Profile) -> str:
-        day = datetime.now(timezone.utc).date().isoformat()
-        group = digest(["master", p.quota_group, day])
+        group = self.daily_group_key(p.quota_group)
         budgets = self.db.model_budgets
         with suppress(DuplicateKeyError):
             _ = budgets.update_one(
@@ -56,7 +103,10 @@ class ModelManager:
                 {"$setOnInsert": {"calls": 0, "tokens": 0, "unknown": 0, "pending": 0}},
                 upsert=True,
             )
-        guard: Document = {"_id": group, "calls": {"$lt": p.max_calls}}
+        guard: Document = {"_id": group}
+        limit = self.call_limit(p)
+        if limit is not None:
+            guard["calls"] = {"$lt": limit}
         if p.token_budget is not None:
             guard.update(tokens={"$lt": p.token_budget}, unknown=0, pending=0)
         if not budgets.update_one(
@@ -68,6 +118,19 @@ class ModelManager:
     def _call(
         self, p: Profile, payload: Document
     ) -> tuple[Document, int | None, str | None]:
+        if p.auth in ("claude_cli", "codex_cli"):
+            from core.claude_master import claude_message
+            from core.codex_master import codex_message
+            from core.planning_cli import CliFault
+
+            try:
+                client = claude_message if p.auth == "claude_cli" else codex_message
+                message, tokens, actual = client(p, payload)
+                return {"choices": [{"message": message}]}, tokens, actual
+            except CliFault as exc:
+                raise ModelFault(str(exc)) from exc
+        if not p.endpoint:
+            raise ModelFault("PROVIDER_ERROR")
         headers: dict[str, str] = {}
         if p.credential_file:
             src = p.credential_file
@@ -115,6 +178,7 @@ class ModelManager:
         schema: type[T],
         *,
         probe: str | None = None,
+        candidate: str | None = None,
         tools: list[Document] | None = None,
         history: list[Document] | None = None,
     ) -> T:
@@ -133,17 +197,16 @@ class ModelManager:
         )
         primary = plan.profiles.get(first or "")
         shared_limited = False
+        if candidate is not None and probe is None:
+            raise ValueError("A candidate model can only be probed")
         if probe is not None and probe not in plan.profiles:
             raise ValueError("Unknown profile")
         for name in (probe,) if probe else order:
             if name is None:
                 continue
-            p = plan.profiles[name]
+            p = self.profile(name, candidate)
             health = (
-                self.db.model_health.find_one(
-                    {"_id": digest([name, plan.fingerprint()])}
-                )
-                or {}
+                self.db.model_health.find_one({"_id": self.health_key(name, p)}) or {}
             )
             if self.db.model_health.find_one(
                 {"_id": "quota-" + digest(p.quota_group), "until": {"$gt": time.time()}}
@@ -185,6 +248,15 @@ class ModelManager:
                 actual: str | None = None
                 try:
                     group = self._reserve(p)
+                    if self.budget is not None:
+                        try:
+                            self.budget.reserve("master/" + call_id, call=True)
+                        except ProjectLimitReached:
+                            _ = self.db.model_budgets.update_one(
+                                {"_id": group}, {"$inc": {"pending": -1, "calls": -1}}
+                            )
+                            group = None
+                            raise
                     _ = self.db.model_usage.insert_one(
                         {"_id": call_id, **meta, "status": "started"}
                     )
@@ -314,7 +386,7 @@ class ModelManager:
                 )
                 if answer is not None:
                     _ = self.db.model_health.update_one(
-                        {"_id": digest([name, plan.fingerprint()])},
+                        {"_id": self.health_key(name, p)},
                         {"$set": {"state": "ok", "checked": time.time(), "until": 0}},
                         upsert=True,
                     )
@@ -335,12 +407,14 @@ class ModelManager:
                     "BUDGET_EXHAUSTED",
                 )
                 _ = self.db.model_health.update_one(
-                    {"_id": digest([name, plan.fingerprint()])},
+                    {"_id": self.health_key(name, p)},
                     {
                         "$set": {
                             "state": state,
                             "checked": time.time(),
-                            "until": time.time()
+                            "until": 0
+                            if state == "BUDGET_EXHAUSTED"
+                            else time.time()
                             + max(
                                 fault.retry,
                                 plan.health_seconds if state == "AUTH_REQUIRED" else 1,

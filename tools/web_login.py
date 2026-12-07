@@ -23,11 +23,6 @@ class WebLogins:
         if not display or not authority:
             raise ValueError("Configure the dedicated human login display")
         # Use controller-selected config and project, never a path or DISPLAY from HTTP.
-        if (
-            ctl.cfg.principal_id != ctl.actor.principal
-            or project not in ctl.cfg.projects
-        ):
-            raise PermissionError("Configured administrator project required")
         from pathlib import Path
 
         from core.controller_config import Config
@@ -35,7 +30,7 @@ class WebLogins:
         cfg = Config.model_validate_json(
             Path(os.environ["AIOS_CONTROL_CONFIG"]).read_bytes()
         )
-        if cfg.principal_id != ctl.actor.principal:
+        if cfg.principal_id != ctl.actor.principal or project not in cfg.projects:
             raise PermissionError("Configured enrollment identity required")
         by = (ctl.actor.principal, project, account)
         with self.lock:
@@ -66,6 +61,7 @@ class WebLogins:
 
     def finish(self, ctl: Control, project: str, account: str) -> Document:
         ctl.admin()
+        service = ctl.publishing(project)
         key = (ctl.actor.principal, project, account)
         with self.lock:
             proc = self.pending.get(key)
@@ -75,7 +71,7 @@ class WebLogins:
             del self.pending[key]
             if proc.returncode:
                 raise ValueError("Account login not verified")
-        return ctl.publishing(project).accounts.info(account)
+        return service.accounts.info(account)
 
     def close(self) -> None:
         with self.lock:

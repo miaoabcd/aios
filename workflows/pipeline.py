@@ -1,4 +1,4 @@
-"""Reproduce a Python regression, verify a candidate patch, then request a review."""
+"""Reproduce a regression, verify a candidate patch, then request an independent review."""
 
 import difflib
 import hashlib
@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -25,6 +25,13 @@ from workers.mcp import StdioTool
 from workers.reply import WorkerReply
 from workers.session import NativeSession, turn_workspace
 
+from .cargo_regression import (
+    CargoReceipt,
+    cargo_receipt,
+    run_cargo,
+    target_name,
+    validate_inputs,
+)
 from .verification import running_verifier
 
 Role = Literal["engineer", "reviewer"]
@@ -54,7 +61,7 @@ class WorkerAssignment(TypedDict):
     engine: str
 
 
-class ReviewInput(TypedDict):
+class _ReviewInput(TypedDict):
     workers: dict[str, WorkerAssignment]
     task: str
     patch: str
@@ -64,6 +71,17 @@ class ReviewInput(TypedDict):
     files: dict[str, str]
     before: TestRecord
     after: TestRecord
+
+
+class CargoEvidence(TypedDict):
+    inputs: dict[str, str]
+    command: list[str]
+    before: CargoReceipt
+    after: CargoReceipt
+
+
+class ReviewInput(_ReviewInput, total=False):
+    cargo: CargoEvidence
 
 
 class ReviewEvidence(ReviewInput):
@@ -77,6 +95,7 @@ class LocalWorker:
     engine: Literal["codex", "claude"]
     home: Path
     roles: frozenset[Role]
+    model: str | None = None
 
 
 def select_worker(
@@ -137,21 +156,40 @@ def _patch(name: Path, before: bytes, after: bytes) -> bytes:
     )
 
 
-def _run_tests(files: dict[Path, bytes], test_file: Path, run_dir: Path,
-               timeout: float) -> tuple[CommandOutput, bool]:
-    with tempfile.TemporaryDirectory() as temp:
+def frozen_cargo_inputs(project: Path, inputs: Mapping[str, str], sources: Sequence[Path], test: Path) -> dict[Path, bytes]:
+    if not inputs:
+        return {}
+    validate_inputs(inputs, sources, test)
+    result: dict[Path, bytes] = {}
+    for name, expected in inputs.items():
+        path = Path(name)
+        data = read_regular_file(project, path)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError(f"Cargo verification input changed: {name}")
+        result[path] = data
+    return result
+
+
+def run_regression(files: dict[Path, bytes], test_file: Path, run_dir: Path, timeout: float,
+                   cargo_files: Mapping[Path, bytes], *, read_only: bool = False,
+                   ) -> tuple[CommandOutput, bool, CargoReceipt | None]:
+    with tempfile.TemporaryDirectory(dir=run_dir) as temp:
         root = Path(temp)
         workspace = root / "workspace"
         home = root / "home"
         home.mkdir()
-        _write_files(workspace, files)
+        _write_files(workspace, {**files, **cargo_files})
+        if cargo_files:
+            output = run_cargo(workspace, home, run_dir, test_file, timeout)
+            cases = cargo_receipt(output, test_file)
+            return output, cases is not None, cases
         # Use the control interpreter, an empty HOME and the original unittest module.
         runner = Path(__file__).with_name("_run_regression.py")
         receipt = home / "test-result"
         output = capture_command(
             isolated_command(home, cwd="/work")
             + [
-                "--bind",
+                "--ro-bind" if read_only else "--bind",
                 str(workspace),
                 "/work",
                 "--ro-bind",
@@ -174,14 +212,18 @@ def _run_tests(files: dict[Path, bytes], test_file: Path, run_dir: Path,
             stdout_name="stdout.log",
         )
         completed = receipt.is_file() and receipt.read_bytes() == str(output.returncode).encode()
-        return output, completed
+        return output, completed, None
 
 
-def _test_record(output: CommandOutput) -> TestRecord:
-    return {"exit_code": output.returncode,
-            "stdout": output.stdout_path.read_text(encoding="utf-8", errors="replace"),
-            "stderr": output.stderr_path.read_text(encoding="utf-8", errors="replace")}
-
+def _test_record(output: CommandOutput, cases: CargoReceipt | None) -> TestRecord:
+    stdout = output.stdout_path.read_text(encoding="utf-8", errors="replace")
+    stderr = output.stderr_path.read_text(encoding="utf-8", errors="replace")
+    record: TestRecord = {"exit_code": output.returncode, "stdout": stdout, "stderr": stderr}
+    if cases is not None:
+        # Cargo emits one machine record per dependency. Preserve the full logs on disk.
+        record["stdout"] = stdout[stdout.rfind("\nrunning "):].lstrip()
+        record["stderr"] = stderr[-6000:]
+    return record
 
 def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> HashCheck:
     computed = {}
@@ -196,7 +238,7 @@ def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> HashCheck
 def request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
                     timeout: float, session: NativeSession | None = None) -> WorkerReply:
     run_review = run_claude_review if reader.engine == "claude" else run_codex_review
-    return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout, session=session)
+    return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout, session=session, model=reader.model)
 
 
 def run_local_fix(
@@ -206,6 +248,8 @@ def run_local_fix(
     workers: Mapping[str, LocalWorker] | None = None,
     defer_review: bool = False, engineer_session: NativeSession | None = None,
     engineer_tools: Mapping[str, StdioTool] | None = None,
+    before_engineer: Callable[[], None] | None = None,
+    cargo_inputs: Mapping[str, str] | None = None,
 ) -> LocalFixResult:
     """Run a local fix against selected UTF-8 files inside a pre-isolated runtime.
 
@@ -243,29 +287,37 @@ def run_local_fix(
     _ = (run_dir / "workers.json").write_text(json.dumps(assignments, ensure_ascii=False, indent=2),
                                          encoding="utf-8")
     with running_verifier(run_dir):
-        before, completed = _run_tests(original, test_file, run_dir, timeout)
+        pinned = frozen_cargo_inputs(project, cargo_inputs or {}, source_files, test_file)
+        if pinned and pinned[test_file] != baseline_test:
+            raise ValueError("The original Cargo test changed while capturing its inputs")
+        before, completed, baseline_cases = run_regression(original, test_file, run_dir, timeout, pinned)
     if not completed:
         return LocalFixResult("verifier_error", run_dir, before, error="Missing or invalid baseline verifier receipt")
-    if before.returncode != 1:
+    if before.returncode != (101 if pinned else 1):
         return LocalFixResult("baseline_failed_to_reproduce", run_dir, before,
                               error=f"No confirmed regression assertion failure (exit {before.returncode})")
 
-    with turn_workspace(engineer_session) as workspace:
-        _write_files(workspace, original)
+    if before_engineer is not None:
+        before_engineer()
+    with turn_workspace(engineer_session, root=run_dir) as workspace:
+        test_modules = {name: data for name, data in pinned.items() if name.parts[0] == "tests"}
+        _write_files(workspace, {**original, **test_modules})
         instruction = (f"{prompt}\n\nEditable sources: {', '.join(map(str, source_files))}."
                        f" Keep the original test {test_file} unchanged.")
         if writer.engine == "codex":
             turn = run_codex(instruction, workspace, run_dir, worker_home=writer.home,
-                             worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools).parse_turn()
+                             worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools, model=writer.model).parse_turn()
         else:
             turn = run_claude(instruction, workspace, run_dir, worker_home=writer.home,
-                              worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools)
+                              worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools, model=writer.model)
         if turn.status != "completed":
             return LocalFixResult("implementation_failed", run_dir, before, error=turn.error)
         try:
             candidate = {name: read_regular_file(workspace, name) for name in names}
             if candidate[test_file] != baseline_test:
                 raise ValueError(f"The original test was changed: {test_file}")
+            if any(read_regular_file(workspace, name) != data for name, data in test_modules.items()):
+                raise ValueError("An original Cargo test module was changed")
             for contents in candidate.values():
                 _ = contents.decode("utf-8")
         except (OSError, ValueError, RuntimeError) as exc:
@@ -277,7 +329,12 @@ def run_local_fix(
     patch_path = run_dir / "fix.patch"
     with running_verifier(run_dir):
         _ = patch_path.write_bytes(patch)
-        after, completed = _run_tests(candidate, test_file, run_dir, timeout)
+        after, completed, retest_cases = run_regression(candidate, test_file, run_dir, timeout, pinned)
+        if baseline_cases and retest_cases:
+            completed = (
+                set(baseline_cases["passed"] + baseline_cases["failed"]) == set(retest_cases["passed"] + retest_cases["failed"])
+                and set(baseline_cases["ignored"]) == set(retest_cases["ignored"])
+            )
         if not completed:
             return LocalFixResult("verifier_error", run_dir, before, patch_path, after,
                                   error="Missing or invalid retest verifier receipt")
@@ -292,8 +349,14 @@ def run_local_fix(
             "baseline_test": {"content": baseline_test.decode("utf-8"),
                               "sha256": hashlib.sha256(baseline_test).hexdigest()},
             "test_file": str(test_file), "files": {str(k): v.decode() for k, v in candidate.items()},
-            "before": _test_record(before), "after": _test_record(after),
+            "before": _test_record(before, baseline_cases), "after": _test_record(after, retest_cases),
         }
+        if cargo_inputs and baseline_cases and retest_cases:
+            evidence["cargo"] = {
+                "inputs": dict(cargo_inputs), "command": ["cargo", "test", "--frozen", "--test", target_name(test_file)],
+                "before": baseline_cases, "after": retest_cases,
+            }
+            evidence["files"].update({str(name): data.decode() for name, data in test_modules.items()})
         try:
             evidence["controller_sha256_checks"] = {
                 "patch": _checked_sha256(

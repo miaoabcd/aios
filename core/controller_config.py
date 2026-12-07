@@ -10,7 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from pymongo.database import Database
 
 from core.documents import Document, string_field
-from core.resources import default_resource_root
+from core.emergency import state_dir
+from core.project_permissions import BrowserSites, Permissions
+from core.resources import DEFAULT_DESKTOP_APPS, DesktopApp, default_resource_root
 from workers.mcp import StdioTool
 from workflows.pipeline import LocalWorker, Role
 from workflows.plans import ProjectBinding, RequestContext
@@ -68,6 +70,7 @@ class DesktopBinding(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     root: Path
     grant_file: Path
+    applications: frozenset[DesktopApp] = DEFAULT_DESKTOP_APPS
     viewer_password_file: Path | None = None
     web_port: int | None = Field(default=None, ge=1024, le=65535)
     rfb_port: int | None = Field(default=None, ge=1024, le=65535)
@@ -81,7 +84,12 @@ class DesktopBinding(BaseModel):
             str(self.root),
             "--grant-file",
             str(self.grant_file),
+            "--applications",
+            *sorted(self.applications),
         ]
+
+
+ProjectTools = dict[str, BrowserBinding | DesktopBinding]
 
 
 class Config(BaseModel):
@@ -90,13 +98,28 @@ class Config(BaseModel):
     principal_id: str = "local-operator"
     projects: dict[str, ProjectBinding]
     workers: dict[str, WorkerConfig]
-    project_tools: dict[str, dict[str, BrowserBinding | DesktopBinding]] = Field(
-        default_factory=dict
-    )
+    project_tools: dict[str, ProjectTools] = Field(default_factory=dict)
+    permission_scopes: dict[str, str] = Field(default_factory=dict)
     capacity: int = Field(default=1, ge=1, le=64)
     resource_root: Path = Field(default_factory=default_resource_root)
     lease_seconds: int = Field(default=15, ge=2, le=3600)
     timeout: float = Field(default=1800, gt=0, le=7200)
+
+    def permission_project(self, project: str) -> str:
+        return self.permission_scopes.get(project, project)
+
+    def gui_permissions(self, project: str) -> Permissions:
+        browsers: dict[str, BrowserSites] = {}
+        desktops: dict[str, tuple[DesktopApp, ...]] = {}
+        for key, item in self.project_tools.get(project, {}).items():
+            if isinstance(item, BrowserBinding):
+                browsers[key] = BrowserSites(
+                    local=item.site is not None,
+                    origins=(item.origin,) if item.origin else (),
+                )
+            else:
+                desktops[key] = tuple(sorted(item.applications))
+        return Permissions(browsers=browsers, desktops=desktops)
 
     def tool_servers(self) -> dict[str, dict[str, StdioTool]]:
         registry: dict[str, dict[str, StdioTool]] = {}
@@ -115,17 +138,20 @@ class Config(BaseModel):
                 if match is None:
                     raise ValueError("Tool binding does not match its resource")
                 env = {
-                    "PATH": os.environ["PATH"],
+                    "PATH": os.environ.get("AIOS_BROWSER_PATH", os.environ["PATH"])
+                    if browser
+                    else os.environ["PATH"],
                     "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                    "AIOS_STATE_DIR": str(state_dir()),
                 }
-                if "AIOS_STATE_DIR" in os.environ:
-                    env["AIOS_STATE_DIR"] = os.environ["AIOS_STATE_DIR"]
                 servers[key] = StdioTool(
                     sys.executable,
                     (
                         "-B",
                         "-m",
                         *binding.args(match[1]),
+                        "--permission-project",
+                        self.permission_project(project),
                         "--resource-root",
                         str(self.resource_root),
                     ),
@@ -175,6 +201,7 @@ class Config(BaseModel):
             or str(context.project.resolve()) != run["project"]
             or [str(path) for path in context.source_files] != run["sources"]
             or str(context.test_file) != run["test"]
+            or context.cargo_inputs != run.get("cargo_inputs", {})
             or (
                 "queue_binding" in run
                 and run["queue_binding"] != context.model_dump(mode="json")

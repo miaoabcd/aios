@@ -210,3 +210,42 @@ pre {
     width: 100%;
   }
 }
+
+.permissions {
+  display: grid;
+  gap: 1.25rem;
+}
+.permissions fieldset {
+  min-width: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+.permissions legend {
+  font-weight: 650;
+  margin-bottom: 0.5rem;
+}
+.permissions .check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.permissions textarea {
+  width: 100%;
+}
+
+.limits-form,
+.limits-form fieldset {
+  display: grid;
+  gap: 1rem;
+}
+.limits-form {
+  justify-content: stretch;
+}
+.limits-form fieldset {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+}
+.disk-limit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.5rem;
+}

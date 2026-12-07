@@ -6,6 +6,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, suppress
@@ -28,16 +29,18 @@ class Arguments(argparse.Namespace):
     password_file: Path | None = None
     web_port: int = 6080
     rfb_port: int = 5910
+    browser_args: list[str] | None = None
+    parent_netns: int | None = None
 
 
 @contextmanager
 def child(
-    command: list[str], desktop: Desktop
+    command: list[str], desktop: Desktop | None = None
 ) -> Generator[subprocess.Popen[bytes], None, None]:
     with subprocess.Popen(
         command,
-        cwd=desktop.env["HOME"],
-        env=desktop.env,
+        cwd=desktop.env["HOME"] if desktop else None,
+        env=desktop.env if desktop else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         start_new_session=True,
@@ -64,8 +67,33 @@ def supervise(processes: list[subprocess.Popen[bytes]]) -> NoReturn:
     raise RuntimeError("A desktop service exited")
 
 
-def start(desktop: Desktop) -> None:
+def start(desktop: Desktop, parent_netns: int | None = None) -> None:
     policy = desktop.policy
+    network = Path("/proc/self/ns/net").stat().st_ino
+    if parent_netns is None:
+        # Give Xvfb and the desktop a native local X11 socket in their own network.
+        os.execv(
+            "/usr/bin/unshare",
+            [
+                "unshare",
+                "--user",
+                "--map-current-user",
+                "--net",
+                sys.executable,
+                "-B",
+                "-m",
+                "tools.computer_use.admin",
+                "start",
+                "--root",
+                str(policy.directory.parent),
+                "--display",
+                str(policy.display),
+                "--parent-netns",
+                str(network),
+            ],
+        )
+    if network == parent_netns or socket.if_nameindex() != [(1, "lo")]:
+        raise RuntimeError("XFCE requires a dedicated loopback-only network namespace")
     authority = Path(desktop.env["XAUTHORITY"])
     with locked(policy.directory / "runtime.lock", wait=False), ExitStack() as children:
         if (
@@ -107,7 +135,14 @@ def start(desktop: Desktop) -> None:
             raise RuntimeError("Private display failed to start")
         session = children.enter_context(
             child(
-                [*desktop.sandbox(), "--", "dbus-run-session", "--", "startxfce4"],
+                [
+                    *desktop.sandbox(),
+                    "--share-net",
+                    "--",
+                    "dbus-run-session",
+                    "--",
+                    "startxfce4",
+                ],
                 desktop,
             )
         )
@@ -140,6 +175,29 @@ def viewer(desktop: Desktop, args: Arguments) -> None:
         if control:
             policy.change_mode("human")
             _ = services.callback(policy.change_mode, "idle", end_takeover=True)
+            if args.browser_args:
+                from .xfce_browser import SOCKET_NAME
+
+                home = Path(desktop.env["HOME"])
+                endpoint = home / SOCKET_NAME
+                endpoint.unlink(missing_ok=True)
+                bridge = services.enter_context(
+                    child(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "tools.computer_use.browser_bridge",
+                            str(home),
+                            *args.browser_args,
+                        ]
+                    )
+                )
+                deadline = time.monotonic() + 5
+                while not endpoint.is_socket():
+                    if bridge.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("Desktop browser launcher failed to start")
+                    time.sleep(0.05)
         options = [] if control else ["-viewonly"]
         vnc = services.enter_context(
             child(
@@ -200,6 +258,8 @@ def main() -> None:
     _ = parser.add_argument("--password-file", type=Path)
     _ = parser.add_argument("--web-port", type=int, default=6080)
     _ = parser.add_argument("--rfb-port", type=int, default=5910)
+    _ = parser.add_argument("--browser-args", nargs=argparse.REMAINDER)
+    _ = parser.add_argument("--parent-netns", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(namespace=Arguments())
     _ = os.umask(0o077)
     policy = Policy(args.root, args.display)
@@ -210,7 +270,7 @@ def main() -> None:
     _ = signal.signal(signal.SIGTERM, interrupt)
     try:
         if args.action == "start":
-            start(Desktop(policy))
+            start(Desktop(policy), args.parent_netns)
         elif args.action == "grant":
             print(policy.grant(args.seconds, args.actions))
         elif args.action == "revoke":

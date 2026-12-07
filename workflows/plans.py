@@ -5,6 +5,7 @@ import json
 import os
 import time
 from collections.abc import Mapping, Sequence
+from operator import not_
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal, TypedDict
 
@@ -16,8 +17,11 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from core.documents import Document, document, is_document, string_field
 from core.emergency import action_window
 from core.identifiers import Name, Objective
+from core.project_budget import ProjectBudget
+from core.project_workers import ProjectWorkers
 
 from .artifacts import verified_task_result
+from .cargo_regression import validate_inputs
 from .pipeline import (
     LocalWorker,
     Role,
@@ -60,11 +64,14 @@ class ProjectBinding(_StrictModel):
     project: Path
     source_files: list[Path] = Field(default_factory=list)
     test_file: Path | None = None
+    cargo_inputs: dict[str, str] = Field(default_factory=dict, exclude_if=not_)
     worker_path: str
     artifact_root: Path | None = None
 
     def files(self) -> list[Path]:
-        return [*self.source_files, self.test_file] if self.test_file is not None else list(self.source_files)
+        tests = [self.test_file] if self.test_file is not None else []
+        modules = [Path(name) for name in self.cargo_inputs if name.startswith("tests/") and Path(name) != self.test_file]
+        return [*self.source_files, *tests, *modules]
 
     def regression_test(self) -> Path:
         if not self.source_files or self.test_file is None:
@@ -73,6 +80,8 @@ class ProjectBinding(_StrictModel):
 
     def validate_paths(self) -> None:
         files = self.files()
+        if self.cargo_inputs:
+            validate_inputs(self.cargo_inputs, self.source_files, self.regression_test())
         if (not self.project.is_absolute() or len(files) != len(set(files))
                 or any(path.is_absolute() or path == Path() or ".." in path.parts for path in files)):
             raise ValueError("Expected an absolute project and distinct project-relative source and test files")
@@ -170,12 +179,14 @@ class LocalPlanSubmission:
     def __init__(self, db: Database[Document], context: RequestContext, workers: Mapping[str, LocalWorker],
                  *, queue_spec: Document | None = None):
         self.queue_spec: Document | None = queue_spec
+        self.budget: ProjectBudget = ProjectBudget(db, context.project_id, context.project, context.artifact_root)
         context.validate_paths()
         _ = context.regression_test()
         self.runs: Collection[Document] = db["workflow_runs"]
         self.executions: Collection[Document] = db["executions"]
         self.requests: Collection[Document] = db["user_requests"]
         self.context: RequestContext = context
+        self.db: Database[Document] = db
         self.workers: Mapping[str, LocalWorker] = workers
         self.artifact_root: Path | None = context.artifact_root.resolve() if context.artifact_root is not None else None
 
@@ -196,20 +207,23 @@ class LocalPlanSubmission:
         binding = self._run_filter()
         progress = {"request_id": context.request_id, "run_id": bound_id}
         try:
-            run = self.runs.find_one(binding, {"decision": 1})
+            run = self.runs.find_one(binding, {"decision": 1, "queue": 1})
             if run is None:
                 failure = self.requests.find_one({**self._request_filter(), "worker_blocker": {"$exists": True}},
                                                  {"worker_blocker": 1})
                 if failure is None:
                     raise TaskNotFound("Task not found for this request")
                 # A concurrent retry may have admitted the run while we were reading its last rejection.
-                run = self.runs.find_one(binding, {"decision": 1})
+                run = self.runs.find_one(binding, {"decision": 1, "queue": 1})
                 if run is None:
                     blocker = _WorkerBlocker.model_validate(failure["worker_blocker"])
                     return {**progress, "status": "worker_unavailable", "role": blocker.role, "reason": blocker.reason}, {}
             decision = run.get("decision")
             if decision in ("cancel_requested", "cancelled"):
                 return {**progress, "status": str(decision)}, {}
+            queue = run.get("queue")
+            if is_document(queue) and queue.get("state") == "waiting_budget":
+                return {**progress, "status": "waiting_budget", "limit": string_field(queue, "limit")}, {}
             fields = {"_id": 0, "run_id": 1, "stage": 1, "state": 1, "result" if with_evidence else "result.status": 1}
             # Read review first so a concurrent transition cannot pair a new review with an older preparation.
             records = {stage: self.executions.find_one({"_id": f"{bound_id}/{stage}"}, fields)
@@ -233,7 +247,7 @@ class LocalPlanSubmission:
         progress = self.get_task_status(run_id)
         if progress["status"] == "cancelled":
             return progress
-        if progress["status"] not in ("accepted", "prepare_started", "ready_for_review", "review_started", "cancel_requested"):
+        if progress["status"] not in ("accepted", "prepare_started", "ready_for_review", "review_started", "cancel_requested", "waiting_budget"):
             raise ValueError("Only an admitted, unfinished task can be stopped")
         # Only one of terminal completion and /stop can acquire the open decision.
         updated = self.runs.update_one({**self._run_filter(), "decision": {"$exists": False}},
@@ -274,15 +288,33 @@ class LocalPlanSubmission:
             raise ValueError("The reviewer must depend on the independent engineer task")
 
         run_id = context.run_id
+        saved = self.runs.find_one({"_id": run_id}, {"project_workers": 1, "engineer": 1, "reviewer": 1})
+        roster = (ProjectWorkers.model_validate({"workers": saved.get("project_workers")}) if saved
+                  else ProjectWorkers.load(self.db, context.project_id, context.project))
+        workers = {name: worker for name, worker in self.workers.items() if roster.includes(name)}
+
+        def choose(step: PlanTask) -> str:
+            preferred = step.worker_name()
+            if step.worker_id or roster.workers is None:
+                return preferred
+            if saved:
+                return string_field(saved, step.role)
+            candidates = [name for name, worker in workers.items()
+                          if step.role in worker.roles and step.engine in (None, worker.engine)]
+            return preferred if preferred in candidates or not candidates else min(candidates)
+
+        names = {step.role: choose(step) for step in (writer, reader)}
         normalized: Document = plan.model_dump()
         normalized["tasks"] = [step.model_dump() for step in (writer, reader)]
         plan_hash = _digest(normalized)
         receipt: SubmissionReceipt = {"request_id": context.request_id, "run_id": run_id, "thread_id": run_id,
                    "plan_revision": 1, "plan_sha256": plan_hash, "status": "accepted",
-                   "engineer": writer.worker_name(), "reviewer": reader.worker_name()}
+                   "engineer": names["engineer"], "reviewer": names["reviewer"]}
         prompt = f"{plan.objective}\n\nEngineer: {writer.objective}\nReviewer: {reader.objective}"
         record = run_document(run_id, prompt, context.project, context.source_files, context.regression_test(),
-                              writer.worker_name(), reader.worker_name())
+                              names["engineer"], names["reviewer"])
+        if context.cargo_inputs:
+            record["cargo_inputs"] = context.cargo_inputs
         record.update(principal_id=context.principal_id, project_id=context.project_id,
                       request_id=context.request_id, thread_id=run_id, plan=normalized, submission=receipt)
 
@@ -303,7 +335,7 @@ class LocalPlanSubmission:
             worker_engines = {}
             for step in (writer, reader):
                 try:
-                    worker = select_worker(step.role, step.worker_name(), self.workers, context.worker_path)
+                    worker = select_worker(step.role, names[step.role], workers, context.worker_path)
                 except WorkerUnavailable as exc:
                     blocker = _WorkerBlocker(role=step.role, reason=exc.reason)
                     _ = self.requests.update_one(self._request_filter(), {"$set": {"worker_blocker": blocker.model_dump()}})
@@ -314,9 +346,10 @@ class LocalPlanSubmission:
                 if step.engine is not None and step.engine != worker.engine:
                     raise ValueError(f"Worker engine differs from the requested engine for {step.role}")
                 worker_engines[step.role] = worker.engine
+            self.budget.reserve(run_id + "/admission")
             try:
                 initial: Document = {"queue": {"state": "queued", "created": time.time()}} if self.queue_spec is not None else {}
-                _ = self.runs.insert_one({**record, "worker_engines": worker_engines, **initial})
+                _ = self.runs.insert_one({**record, "worker_engines": worker_engines, "project_workers": roster.workers, **initial})
             except DuplicateKeyError:
                 previous = replay()
                 if previous is None:

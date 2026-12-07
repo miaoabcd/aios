@@ -12,13 +12,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from textwrap import dedent
 from typing import ClassVar
+from unittest.mock import patch
 from urllib.parse import quote
 
 from mcp.shared.memory import create_connected_server_and_client_session
 from typing_extensions import override
 
+from core.control import Control, Identity
 from core.documents import Document, document, load_document
 from core.model_manager import ModelManager, WaitingMaster
+from core.project_budget import ProjectLimitReached, ProjectLimits
+from core.project_workers import ProjectWorkers
 from core.team_policy import Management, Mode, Proposal, Role, TeamRequest
 from tests.gui import chrome_executable
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
@@ -143,11 +147,14 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
                     time.sleep(.2)
                     with clock.open("a") as f: print(stage,"end",time.time(),pathlib.Path.cwd(),file=f)
                 answer=json.dumps(answer)
+                if role=="reviewer" and engine!="claude": answer="```json\\n"+answer+"\\n```"
             if engine=="codex":
                 print(json.dumps(dict(type="item.completed",item=dict(type="agent_message",text=answer))))
                 print(json.dumps(dict(type="turn.completed")))
             elif engine=="claude":
-                print(json.dumps(dict(type="result",subtype="success",is_error=False,result=answer)))
+                structured={"structured_output":json.loads(answer)} if "--json-schema" in sys.argv else {}
+                print(json.dumps(dict(type="result",subtype="success",is_error=False,
+                                      result="See structured response" if structured else answer,**structured)))
             else:
                 assert "--admin-policy" in sys.argv
                 print(json.dumps(dict(response=answer)))
@@ -229,7 +236,9 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
             project_tools=self.cfg.tool_servers(),
         ).run(team.ctx, {}, timeout=20, team_execute=team.execute)
 
-    def bind_browser(self, site: Path, expected: str) -> None:
+    def bind_browser(
+        self, site: Path, expected: str, policy: Management | None = None
+    ) -> None:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
             "p": {
@@ -283,8 +292,9 @@ elif task.startswith("Capability probe"):""",
     if role=="engineer":""",
         )
         _ = worker.write_text(body)
-        policy = self.policy()
-        team = Collaboration(self.db, self.cfg.context("p", "gui"), policy)
+        team = Collaboration(
+            self.db, self.cfg.context("p", "gui"), policy or self.policy()
+        )
         tools = self.cfg.tool_servers()["p"]
         tool = tools["browser:alpha"]
         health = team.registry.probe(
@@ -309,6 +319,76 @@ elif task.startswith("Capability probe"):""",
 
 
 class CollaborationTests(CollaborationFixture):
+    def test_hermes_resumes_browser_request_with_verified_tool(self):
+        site = self.root / "site"
+        site.mkdir()
+        _ = (site / "index.html").write_text("<h1>Observation-7261</h1>")
+        host = self.uri.removeprefix("mongodb://")
+        uri = f"mongodb://controller:{quote(self.password, safe='')}@{host}{DB}?authSource={DB}"
+        browser_path = os.pathsep.join((
+            os.environ.get("AIOS_BROWSER_PATH", os.environ["PATH"]), str(self.bin_dir)
+        ))
+        with (
+            provider() as (url, calls),
+            patch.dict(os.environ, {"AIOS_MONGO_URI": uri, "AIOS_BROWSER_PATH": browser_path}),
+        ):
+            policy = self.policy(url)
+            if hermes := os.environ.get("AIOS_HERMES_EXECUTABLE"):
+                policy = policy.model_copy(update={"hermes_executable": Path(hermes)})
+            self.bind_browser(site, "Observation-7261", policy)
+            cfg = self.cfg
+            actor = Identity(principal=cfg.principal_id, projects=frozenset({"p"}))
+            ctl = Control(self.db, cfg, policy, actor)
+            ctx = cfg.context("p", "browser-retry")
+            req = TeamRequest(
+                objective="Read the configured page",
+                kind="browser",
+                mode="single",
+                resources=("browser:alpha",),
+                assignments={"operator": "claude"},
+            )
+            ProjectWorkers(workers={}).save(self.db, "p", ctx.project, policy)
+            blocked = ctl.submit("p", ctx.request_id, req, planned=True)
+            self.assertEqual(blocked["status"], "waiting_worker")
+            ProjectWorkers(workers=None).save(self.db, "p", ctx.project, policy)
+            resumed = ctl.task("p", ctx.run_id, "resume")
+            self.assertEqual((resumed["run_id"], resumed["status"]), (ctx.run_id, "queued"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(self.dispatch(ctl.team("p", ctx.request_id)), "completed")
+
+    def test_local_text_roles_need_no_periodic_probe(self):
+        policy = self.policy()
+        agent = policy.agents["codex"].model_copy(update={"model_origin": "https://chatgpt.com"})
+        policy = policy.model_copy(update={"agents": {"codex": agent}})
+        team = Collaboration(self.db, self.cfg.context("p", "ordinary-task"), policy)
+        login = agent.home / ".codex/auth.json"
+        login.parent.mkdir(mode=0o700, exist_ok=True)
+        self.assertFalse(team.registry.eligible("codex", "researcher", "internal"))
+        _ = login.write_text("synthetic login fixture")
+        self.assertTrue(team.registry.eligible("codex", "researcher", "internal"))
+        self.assertFalse(team.registry.eligible("codex", "operator", "internal"))
+        self.assertFalse(team.registry.eligible("codex", "researcher", "restricted"))
+        entry = team.registry.inventory("internal")[0]
+        self.assertEqual(entry["verified_roles"], [])
+        self.assertIn("researcher", str(entry["eligible_roles"]))
+
+    def test_project_worker_model_is_pinned_across_dispatch(self):
+        policy = self.policy()
+        ctx = self.cfg.context("p", "pin-worker")
+        roster = ProjectWorkers(workers={"codex": "project-model"})
+        roster.save(self.db, "p", ctx.project, policy)
+        team = Collaboration(self.db, ctx, policy)
+        proof = team.registry.probe("codex", "researcher", self.root / "probe")
+        self.assertEqual(proof["health"], "ready")
+        req = TeamRequest(objective="Summarize the evidence", mode="single", single_role="researcher")
+        _ = team.submit(req, {})
+        ProjectWorkers(workers={}).save(self.db, "p", ctx.project, policy)
+        recovered = Collaboration(self.db, ctx, policy)
+        self.assertEqual(recovered.registry.roster.workers, roster.workers)
+        self.assertEqual(self.dispatch(recovered), "completed")
+        self.assertEqual(recovered.proof("researcher-1")["model"], "project-model")
+        self.assertFalse(Collaboration(self.db, self.cfg.context("p", "next-task"), policy).registry.inventory("internal"))
+
     def test_modes_and_independent_proofs(self):
         with provider() as (url, calls):
             policy = self.policy(url)
@@ -590,6 +670,46 @@ class CollaborationTests(CollaborationFixture):
         self.assertIsNotNone(
             self.db.management_alerts.find_one({"request_id": "scoped"})
         )
+
+    def test_project_budget_for_team_and_master(self):
+        with provider() as (url, calls):
+            team = self.setup_team(self.policy(url), "budget")
+            _ = team.budget.configure(ProjectLimits(daily_calls=0))
+            with self.assertRaisesRegex(ProjectLimitReached, "daily_calls"):
+                _ = team.manager.decide(team.ctx.run_id, "internal", {}, Proposal)
+            self.assertFalse(calls)
+            req = TeamRequest(
+                objective="Explain a term", kind="question", mode="single"
+            )
+            _ = team.submit(req, {})
+            self.assertEqual(self.dispatch(team), "waiting_budget")
+            self.assertEqual(team.status()["limit"], "daily_calls")
+            self.assertEqual(
+                self.db.executions.count_documents({"run_id": team.ctx.run_id}), 0
+            )
+            _ = team.budget.configure(ProjectLimits(daily_calls=2, daily_events=3))
+            _ = team.manager.decide(team.ctx.run_id, "internal", {}, Proposal)
+            self.assertEqual(len(calls), 1)
+            scheduler = Scheduler(
+                self.db, capacity=1, ttl=10, resource_root=self.root / "locks"
+            )
+            self.assertEqual(scheduler.control(team.ctx, "resume"), "queued")
+            self.assertEqual(self.dispatch(team), "waiting_budget")
+            self.assertEqual(team.result()["limit"], "daily_events")
+            self.assertEqual(
+                self.db.executions.count_documents(
+                    {"run_id": team.ctx.run_id, "state": "finished"}
+                ),
+                1,
+            )
+            _ = team.budget.configure(ProjectLimits(daily_calls=2, daily_events=4))
+            self.assertEqual(scheduler.control(team.ctx, "resume"), "queued")
+            self.assertEqual(self.dispatch(team), "completed")
+            self.assertEqual(team.budget.status()["calls"], 2)
+            before = team.budget.status()["events"]
+            _ = team.submit(req, {})
+            _ = team.result()
+            self.assertEqual(team.budget.status()["events"], before)
 
     def test_shared_budget_and_rate_limit(self):
         for status in (200, 429):

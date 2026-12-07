@@ -6,8 +6,12 @@ import secrets
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Literal
 
 from core.locks import ResourceBusy, locked
+
+DesktopApp = Literal["editor", "writer"]
+DEFAULT_DESKTOP_APPS: frozenset[DesktopApp] = frozenset({"editor"})
 
 
 def default_resource_root() -> Path:
@@ -15,12 +19,18 @@ def default_resource_root() -> Path:
 
 
 def _folder(root: Path, key: str) -> Path:
-    if not root.is_absolute() or not re.fullmatch(
+    if not re.fullmatch(
         r"(desktop:[1-9][0-9]{0,2}|browser:[A-Za-z0-9_-]{1,80})", key
     ):
         raise ValueError("Invalid resource root or identifier")
+    return private_resource_dir(root, key)
+
+
+def private_resource_dir(root: Path, name: str) -> Path:
+    if not root.is_absolute() or not re.fullmatch(r"[A-Za-z0-9_:-]+", name):
+        raise ValueError("Invalid resource directory")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    folder = root / key
+    folder = root / name
     folder.mkdir(mode=0o700, exist_ok=True)
     for directory in (root, folder):
         if (

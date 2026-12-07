@@ -13,6 +13,7 @@ from pymongo.errors import PyMongoError
 
 from core.controller_config import Config
 from core.documents import Document, document, string_field
+from core.project_budget import ProjectLimitReached
 from workflows.plans import LocalPlanSubmission
 from workflows.scheduling import QueueSpec, Scheduler
 from workflows.verification import RecoveryError
@@ -27,8 +28,8 @@ class Arguments(argparse.Namespace):
     run_id: str = ""
     request: str = ""
     task: str = ""
-    engineer: str = "codex"
-    reviewer: str = "claude"
+    engineer: str | None = None
+    reviewer: str | None = None
     priority: int = 0
     depends_on: tuple[str, ...] = ()
     resource: tuple[str, ...] = ()
@@ -42,20 +43,15 @@ def execute(db: Database[Document], config: Config, args: Arguments) -> Document
     scope: Document = {"project_id": args.project, "principal_id": config.principal_id}
     if args.project not in config.projects:
         raise ValueError("Unknown project")
-    if args.run_id and db.workflow_runs.find_one(
-        {**scope, "_id": args.run_id, "kind": "team"}, {"_id": 1}
-    ):
+    if args.run_id and (binding := db.workflow_runs.find_one(
+        {**scope, "_id": args.run_id, "kind": "team"}, {"request_id": 1}
+    )):
         if config.team_policy is None:
             raise ValueError("Use tools.team or configure team_policy for this task")
         from core.team_policy import Management
         from tools.team import Arguments as TeamArguments
         from tools.team import execute as execute_team
 
-        binding = db.workflow_runs.find_one(
-            {**scope, "_id": args.run_id, "kind": "team"}
-        )
-        if binding is None:
-            raise ValueError("Task unavailable")
         request = TeamArguments(
             project=args.project,
             request=string_field(binding, "request_id"),
@@ -108,7 +104,10 @@ def execute(db: Database[Document], config: Config, args: Arguments) -> Document
             progress = bound.cancel(args.run_id)
             if progress["status"] == "cancelled":
                 _ = db.workflow_runs.update_one(
-                    {"_id": args.run_id, "queue.state": {"$in": ["queued", "paused"]}},
+                    {
+                        "_id": args.run_id,
+                        "queue.state": {"$in": ["queued", "paused", "waiting_budget"]},
+                    },
                     {"$set": {"queue.state": "done", "queue.outcome": "cancelled"}},
                 )
             return dict(progress)
@@ -227,8 +226,8 @@ def main() -> None:
     submit = commands.add_parser("submit")
     _ = submit.add_argument("--task", required=True)
     _ = submit.add_argument("--request", default="")
-    _ = submit.add_argument("--engineer", default="codex")
-    _ = submit.add_argument("--reviewer", default="claude")
+    _ = submit.add_argument("--engineer")
+    _ = submit.add_argument("--reviewer")
     _ = submit.add_argument("--priority", type=int, default=0)
     _ = submit.add_argument("--reuse-sessions", action="store_true")
     _ = submit.add_argument("--depends-on", action="append", default=[])
@@ -252,7 +251,13 @@ def main() -> None:
         ) as client:
             response = execute(client.get_default_database(), config, args)
         print(json.dumps(response, ensure_ascii=False))
-    except (PyMongoError, RecoveryError, ValueError, OSError) as exc:
+    except (
+        PyMongoError,
+        ProjectLimitReached,
+        RecoveryError,
+        ValueError,
+        OSError,
+    ) as exc:
         parser.exit(
             1, "Database unavailable\n" if isinstance(exc, PyMongoError) else f"{exc}\n"
         )

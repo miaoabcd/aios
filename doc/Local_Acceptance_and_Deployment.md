@@ -39,6 +39,8 @@ systemctl --user status aios-mongo aios-api aios-orchestrator aios-worker --no-p
 systemctl --user list-timers 'aios-*'
 ```
 
+已配置专用 Bot 的主机可用 `systemctl --user enable --now aios-telegram.service` 启用开机自启，再用 `systemctl --user show aios.target -p Wants` 核对依赖中包含该服务。
+
 控制台监听 `http://127.0.0.1:8080/`。MacBook 可使用 `ssh -L 8080:127.0.0.1:8080 用户@主机` 再打开本机同一地址。接管桌面时还需转发该桌面的 `web_port`。管理员设置 `viewer_password_file`，在 noVNC 窗口输入对应密码。接管会撤销旧 Worker grant，交还后由管理员发放新 grant。若需要退出登录后继续运行，由主机管理员为部署用户开启 linger。
 
 目标服务器使用既有 MongoDB 时，使用该服务器提供的认证 URI、专用数据库及权限，单独渲染单元，保留现有数据库服务的管理方式。
@@ -82,42 +84,193 @@ set +a
 
 ## 验收证据
 
-完整回归从仓库根目录执行。扫描模式覆盖显式命名的认证 MongoDB、图形和运维测试模块。
+**第 16 项全仓验收于 2026-12-07 通过。** 共运行 128 个测试，全部通过，跳过 0 项，用时 234.499 秒。验收使用仓库的 Python 3.10.12 环境，覆盖带认证的 MongoDB、已安装的 Hermes、Chromium、XFCE/noVNC、Telegram 回环传输、任务恢复和成果校验。回环 Bot 和测试模型用于复现工作流。真实 Telegram 与模型交付的记录见第 5–9、12、13 项。Zed 使用的 Ruff 0.17.6 检查通过，BasedPyright 1.40.2 报告 0 错误、0 告警。Dashboard 通过 TypeScript 检查和 Vite 生产构建。完整测试日志保存在本机 `artifacts/deployment/acceptance/final-16/20261207-6QPLwqzB/unittest.log`。
+
+完整回归从仓库根目录执行。测试自行创建带认证的 MongoDB、项目副本和私有桌面。通配符 `*.py` 也会收集 `browser_runtime.py` 等文件中的集成测试。本机使用以下命令，其他部署可将 Chromium 路径改为本机安装位置。若装有多个 Hermes，在测试环境中用 `AIOS_HERMES_EXECUTABLE` 指定选定 Python 环境的 `bin/hermes`。
 
 ```bash
 ruff check .
 basedpyright --warnings --pythonpath .venv/bin/python
 npm --prefix dashboard run build
-AIOS_CHROME="$HOME/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome" xvfb-run -a .venv/bin/python -B -m unittest discover -v -s tests -t . -p '*.py'
+env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
+  AIOS_STATE_DIR="$(mktemp -d)" \
+  AIOS_HERMES_EXECUTABLE="${AIOS_HERMES_EXECUTABLE:-}" \
+  AIOS_CHROME="$HOME/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome" \
+  xvfb-run -a .venv/bin/python -B -m unittest discover -v -s tests -t . -p '*.py'
 ```
 
 | 设计清单 | 本地实际检查 | 真实环境复验 |
 |---|---|---|
 | CLI、会话与恢复 | 结构化终态、独立审核、故障注入、只交付核验成果、重启后原任务与执行次数。见 [恢复测试](../tests/mongo_recovery.py)、[任务入口](../tests/mongo_submission.py)、[调度测试](../tests/local_scheduler.py) | 选定的 CLI 原生登录、生产工作目录及宿主机重启 |
-| 浏览器与 Computer Use | 实际 Chromium、受限网络、项目 Profile、XFCE 编辑器输入与截图、真实 noVNC、接管时拒绝旧授权。见 [浏览器](../tests/browser_runtime.py)、[桌面](../tests/desktop_runtime.py)、[Web 端到端](../tests/dashboard_runtime.py) | 从 MacBook 连接，实际视觉模型根据截图完成指定操作 |
-| 五种协作模式与项目记忆 | 隔离 Git 工作区、并发分工、分歧、轮数上限、可验证 Worker 证明与记忆。见 [协作测试](../tests/team_runtime.py) | 授权模型对真实任务的执行质量 |
-| 模型管理与强制委派 | 已安装 Hermes 调用受限 MCP，校验模型与数据权限、预算、健康、故障、fallback、无 Worker 及伪造成果；原生客户端在隔离环境中的版本与绑定端点。见 [团队测试](../tests/team_runtime.py)、[Master 网关](../tests/master_gateway.py)、[原生模型](../tests/native_model_runtime.py) | 所选真实主备 profile 的授权、配额和流量 |
+| 浏览器与 Computer Use | 实际 Chromium、受限网络、项目 Profile、XFCE 编辑器输入与截图、真实 noVNC、接管时拒绝旧授权。见 [浏览器](../tests/browser_runtime.py)、[桌面](../tests/desktop_runtime.py)、[Web 端到端](../tests/dashboard_runtime.py) | 两个原生 CLI 已访问获准网站。Claude 视觉 Worker 已在 `desktop:77` 依据截图编辑 Writer 文档，并从保存后的画面读回结果。主机重启后的远程接管随第 13 项复验。 |
+| 基础协作模式与项目记忆 | 隔离 Git 工作区、并发分工、分歧、轮数上限、可验证 Worker 证明与记忆。见 [协作测试](../tests/team_runtime.py) | 授权模型对真实任务的执行质量 |
+| 模型管理与强制委派 | 已安装 Hermes 调用受限 MCP，校验规划权限、预算、健康、故障切换、Worker 可用性和成果回执。见 [团队测试](../tests/team_runtime.py)、[Master 网关](../tests/master_gateway.py)、[Codex 规划模型](../tests/codex_master.py) | Claude 主模型与 Codex 备用模型均已认证，公开样例通过真实 Codex 切换与委派验收 |
 | 审批、凭证、账号及发布 | 冻结媒体、期限、重放、撤销、双 Worker 只读、隔离密钥与数据库、PKCE、网站登录失效、平台接受后进程崩溃与媒体 ID 对账。见 [审批](../tests/approval_runtime.py)、[保险库](../tests/vault_runtime.py)、[平台回执](../tests/control_runtime.py)、[认证与还原](../tests/management_acceptance.py)、[角色读取](../tests/study_runtime.py) | 真实 OAuth/MFA、平台的角色与应用能力、逐条获批的测试帖 |
-| Web 和 Telegram | 真浏览器建项目、提交、执行、审批、查看结果、截图与接管；回环 Bot API 接收首条消息、草稿、编辑、multipart 附件，重投仍只交付一次；取消、无 Worker 和验证器故障仅发送状态。见 [控制台](../tests/dashboard_runtime.py)、[Bot 传输](../tests/local_scheduler.py) | 专用 Bot 在真实客户端的可见状态、编辑及文件 |
+| Web 和 Telegram | 真浏览器建项目、提交、执行、审批、查看结果、截图与接管；回环 Bot API 接收首条消息、草稿、编辑、multipart 附件，重投仍只交付一次；取消、无 Worker 和验证器故障仅发送状态。见 [控制台](../tests/dashboard_runtime.py)、[Bot 传输](../tests/local_scheduler.py) | 专用 Bot 已通过身份核验，白名单含一名管理员和一名普通用户。管理员在真实私聊核对了四种交付。`telegram-acceptance` 的成功任务送达了 Codex 的 `result.json`（消息 692，含 391 和 TG-OK-A）。第二条任务先后将消息 694 更新为 `waiting_worker` 和 `cancelled`，Worker 执行数为 0，项目已恢复默认 Worker 名单。`telegram-verifier` 的原始测试缺少数据文件，任务以 `verifier_error` 停止，消息 704 的文本回执为 `SENT`，本次未发送附件。 |
 | 安全与运维 | 非特权隔离、越权拒绝、超时清理、独占资源、持久急停、认证 standalone 的索引和恢复、补丁及审批核对、重复初始化后的账号权限。见 [调度](../tests/local_scheduler.py)、[恢复](../tests/management_acceptance.py)、[部署](../tests/deployment_runtime.py) | 主机登录与重启、systemd 计时器实际触发、异机离线备份介质 |
-| 跨角色研究 | 保存的 Hyperliquid 文档与 2025-01-01 至 01-09 的 9 根 ETH 日线，实际浏览器读取、独立研究/审查、两个工程 Worker 并行实现回放与统计、隔离 QA、8 个历史决策点与因果性检查，Operator 在浏览器核对结果标识。见 [综合测试](../tests/study_runtime.py) | 使用专用测试 Bot 和真实模型重做同一任务 |
+| 跨角色研究 | 一次提交历史研究任务，浏览器读取已保存的订单簿文档，两名工程 Worker 并行实现回放和统计，合并后用原始测试核对 8 个历史决策点。采购建议用例验证了审核返工、QA 拒绝和同一任务 ID 查询。见 [综合测试](../tests/study_runtime.py) | Telegram 消息 718 经真实 Codex 和 Claude Worker 完成全部 9 个阶段。消息 720 送达报告及两份实现，用交付源码独立复跑原始测试，4 项全部通过 |
 
 研究用例使用脚本化 Worker，检验分工、工具和证据链。模型以已收盘价格和持仓计算下一期报价，同根日线触及双边价时跳过。日线无法还原排队位置、盘中顺序、手续费或实际成交，结果仅用于历史验收。[订单簿机制](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/order-book) · [历史数据接口](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
 
+### 提交综合研究任务
+
+在 Web 的「协作模式」选择「综合研究与交付」，或在 Telegram 私聊发送 `/mode study`，再发送目标，例如「根据项目里的三份报价，比较总价与付款条件，写出采购建议」。API 和 CLI 的任务 JSON 同样接受 `"mode": "study"`。用 `/status <任务ID>` 查看各阶段，`/result <任务ID>` 读取结果。
+
+研究员整理项目登记的材料，架构角色拆出两个独立分工，由不同 Worker 并行完成。报告经独立审核和 QA 后交付。需要上网时，为本次任务选择已授权的浏览器，操作员会在研究前取证，并在 QA 前核对报告中的网页事实。工程任务可指定 `"kind": "development"`，项目须已登记源码及原始测试。每个分工只能修改设计中分给它的文件，控制器合并两份修改后在隔离副本运行原始测试。
+
+文本任务需要两名具备 `researcher` 角色的 Worker，工程任务需要两名具备 `engineer` 角色的 Worker。审核和 QA 均独立于两名分工执行者和报告作者。同一名具备 `reviewer`、`qa` 角色的 Worker 可以先后负责这两关。
+
+审核、网页复核或 QA 要求修改时，两个分工会收到上一版报告和反馈。默认最多两轮，受项目管理策略的轮数上限约束。用完轮数后，结果返回 `changes_required`、未通过的阶段和原因。人员和角色不齐时，任务进入 `waiting_worker`，可沿用原任务 ID 恢复。
+
 ## 需要部署者提供的条件
 
+<a id="remaining-work"></a>
+
+### 剩余工作
+
+以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级演练，整机重启另约窗口。第 14 项已按单任务并发完成隔离、清理与负载实测，线上 CPU 配额仍待生效。外部账号第 10、11 项暂缓。
+
+| 编号 | 待完成的交付 | 部署者需要参与的环节 |
+|---|---|---|
+| 10 | 通用网站与 API 账号的身份、角色读取、会话恢复、失效和撤销。已评估候选站点 `x.com`，X 将脚本操作网页列为禁止的自动化方式，项目已有第 11 项的官方 API 接入路径。[X 自动化规则](https://help.x.com/en/rules-and-policies/x-automation) | 选定允许自动化只读访问且可以登录的网站，随后完成登录或 MFA |
+| 11 | X 测试账号授权、审批发布和回执对账 | 授权 OAuth 应用，逐条审批测试内容 |
+| 13（待维护窗口） | 服务级急停、重启、历史成果核对及进行中任务按原 ID 恢复均已通过。待验证整机重启后的停止标记、服务自启、成果和远程接管 | 另约整机重启窗口，重启后从 Mac 验证 SSH 和 noVNC |
+| 14（待核对 CPU 配额） | 部署身份隔离、资源互斥、超时清理与单任务容量实测已通过。线上 Worker 的内存和进程数上限已生效，四核 CPU 配额待核验 | 维护窗口内允许调整部署账号的 CPU 委派并复验 |
+| 15 | 异机备份、独立还原，核对权限、成果、审批和原生会话 | 提供独立介质或恢复主机，保管密钥 |
+
+第 16 项的本地回归结果见[验收证据](#验收证据)。若要开始保存难以重建的数据，建议下一项做第 15 项异机还原。第 13、14 项可合并到同一维护窗口。第 10、11 项等选定真实站点和账号后各自验收。
+
+第 12 项的修复任务由 Telegram 消息 707 提交，消息 709 的 `result.json` 已送达，部署者确认收到。Codex 把 `Ok(eth_ln + btc_ln)` 改为 `Ok(eth_ln - btc_ln)`。原始 Cargo 测试从 13 项通过、1 项失败变为 14 项全部通过。Claude 独立审核通过，同时指出原交付缺少测试子文件前后两份摘要和修改后源码的摘要。验收时将已送达的补丁应用到独立副本，逐次记录源码和 34 个固定输入的 SHA-256，重新运行前后两组测试，结果与附件一致。修复后的源码逐字节匹配 `eth-btc` 提交 `4e500d7` 中的版本。本机复验记录位于该验收项目的 `artifacts/delivered-patch-check-q16xojgn/receipt.json`。
+
+历史研究项目 `inventory-study-12` 的消息 714 在第二分工的交接处中断。修复后，消息 716 已完成订单簿与 9 根 ETH 日线的浏览器取证，以及研究员向两条分工的交接。Claude CLI 随后在校验设计响应格式时拒绝了 `prefixItems`，设计阶段未生成结果。两条分工现在使用 CLI 支持的 `items` 表达，仍要求恰好两项。本机 `claude-2` 和 `claude` 已用公开样例分别通过设计和审核验证。经部署者确认，714 和 716 均已关闭为 `cancelled`，716 的浏览器和研究交接回执已复核保留。
+
+重试消息 718 的九个阶段均已完成。两名 Codex Worker 分别交付 `inventory/model.py` 和 `inventory/metrics.py`，Claude 审核、Codex 浏览器复核及 Claude QA 均通过。Telegram 消息 720 的 `result.json` 发送回执为 `SENT`。附件的 `summary` 写于 QA 之前，其中“测试没有运行”描述的是报告撰写时的状态。随附件交付的 `controller_test` 记录了随后执行的 4 项冻结测试，退出码为 0。验收时以交付的两份源码和与任务基线逐字节一致的原始测试独立复跑，4 项再次通过，8 个决策点的持仓和权益逐项一致。2025-01-01 至 01-09 UTC 的 9 根 ETH 日线产生 8 次模拟决策，最大绝对持仓为 1 ETH，期末持仓为 +1 ETH，期末模拟权益为 −295.4 USD。
+
+**第 13 项服务演练，2026-12-07。** 管理员经 Web API 急停，随后重启专用 MongoDB、API、调度、Worker 和 Telegram 五个用户服务。五个进程均已更换，主机启动 ID 相同。重启前后 API 均报告 `stopped`，写入入口均拒绝操作。管理员恢复后 API 返回 `ready`，写入入口重新开放。9 条原始请求登记均保留原状态。按原任务 ID 重取消息 707 和 718 的两份已交付成果，完整结果摘要以及 2 份和 9 份原生 CLI 日志的数量、路径和哈希均与重启前一致。部署账号已开启 linger，专用 Telegram 服务已加入 `aios.target` 的启动依赖。持久验收记录位于 `artifacts/deployment/acceptance/restart-13/`。整机重启与重启后的远程接管另约窗口。
+
+Telegram 消息 725 验证了进行中任务的恢复。Codex 在 `eth-btc-fix-12` 完成补丁和原始测试后，任务停在工程与审核之间。此时执行账本中只有已完成的 `prepare` 阶段，磁盘上只有一份 Codex 原生日志。重启 `aios-worker` 和 `aios-orchestrator` 后，两个进程的 PID 均已更换，任务仍为 `paused`。控制器用原任务 ID `local-17e2f724e62fe6eef078675033a11a6bce74f3de1747bc955dc1678debde105c` 恢复，Claude 审核通过。最终账本有两条已完成的执行记录，原生 CLI 日志各一份。Codex 日志和补丁的 SHA-256 均与暂停时一致。`cargo test --frozen --test indicators` 从 13 项通过、1 项失败变为 14 项全部通过。核验后的 `result.json` 作为消息 727 回复给消息 725，发送回执为 `SENT`。检查点和最终核对记录保存在上述目录，文件名分别以 `725-checkpoint.json`、`725-result.json` 结尾。
+
+**第 14 项目标主机验收，2026-12-07。** 普通 Telegram 用户通过控制层访问管理员操作及管理员专属项目时均被拒绝。四个已登记 Worker 的 HOME 各不相同。在 UID 1000 下，使用合成标记分别检查规划 CLI、四个 Worker 实例的启动器和桌面应用。六个运行时都有独立的挂载、PID 和网络命名空间，均看不到三个宿主测试文件和测试环境变量，也连不上只供本次测试使用的宿主回环监听器。15 项回归通过，覆盖已安装的 Hermes 通过受限 MCP 规划、跨项目浏览器和桌面互斥、过期租约、接管后旧授权失效，以及取消和超时。超时用例让 Worker 与子进程各持一把文件锁，确认两者实际启动并在超时后释放锁。
+
+目标机有 24 个可用逻辑 CPU 和 125.5 GiB 内存。部署调度并发保持为 1。以下负载各串行运行两轮，使用独立测试库、工作副本或私有桌面。测试服务绑定 4 个逻辑 CPU，内存上限 8 GiB，进程与线程数上限 512。表中资源数据取自整个测试 cgroup，每 0.1 秒采样；内存和线程数列取两轮观测最大值。
+
+| 负载 | 两轮耗时（秒） | CPU 时间（秒，两轮分别计） | 最高采样内存 | 最高采样线程与进程数 |
+|---|---:|---:|---:|---:|
+| ETH/BTC 冻结 Cargo 测试，使用全新的编译目录，每轮 14 项通过 | 28.385 / 28.392 | 110.45 / 110.31 | 1,477.5 MiB | 42 |
+| 历史研究工作流，真实 Chromium 和 MongoDB，模型回复由测试程序提供 | 8.886 / 8.887 | 8.54 / 8.48 | 457 MiB | 205 |
+| 私有 XFCE 桌面，Writer 文档编辑与应用权限验证 | 5.455 / 5.455 | 5.68 / 5.66 | 521.1 MiB | 62 |
+
+上述六轮负载和一组回归期间共采样 132 次，线上 API 均返回 `ready`。五个常驻服务 PID 相同，每个测试 cgroup 都已回收，内存不足导致的终止与进程数触限计数均为 0。验收目录 `artifacts/deployment/acceptance/capacity-14/` 中，`20261207T110214Z-de4b84` 保存容量、控制层身份和 CPU 配额回执，`20261207T110441Z-1d3dc9` 保存六个运行时的隔离探针结果。
+
+线上 Worker 的内核文件 `memory.max` 为 `8589934592`，`pids.max` 为 `512`。虽然 systemd 单元声明 `CPUQuota=400%`，但本机 `user@1000.service` 只委派 `memory pids`，Worker cgroup 缺少 `cpu.max`。systemd 249 拒绝在线设置委派属性。临时配置重载后，管理器显示 CPU 已列入委派，内核仍未向 Worker 提供配额文件。临时配置已撤回。维护窗口内需复核实际 Worker 的 `cpu.max`，确认配额与周期为 4:1，并验证负载下内核节流计数。测试进程的 CPU 亲和性仅用于限定此次测量范围。
+
+### 部署前准备
+
+本机第 6 项使用 `~/work/eth-btc`。部署策略登记以下四个 Worker，各自使用 `workspaces/local-deployment/<实例 ID>` 作为持久 HOME。控制器与数据库中的任务队列容量均为 1。Hermes 可按任务分工选择实例，也可使用任务指定的 Worker ID。
+
+| 实例 ID | 默认分工 | 其他已登记角色 |
+|---|---|---|
+| `codex` | 工程实现与修复 | 研究、操作员 |
+| `codex-2` | 第二个工程或研究分工 | |
+| `claude` | 独立审核 | QA、操作员 |
+| `claude-2` | 架构与验收 | 项目管理 |
+
+固定修复流程的工程实例默认为 `codex`，也可以指定 `codex-2`，审核使用 `claude`。综合任务中，若 `claude-2` 负责架构，`claude` 可以独立完成审核和 QA。操作员的浏览器与桌面能力分别需要资源探测。
+
+Web 管理员已登记项目 `eth-btc`，绑定 `~/work/eth-btc`。两个 Codex Worker 选用 `gpt-6.2-sol`，两个 Claude Worker 选用 `claude-opus-5-5`。可编辑源码为 `src/indicators/mod.rs`。控制器登记了 34 个只读构建和测试输入，原始集成测试入口为 `tests/indicators.rs`。
+
+在 Web 控制台选择项目，打开「项目 Worker」，勾选实例并填写模型 ID。留空使用 CLI 默认模型。两个 Codex 实例复用部署用户的 Codex 登录，两个 Claude 实例复用同一用户的 Claude 登录。各实例保留独立的 HOME 和会话。更改配置适用于新入队的任务，已入队任务按受理时保存的配置执行。普通文本角色可直接接单，管理员可按需运行角色探测。
+
+服务环境中的 `AIOS_WORKER_PATH` 指向可信的 Worker 程序安装目录。控制台新建项目时继承该路径。Worker 在每次启动时读取宿主原生 CLI 当前的登录状态，宿主 CLI 负责续期。宿主使用自定义配置目录时，服务可设置 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`。
+
+2026-12-06 在本机核对了四个实例的原生登录。两个实例完成公开问答，另外两个在一次性工作副本中修改了指定文件。随后用独立数据库和空项目验证了完整调度流程，Hermes 受理公开问题，调度器按项目配置调用 `claude-2`，回执记录了 `claude-opus-5-5`，答案核对通过。
+
+`eth-btc` 的提交 `4e500d7ab0813ec818f8e09d8275a2fb1bd7d718` 与宿主现有的 `Cargo.lock`（SHA-256 为 `bd5c79ce9531cf8fd7c3023d45a92ca7eb3d04562ba64021cbac6df720add740`）已通过基线验收。常驻 Worker 从本机队列领取任务，断网运行 `cargo test --frozen --test indicators`，14 项全部通过。流程以 `baseline_failed_to_reproduce` 结束，未调用模型。回执保存在 `artifacts/eth-btc/acceptance/deployed-baseline.json`。
+
+修复演练在该版本的独立副本中将 `relative_price` 的减法改成加法。固定流程复现了 `relative::relative_price_uses_log_ratio` 失败，其余 13 项通过。`codex` 恢复减法后，同一组 14 项全部通过，`claude` 审核通过。原项目工作树保持干净。`artifacts/eth-btc/acceptance/handoff-sktfpre3/fixed-result.json` 记录了补丁、逐项测试结果和审核意见。
+
+团队模式从同一处已知回归独立开始，`codex-2` 提交修复，`claude` 在第一轮审核通过。控制器对交接版本复跑原始测试，14 项通过，`claude-2` 据此给出 QA 通过结论，任务状态为 `completed`。同目录中的 `team-result.json` 和 `receipt.json` 记录了每个岗位实际使用的 Worker、模型、交接版本和测试日志摘要。
+
+2026-12-07，第 7 项使用 `eth-btc` 的专用浏览器 `browser:eth-btc`。项目仅开放 `https://doc.rust-lang.org`，管理员可在 Web 控制台的「项目权限」中调整。常驻 Worker 分别以 `codex / gpt-6.2-sol` 和 `claude / claude-opus-5-5` 执行两个队列任务。两者都打开了 Cargo 的 `test` 文档，保存页面快照，并正确读出 `--frozen` 等价于同时启用 `--locked` 与 `--offline`。随后两者都尝试打开 `https://outside.invalid/`，浏览器在联网前拒绝导航。两个任务均为 `completed`。[Cargo 官方文档](https://doc.rust-lang.org/cargo/commands/cargo-test.html#option-cargo-test---frozen)
+
+本机回执位于 `artifacts/eth-btc/acceptance/browser-use/codex.json` 和 `claude.json`。每份回执均含任务 ID、模型、浏览器操作、被拒绝地址的 SHA-256、页面快照路径及其 SHA-256。可从 Web 控制台按任务 ID 回查这两次执行。
+
+2026-12-07，第 8 项使用项目 `local` 的 `desktop:77`。该项目沿用 Claude CLI 的默认模型，原生用量回执记录为 `claude-fable-5-2`。控制器在空闲的 XFCE 桌面打开一份两页的 Writer 验收文档，分别放入随机识别码和回执码。任务提示不含这两个码。Worker 从第一页截图读取 `NOVA-558683`，滚动到第二页，在结果行写入 `CHECKED NOVA-558683` 并保存。从保存后的截图，它正确读回结果行和第二页的 `ECHO-636824`。
+
+桌面服务记录了六次 Worker 截图及中间的滚动、点击、输入和按键。控制器另存操作前后的画面，核对最终截图文字、已保存 ODT 的正文及 Web 结果。任务 `desktop8-vision-d0951edbb8` 状态为 `completed`。本机证据目录 `artifacts/local/acceptance/computer-use/desktop8-vision-d0951edbb8/` 包含 `before.png`、`after.png`、`result.odt` 和 `receipt.json`。验收结束后已释放桌面授权，桌面服务恢复到开始前的停用状态。
+
 1. **主机与 MacBook**。部署用户的 systemd 会话，必要时由管理员设置 linger。随后在 MacBook 上实际连接 SSH 和 noVNC，演练接管与宿主机重启。
-2. **模型与 Worker 身份**。选定主备 provider/model、允许的数据分类和配额，通过提供方的可信界面完成原生登录，再启用对应 Worker。用真实网页和截图演练能力探测。
+2. **模型与 Worker 身份**。新主机应选定主备模型、允许的数据分类和配额，完成原生 CLI 登录后，用真实网页和截图验证操作员能力。本机记录见上文第 7、8 项。
 3. **Telegram**。提供专用测试 Bot 和获准私聊用户的数字 ID，在主机私有文件录入 Bot token，从客户端发送验证消息。
 4. **网站与 X**。提供获准的站点、外部身份、OAuth 应用及回调地址；由账号所有人完成登录或 MFA，并核准每一条真实测试帖。
 
+### Hermes 主模型
+
+本机部署首选 Claude CLI 的 `claude-opus-5-5`。主模型不可用时，Hermes 可使用 Codex CLI 的 `gpt-6.2-sol` 继续规划。两者均获授权处理 `public` 和 `internal` 资料，额度组分别为 `claude-max` 和 `codex-subscription`，初始每日调用次数均不限。两个原生客户端各自管理登录，并在独立文件系统视图中处理规划请求。Hermes 向控制器提交工具调用，控制器验证工具名和参数后调度 Worker。
+
+管理员登录 Web 控制台后打开「模型」，在「Claude CLI 主模型 ID」填写完整模型 ID 并选择「验证并启用」。控制器用当前项目的额度发送公开探针，核对模型回执和结构化回答后保存选择。下一次规划调用即可使用该模型，所有项目共用此主模型。验证失败时沿用先前的选择。模型页面和 `tools.team model-status` 均显示当前有效模型。
+
+备用规划模型通过本机 Codex CLI 的 ChatGPT 登录运行。配置使用 `auth: codex_cli`，`codex_executable` 指向已安装的原生 Codex 二进制文件。控制器通过 app-server 的标准输入输出创建临时线程，关闭工作环境和本地工具。规划进程只读使用原生登录文件，账号续期由单独的官方 CLI 进程处理。Codex 返回的规划建议仍须经过 Hermes 网关校验。管理员可在同一页的「Codex CLI 备用模型 ID」验证新 ID，保存后备用模型继续承担原有的备用角色。[Codex app-server 协议](https://developers.openai.com/codex/app-server/)
+
+Hermes 的主模型负责理解任务、提出计划和分工。控制器根据项目权限、Worker 能力与可用状态落实分配，程序调度器负责排队、并发和资源锁，Worker 执行具体操作。
+
+模型组默认不限每日调用次数，系统持续记录用量。管理员可在 Web 控制台「模型」中查看额度组今天已调用的次数，填写「模型组每日调用上限」并保存。填 `0` 可暂停该组的新调用，清空并保存可恢复不限额。新上限立即适用于所有项目中使用同一额度组的主模型和备用模型。调整上限保留当天的计数，每日按 UTC 换日。单个项目可另在「项目限额」设置预算，提供方自身的账号额度也独立生效。
+
+部署的初始值位于私有 `secrets/local/team.json`。主配置的 `auth` 为 `claude_cli`，`claude_executable` 为本机 Claude 可执行文件的绝对路径，`model` 为固定模型 ID。显式填写的 `max_calls` 作为额度组初始上限，管理端保存的上限优先生效。管理端保存的模型 ID 绑定当前策略版本，调整底层策略后按新的初始值加载。
+
+### 项目资源限额
+
+本机 `local` 项目先使用默认策略，项目级每日调用数、每日工作事件数和磁盘用量均不限额。此模式无需单独挂载项目卷；模型服务商和 Worker 各自的配额仍然适用。
+
+管理员在 Web 控制台左侧选择「当前项目」，进入「项目限额」。每日调用、每日事件和磁盘上限可分别留空，留空表示不限额，日额度填 0 会阻止当天新增相应操作。磁盘可选择 GiB、MiB 或字节。点击「保存限额」后生效；要一次解除三项上限，点击「全部设为不限额」再保存。新项目默认三项均不限额。
+
+管理员使用带身份验证的 `GET /projects/{project}/limits` 查看当日用量，使用 `PUT` 在同一路径替换整个项目的策略。首次设置后开始计量。数值为非负整数，`disk_bytes` 须大于零。省略字段或传 `null` 会解除该项上限，传 `{}` 可以只观察用量。修改额度保留当天累计用量。同一工作区内的同一项目对所有获准身份共用额度。
+
+例如，发送 `{"daily_calls":40,"daily_events":300}`，表示每天最多放行 40 次主模型或原生 Worker 调用尝试，以及 300 个工作事件。主备重试和健康探测占用调用额度。任务受理、固定修复阶段、模型或 Worker 调用、协作消息和项目记忆更新分别占用事件额度。调用同时占一个事件。固定修复的基线测试已经通过时，流程直接结束，调用数保持原值。项目读取、取消和急停始终可用。服务用调用次数衡量订阅用量，账单由模型提供方结算。
+
+日额度在 UTC 00:00 换日。受理新任务时若达到上限，API 返回 HTTP 429 和触顶项。已受理任务在下一个受限操作前进入 `waiting_budget`，并释放调度租约。用项目状态查询可区分 `daily_calls`、`daily_events` 和 `disk_bytes`。次日、提高额度或释放空间后，以原任务 ID 恢复，例如 Telegram 的 `/resume <任务ID>`。完成的阶段及已登记的事件会复用原记录。
+
+**部署磁盘限额**。为项目准备单独挂载的、固定容量的持久文件系统，例如有固定大小的逻辑卷。把项目工作区、成果、每个已绑定浏览器的 Profile 目录、每个桌面的 `display-N` 目录放在该卷内，停写迁移时保留原有归属和权限。让相关服务依赖卷成功挂载后再启动。使用 `findmnt --target <工作区>` 和 `df -B1 <工作区> <成果目录>` 核对挂载点与容量，然后将 `disk_bytes` 连同日额度一起写入策略。例如，10 GiB 使用 `10737418240`。设置操作会验证卷容量不会超过策略值；同一挂载点只可登记给一个项目。调整容量时须同步调整底层文件系统和策略。
+
+操作系统限制项目卷上的并行写入。控制器在受理和执行前检查挂载和剩余空间。写入过程中空间耗尽时，内核拒绝写入；若阶段缺少完整执行凭据，按该阶段的失败或对账流程处理。共享 MongoDB、Worker 认证目录及宿主机临时空间由部署者独立管理。专项测试 `.venv/bin/python -B -m unittest -v tests.project_budget` 在私有挂载命名空间内实际写满 1 MiB 测试卷，并验证重新获得空间后的受理行为。
+
 ### 此工作区的交接记录
+
+2026-12-06，第 5 项完成。部署控制台首选 `claude-opus-5-5`，备用为 `gpt-6.2-sol`，两个公开规划探针均返回 `ok`。在独立数据库和测试项目中，将主模型的可执行路径指向不存在的文件，真实 Hermes 收到 `CLI_UNAVAILABLE` 后自动改用本机已登录的 Codex CLI。备用调用回执记录 `approved fallback`、`gpt-6.2-sol` 和 7,718 tokens，结构化计划入队后由测试 Worker 执行完成。全仓 116 个测试通过，Ruff 通过，BasedPyright 为 0 错误、0 告警，前端生产构建通过。
+
+2026-12-06，部署控制台已为 `claude-max` 额度组保存不限额设置。通过本机 Claude CLI 验证 `claude-opus-5-5` 时，当日计数从 1 增至 2。隔离测试覆盖第 51 次调用、主备模型共享上限、清除上限后恢复、普通用户权限，以及浏览器中的跨项目设置。全仓 115 个测试通过，Ruff 通过，BasedPyright 为 0 错误、0 告警，前端生产构建通过。
+
+2026-12-06，Hermes 通过本机 Claude CLI 完成公开样例的规划，回执中的实际模型为 `claude-opus-5-5`，独立验收环境中的测试 Worker 完成了被委派的任务。部署控制台的「验证并启用」通过，服务重启后主模型健康状态为 `ok`，备用模型关闭。全仓 114 个测试通过，Ruff 通过，BasedPyright 为 0 错误、0 告警，前端生产构建通过。
+
+2026-12-06 项目限额验收后，全仓 112 个测试通过，用时 275.649 秒。Ruff 通过，BasedPyright 为 0 错误、0 告警。验收使用独立的 MongoDB 和测试卷，生产项目的具体额度在部署时设置。
 
 2026-11-27 全仓运行 100 个测试，全部通过，用时 227.822 秒。Zed 版本的 Ruff 通过，BasedPyright 为 0 错误、0 告警。Dashboard 通过 TypeScript 检查和生产构建。
 
-在该 Linux 主机创建了项目专用的持久数据库，离线重启后验证了数据库级权限、调度进程和鉴权 API。12 个单元已静态验证并链接到当前用户的 systemd 目录。当前执行会话缺少用户总线，常驻启动和主机重启演练留给真实登录会话。上述 `systemctl --user link` 仅在新机器安装时需要执行。
+首次部署在该 Linux 主机创建了项目专用的持久数据库，离线重启后验证了数据库级权限、调度进程和鉴权 API。12 个单元已静态验证并链接到当前用户的 systemd 目录。部署者随后在登录会话中启用了常驻服务，第 13 项记录了这些服务的重启与恢复。上述 `systemctl --user link` 仅在新机器安装时需要执行。
 
 本机项目 `local` 已登记 `browser:local` 与 `desktop:77`。前者打开本地历史研究资料，后者使用专用 XFCE 显示。已核验该持久配置的 PNG 截图、noVNC 接管和交还。接管端口为 `6157`，其中的 VNC 密码仅保存在私有的 `secrets/local/local-desktop.password`。需要 Worker 输入或截图时，载入服务环境并发放限时授权。
+
+在 Web 控制台接管桌面后，点击 XFCE 的 **Web Browser** 即可用 Chromium 打开项目首页。`local` 的首页标题是 **Inventory research material**。桌面入口使用同一项目的 `browser:<项目名>` 绑定。如果项目只有一个浏览器绑定，则使用该绑定。浏览器使用独立的临时配置，优先打开已启用的本地站点，否则打开列表中的第一个 HTTPS 网站。结束接管会关闭这次打开的浏览器窗口。若 systemd 的默认路径找不到已安装的 Node 和 `playwright-mcp`，可在 `services.env` 中设置 `AIOS_BROWSER_PATH` 并重新启动控制台 API。
+
+人工接管后可从 XFCE 的 **Applications → Office → LibreOffice Writer** 打开 Word 文档。Ubuntu 主机上的安装命令为 `sudo apt-get install --no-install-recommends libreoffice-writer libreoffice-gtk3 desktop-file-utils`。桌面以只读方式挂载 `/etc/libreoffice` 来加载 Word 格式配置。XFCE 和 Xvfb 共用仅有回环接口的私有网络，Writer 通过该网络的本地 X11 套接字显示窗口。若在桌面运行期间首次安装，请在保存文档并结束接管后运行 `systemctl --user restart aios-desktop.service`。
+
+项目 `local` 的 `desktop:77` 绑定使用 `"applications": ["editor", "writer"]`。Worker 获得限时授权后，可用 Writer 打开和保存桌面目录中的 Word 文档。管理员登录 Web 控制台，选择项目并打开「项目权限」，即可勾选 Worker 能操作的应用，或按浏览器资源编辑允许访问的 HTTPS 来源。每行填写一个来源，如 `https://example.org`，非默认端口须写明。只有已登记本地站点的资源会显示本地站点开关。清空来源并关闭本地站点后，该浏览器停止接受新会话。网站依赖的子域、登录页和内容服务需要分别授权。
+
+点击「保存权限」后，新启动的 Worker 和桌面接管浏览器读取同一份设置。项目有正在使用的 GUI 会话时，先结束会话再保存。若另一位管理员已修改设置，点击「重新加载」后再编辑。静态项目在控制器配置的 `project_tools` 中登记资源。Web 创建的项目从其所属主体的 `control_projects` 记录读取 `project_tools`，浏览器和桌面使用相同的绑定格式。权限保存在 `resource_root/permissions/`，不同主体创建的同名项目分别保存设置。启用持久 Profile 的 Worker 在首次升级或更改允许站点集合后会使用独立 Profile，可能需要重新登录。
+
+新部署的备份清单用 `gui_permissions` 收录该目录。升级已有部署时，将此字段添加到 `secrets/local/backup-files.json`，值为权限目录的绝对路径。恢复时将该目录放回配置的资源根目录。
+
+Telegram 管理员在授权私聊中发送 `/use local` 选择项目，再发送 `/permissions` 查看各资源的当前权限。每条命令只修改一个应用或网站，结果同时反映在 Web 控制台。以下示例使用本机登记的资源。
+
+| 操作 | Telegram 命令示例 |
+|---|---|
+| 允许使用 Writer | `/permissions allow desktop:77 writer` |
+| 收回 Writer 权限 | `/permissions deny desktop:77 writer` |
+| 允许一个 HTTPS 来源 | `/permissions allow browser:local https://example.org` |
+| 移除该来源 | `/permissions deny browser:local https://example.org` |
+| 打开或关闭已登记的本地站点 | `/permissions allow browser:local local` 或 `/permissions deny browser:local local` |
+
+若另一位管理员或 Web 控制台已修改设置，重新发送 `/permissions` 核对后，再发新的修改命令。会话占用时，结束对应会话后重试。`/resource` 用于为任务选择已登记资源。
 
 ```bash
 set -a

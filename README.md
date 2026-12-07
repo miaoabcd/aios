@@ -14,14 +14,16 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 修复代码时，可在授权私聊中发送 `/fix 修复减法函数处理负数时的错误`。网关核对 Telegram 用户和项目，将消息绑定到一个请求。Telegram 重投同一条消息时，控制器沿用原请求。你先收到受理状态，随后可以查询执行情况，或用 `/stop <run_id>` 停止这次运行。补丁、原始测试结果和审核意见通过校验后，以附件发回原私聊。如果 Worker 不可用或校验失败，回复会说明任务停在哪里。
 
-| 在 Telegram 中要做的事 | 交互设计中的命令 |
+| 在 Telegram 中要做的事 | 私聊命令 |
 | --- | --- |
-| 选择项目和执行团队 | `/projects`、`/use <project_id>`、`/agents`、`/mode` |
-| 查看任务和现场 | `/tasks`、`/status`、`/logs <task_id>`、`/screenshot` |
-| 决定一项待审批动作 | `/approve <id>`、`/reject <id>` |
-| 干预执行 | `/pause <task_id>`、`/resume <task_id>`、`/stop <task_id>`、`/stopall` |
+| 查看私聊命令和用法 | `/help`（首次使用时，`/start` 也会打开帮助） |
+| 选择项目、Worker、角色和协作模式 | `/projects`、`/use <project_id>`、`/agents`、`/agent <Worker> [角色]`、`/mode <模式>` |
+| 管理项目的网站与桌面应用权限（管理员） | `/permissions`、`/permissions allow <资源> <值>`、`/permissions deny <资源> <值>` |
+| 查看任务、现场和成果 | `/tasks`、`/status <task_id>`、`/logs <task_id>`、`/screenshot`、`/result <task_id>` |
+| 查看并决定一项待审批动作 | `/approvals`、`/approval <引用>`、`/approve <引用>`、`/reject <引用>` |
+| 干预执行 | `/pause <task_id>`、`/resume <task_id>`、`/stop <task_id>`。管理员可用 `/stopall` 全局急停 |
 
-Web 控制台把项目、任务时间线、桌面、审批队列及模型用量放在一起。FastAPI 提供经过认证的程序接口，本地 CLI 支持从终端提交任务、运行工作流和取回结果。各入口按同一套项目权限操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。项目的每日调用、每日事件和磁盘限额默认不限。FastAPI 和本地 CLI 也可提交任务和取回结果，各入口执行相同的项目权限。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 ### 智能体能做什么
 
@@ -33,7 +35,7 @@ Web 控制台把项目、任务时间线、桌面、审批队列及模型用量�
 ### 任务怎样执行和恢复
 
 1. **规划与委派。** Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交结构化计划。控制器检查角色能力、数据权限、模型健康、并发和共享配额。每个请求都能指定角色、Worker 和允许的模型。备用模型须经策略授权。Hermes 离线时，已批准的确定性流程仍可执行，需要新决策的任务会等待。
-2. **协作与隔离。** LangGraph 按任务选择 Single（单人）、Pipeline（顺序交接）、Parallel（独立并行后汇总）、Debate（交叉质疑与仲裁）或 Review & Repair（限轮修复）。调度器按依赖和优先级分派任务，通过租约独占所需桌面或浏览器。Codex、Claude、Gemini 使用各自的原生 CLI 和专用 HOME。Worker 在独立副本中工作，通过持久消息交接证据。
+2. **协作与隔离。** LangGraph 按任务选择 Single（单人）、Pipeline（顺序交接）、Parallel（独立并行后汇总）、Debate（交叉质疑与仲裁）、Review & Repair（限轮修复）或 Study（综合研究与交付）。选择 `/mode study` 后可一次提交完整目标，例如比较三家供应商并写出采购建议。两名 Worker 分头工作，报告通过审核和 QA 后按原任务 ID 交付。调度器按依赖和优先级分派任务，通过租约独占所需桌面或浏览器。达到项目限额时可查看原因，额度恢复后可继续任务。Codex、Claude、Gemini 使用各自的原生 CLI 和专用 HOME。Worker 在独立副本中工作，通过持久消息交接证据。
 3. **记忆与交付。** MongoDB 保存检查点、租约、消息和版本化项目记忆。需求、设计决策、风险和验收条件可供后续任务使用。补丁、测试日志与截图保存在项目成果目录。控制器对照执行记录核验成果哈希，再向请求者交付。
 4. **人工控制与恢复。** 暂停在安全检查点生效。重启后可按原运行 ID 继续，执行结果不明时先核对。运维设计包括 systemd 服务、独立于模型的全局急停，以及数据库、配置和成果的备份恢复。急停标记跨重启保留，由管理员明确恢复调度。[运行与恢复设计](doc/Personal_AI_OS_Technical_Reference.md#ref-9)
 
@@ -49,14 +51,16 @@ From your phone, for example, you can ask the team to download last month’s re
 
 For a coding task, send `/fix Correct the subtraction function for negative inputs` in an authorized private chat. The gateway checks the Telegram user and project and binds the message to one request. If Telegram delivers the same message again, the controller reuses the request. You receive an acknowledgment, can check progress, and can stop that run with `/stop <run_id>`. Once verified, the patch, original test results, and review are returned as an attachment to the originating chat. If a worker is unavailable or verification fails, the reply identifies the blocker.
 
-| What you want to do in Telegram | Commands in the interface design |
+| What you want to do in Telegram | Private-chat commands |
 | --- | --- |
-| Choose a project and team | `/projects`, `/use <project_id>`, `/agents`, `/mode` |
-| Inspect a task or its desktop | `/tasks`, `/status`, `/logs <task_id>`, `/screenshot` |
-| Decide a pending action | `/approve <id>`, `/reject <id>` |
-| Intervene in execution | `/pause <task_id>`, `/resume <task_id>`, `/stop <task_id>`, `/stopall` |
+| See private-chat commands and how to use them | `/help` (on first use, `/start` also opens help) |
+| Choose a project, worker, role, and collaboration mode | `/projects`, `/use <project_id>`, `/agents`, `/agent <worker> [role]`, `/mode <mode>` |
+| Manage permitted websites and desktop apps (admin) | `/permissions`, `/permissions allow <resource> <value>`, `/permissions deny <resource> <value>` |
+| Inspect a task, its desktop, or its results | `/tasks`, `/status <task_id>`, `/logs <task_id>`, `/screenshot`, `/result <task_id>` |
+| Inspect and decide a pending action | `/approvals`, `/approval <reference>`, `/approve <reference>`, `/reject <reference>` |
+| Intervene in execution | `/pause <task_id>`, `/resume <task_id>`, `/stop <task_id>`. Administrators can issue a global emergency stop with `/stopall` |
 
-The web dashboard brings together projects, timelines, desktops, approvals, and model usage. FastAPI serves authenticated programmatic clients. The local CLI lets you submit tasks, run workflows, and retrieve results from a terminal. The same project permissions apply across interfaces. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Project limits on daily calls, daily events, and disk space default to unlimited. FastAPI and the local CLI also support task submission and result retrieval under the same project permissions. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 ### What agents can do
 
@@ -68,7 +72,7 @@ The web dashboard brings together projects, timelines, desktops, approvals, and 
 ### How work runs and recovers
 
 1. **Planning and delegation.** Hermes discovers eligible workers and submits structured plans through a restricted Model Context Protocol (MCP) gateway. The controller checks capabilities, data permissions, model health, concurrency, and shared quotas. Each request can specify roles, workers, and allowed models. Model fallback requires policy approval. If Hermes goes offline, approved deterministic work can continue while tasks that need a new decision wait.
-2. **Collaboration and isolation.** LangGraph runs Single for one worker, Pipeline for ordered handoffs, Parallel for independent work and aggregation, Debate for challenges and arbitration, and Review & Repair for bounded revisions. The scheduler respects dependencies and priority, reserving browsers and desktops with leases. Codex, Claude, and Gemini use their native CLIs and dedicated home directories. Workers use separate clones and hand off evidence through durable messages.
+2. **Collaboration and isolation.** LangGraph runs Single for one worker, Pipeline for ordered handoffs, Parallel for independent work and aggregation, Debate for challenges and arbitration, Review & Repair for bounded revisions, and Study for a complete research deliverable. Select `/mode study` to submit a goal such as comparing three suppliers. Two workers handle separate parts, and the reviewed, QA-checked report is delivered under the original task ID. The scheduler respects dependencies and priority, reserving browsers and desktops with leases. Operators can see which project limit a task reached and resume it when capacity is available. Codex, Claude, and Gemini use their native CLIs and dedicated home directories. Workers use separate clones and hand off evidence through durable messages.
 3. **Memory and delivery.** MongoDB stores checkpoints, leases, messages, and versioned project memory. Later tasks can reuse requirements, design decisions, risks, and acceptance criteria. Patches, test logs, and screenshots live in the project's artifact directory. Before delivery, the controller checks artifact hashes against the execution record.
 4. **Intervention and recovery.** A pause takes effect at a safe checkpoint. After a restart, the controller can resume under the original run ID or hold an uncertain execution for reconciliation. The operations design includes systemd services, a model-independent emergency stop, and backup and restore of the database, configuration, and artifacts. The stop flag survives a restart and requires an administrator to resume scheduling. [Operations and recovery design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-9)
 
@@ -81,7 +85,7 @@ flowchart TD
     TG["Telegram · 私聊 / Private chat"] <--> Gateway["Telegram 网关 / Gateway"]
     Gateway --> Control["任务控制器 / Task controller"]
     UI["Web Dashboard · FastAPI · CLI"] --> Control
-    Control -->|Planning| Hermes["Hermes"]
+    Control -->|Planning| Hermes["Hermes · 主备规划模型 / Primary and fallback models"]
     Hermes -->|Scoped MCP plan| Control
     Control --> Schedule["调度器 / Scheduler"]
     Schedule --> Graph["LangGraph"]
@@ -110,7 +114,7 @@ flowchart TD
 | Web、API 与审批 / Dashboard, API, and approvals | [FastAPI](api/main.py) · [Dashboard](dashboard/src/App.tsx) · [Approvals](core/approvals.py) |
 | 外部账号与运维 / Accounts and operations | [Account policies](core/accounts.py) · [Publishing](workflows/publishing.py) · [Services](tools/services.py) · [Backup and restore](tools/operations.py) |
 | 任务入口与 Hermes / Task entry and planning | [CLI](tools/team.py) · [Hermes integration](tools/hermes_team.py) · [MCP gateway](tools/team_gateway.py) |
-| Worker 能力与模型预算 / Capabilities and budgets | [Agent registry](core/agent_registry.py) · [Model manager](core/model_manager.py) |
+| Worker 能力与模型预算 / Capabilities and budgets | [Agent registry](core/agent_registry.py) · [Model manager](core/model_manager.py) · [Project budgets](core/project_budget.py) |
 | 调度、工作流与记忆 / Scheduling, workflows, and memory | [Scheduler](workflows/scheduling.py) · [Collaboration](workflows/collaboration.py) · [Project store](workflows/team_store.py) |
 | 隔离与图形操作 / Isolation and GUI tools | [Worker runtime](workers/native_runtime.py) · [Browser](tools/browser/) · [Computer Use](tools/computer_use/) |
 
@@ -131,10 +135,10 @@ npm --prefix dashboard run build
 .venv/bin/python -B -m unittest discover
 ```
 
-运行实际任务需要 Git、Bubblewrap、所选 Worker CLI 和经过认证的 MongoDB 连接。将包含数据库名的 URI 放入控制器环境变量 `AIOS_MONGO_URI`，在项目配置中指定工作目录、Worker 专用 HOME 和成果目录。手册中的 `demo` 示例演示如何依次执行 `submit`、`run` 和 `result`。[控制器配置](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [团队策略示例](config/team.example.json) · [完整任务示例](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
+上面的命令运行基础单元测试。运行实际任务需要 Git、Bubblewrap、所选 Worker CLI 和经过认证的 MongoDB 连接。将包含数据库名的 URI 放入控制器环境变量 `AIOS_MONGO_URI`，在项目配置中指定工作目录、Worker 专用 HOME 和成果目录。管理员可在「项目 Worker」选择实例并分别指定模型。部署用户已登录的 Codex 和 Claude CLI 可直接供多个实例使用，各自的任务会话保存在实例目录中。手册中的 `demo` 示例演示如何依次执行 `submit`、`run` 和 `result`。[控制器配置](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [团队策略示例](config/team.example.json) · [完整任务示例](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
 
-To run a task, install Git, Bubblewrap, and the selected worker CLI. Set `AIOS_MONGO_URI` in the controller environment to an authenticated MongoDB URI with a database name. Configure the project workspace, dedicated worker homes, and artifact directory. The guide's `demo` project walks through `submit`, `run`, and `result`. [Controller setup (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [Example team policy](config/team.example.json) · [Worked example (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
+The commands above run the basic unit tests. To run a task, install Git, Bubblewrap, and the selected worker CLI. Set `AIOS_MONGO_URI` in the controller environment to an authenticated MongoDB URI with a database name. Configure the project workspace, dedicated worker homes, and artifact directory. In the dashboard, administrators select workers and set a model for each project. Multiple Codex or Claude workers can use the deployment user’s existing CLI sign-in while keeping their sessions in separate directories. The guide's `demo` project walks through `submit`, `run`, and `result`. [Controller setup (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-controller) · [Example team policy](config/team.example.json) · [Worked example (Chinese)](doc/Personal_AI_OS_Implementation_v1.4.md#local-team)
 
-本机部署、Web 登录、Telegram 身份绑定、审批、急停和灾难恢复的操作说明见[部署手册](doc/Local_Acceptance_and_Deployment.md)。
+完整集成测试、本机部署、Web 登录、Telegram 身份绑定、审批、急停和灾难恢复的操作说明见[部署手册](doc/Local_Acceptance_and_Deployment.md)。
 
-For local deployment, console access, Telegram identity binding, approvals, emergency stop and disaster recovery, see the [operations guide (Chinese)](doc/Local_Acceptance_and_Deployment.md).
+For the full integration suite, local deployment, console access, Telegram identity binding, approvals, emergency stop, and disaster recovery, see the [operations guide (Chinese)](doc/Local_Acceptance_and_Deployment.md).

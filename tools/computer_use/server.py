@@ -10,11 +10,17 @@ from mcp.server.lowlevel import Server
 from mcp.types import ImageContent, TextContent, Tool
 
 from core.documents import Document
-from core.resources import default_resource_root, use_resource
+from core.project_permissions import session_permissions
+from core.resources import (
+    DEFAULT_DESKTOP_APPS,
+    DesktopApp,
+    default_resource_root,
+    use_resource,
+)
 from core.tool_receipts import record
 from tools.orchestrator_mcp.server import serve
 
-from .desktop import TOOLS, Desktop
+from .desktop import TOOLS, Application, Desktop
 from .policy import Policy
 
 
@@ -23,17 +29,26 @@ class Arguments(argparse.Namespace):
     display: int = 0
     resource_root: Path = Path()
     scheduler_run: str | None = None
+    permission_project: str | None = None
     grant: str = ""
     grant_file: Path | None = None
     audit_file: Path | None = None
+    applications: tuple[DesktopApp, ...] = tuple(DEFAULT_DESKTOP_APPS)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--root", required=True, type=Path)
     _ = parser.add_argument("--display", required=True, type=int)
+    _ = parser.add_argument(
+        "--applications",
+        nargs="*",
+        choices=("editor", "writer"),
+        default=DEFAULT_DESKTOP_APPS,
+    )
     _ = parser.add_argument("--audit-file", type=Path)
     _ = parser.add_argument("--scheduler-run")
+    _ = parser.add_argument("--permission-project")
     _ = parser.add_argument(
         "--resource-root", type=Path, default=default_resource_root()
     )
@@ -54,15 +69,24 @@ def main() -> None:
             )
         args.grant = path.read_text().strip()
     policy = Policy(args.root, args.display)
-    desktop = Desktop(policy)
     server: Server[object, object] = Server("computer-use")
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        return [
-            Tool(name=name, inputSchema=model.model_json_schema())
-            for name, model in TOOLS.items()
-        ]
+        tools: list[Tool] = []
+        for name, model in TOOLS.items():
+            schema = model.model_json_schema()
+            if model is Application:
+                if not desktop.applications:
+                    continue
+                schema["properties"] = {
+                    "application": {
+                        "type": "string",
+                        "enum": sorted(desktop.applications),
+                    }
+                }
+            tools.append(Tool(name=name, inputSchema=schema))
+        return tools
 
     def perform(name: str, arguments: Document) -> list[ImageContent | TextContent]:
         if name not in TOOLS:
@@ -95,8 +119,11 @@ def main() -> None:
         use_resource(
             args.resource_root, f"desktop:{args.display}", args.scheduler_run
         ) as validate_owner,
+        session_permissions(args.resource_root, args.permission_project) as permissions,
         policy.connect(args.grant),
     ):
+        apps = permissions.desktops.get(f"desktop:{args.display}", args.applications)
+        desktop = Desktop(policy, frozenset(apps))
         asyncio.run(serve(server))
 
 
