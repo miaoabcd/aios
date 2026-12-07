@@ -60,7 +60,7 @@ systemctl --user list-timers 'aios-*'
 .venv/bin/python -B -m tools.accounts --config secrets/local/controller.json --policy secrets/local/team.json --project local --request REQUEST_ID reconcile ACTION_ID --post-id POST_ID
 ```
 
-Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` 中的 `bot_id` 和 `telegram` 将实际 Bot 和私聊用户绑定到可信主体。固定 `/fix` 流程要求主体为 `telegram-<私聊用户ID>`。普通任务支持 `/mode`、`/agent WorkerID [角色]` 和 `/resource`。先查看 `/approval task:ID` 或 `/approval platform:ID`，再用同一引用批准或拒绝。实际 Bot 身份及收发验收使用专用测试账号。[命令与权限](Personal_AI_OS_Technical_Reference.md#ref-8-3)
+Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` 中的 `bot_id` 和 `telegram` 将实际 Bot 和私聊用户绑定到可信主体。固定 `/fix` 流程要求主体为 `telegram-<私聊用户ID>`。普通任务支持 `/mode`、`/agent WorkerID [角色]` 和 `/resource`。先用 `/approval <引用>` 核对详情，再用同一引用批准或拒绝。网站首访、普通任务动作和发布动作的引用分别以 `site:`、`task:` 和 `platform:` 开头。实际 Bot 身份及收发验收使用专用测试账号。[命令与权限](Personal_AI_OS_Technical_Reference.md#ref-8-3)
 
 ### 急停、备份与恢复
 
@@ -105,7 +105,7 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 | 浏览器与 Computer Use | 实际 Chromium、受限网络、项目 Profile、XFCE 编辑器输入与截图、真实 noVNC、接管时拒绝旧授权。见 [浏览器](../tests/browser_runtime.py)、[桌面](../tests/desktop_runtime.py)、[Web 端到端](../tests/dashboard_runtime.py) | 两个原生 CLI 已访问获准网站。Claude 视觉 Worker 已在 `desktop:77` 依据截图编辑 Writer 文档，并从保存后的画面读回结果。第 13 项已核对 SSH 服务、控制台监听地址及桌面接管配置。 |
 | 基础协作模式与项目记忆 | 隔离 Git 工作区、并发分工、分歧、轮数上限、可验证 Worker 证明与记忆。见 [协作测试](../tests/team_runtime.py) | 授权模型对真实任务的执行质量 |
 | 模型管理与强制委派 | 已安装 Hermes 调用受限 MCP，校验规划权限、预算、健康、故障切换、Worker 可用性和成果回执。见 [团队测试](../tests/team_runtime.py)、[Master 网关](../tests/master_gateway.py)、[Codex 规划模型](../tests/codex_master.py) | Claude 主模型与 Codex 备用模型均已认证，公开样例通过真实 Codex 切换与委派验收 |
-| 审批、凭证、账号及发布 | 冻结媒体、期限、重放、撤销、双 Worker 只读、隔离密钥与数据库、PKCE、网站登录失效、平台接受后进程崩溃与媒体 ID 对账。见 [审批](../tests/approval_runtime.py)、[保险库](../tests/vault_runtime.py)、[平台回执](../tests/control_runtime.py)、[认证与还原](../tests/management_acceptance.py)、[角色读取](../tests/study_runtime.py) | 第 10 项使用获准的通用网站或 API 核验外部身份、只读角色及会话 |
+| 审批、凭证、账号及发布 | 冻结媒体、期限、重放、撤销、双 Worker 只读、隔离密钥与数据库、PKCE、网站登录失效、平台接受后进程崩溃与媒体 ID 对账。见 [审批](../tests/approval_runtime.py)、[保险库](../tests/vault_runtime.py)、[平台回执](../tests/control_runtime.py)、[认证与还原](../tests/management_acceptance.py)、[角色读取](../tests/study_runtime.py) | 真实账号的身份、角色和会话验收已列入未来升级（第 10 项） |
 | Web 和 Telegram | 真浏览器建项目、提交、执行、审批、查看结果、截图与接管；回环 Bot API 接收首条消息、草稿、编辑、multipart 附件，重投仍只交付一次；取消、无 Worker 和验证器故障仅发送状态。见 [控制台](../tests/dashboard_runtime.py)、[Bot 传输](../tests/local_scheduler.py) | 专用 Bot 已通过身份核验，白名单含一名管理员和一名普通用户。管理员在真实私聊核对了四种交付。`telegram-acceptance` 的成功任务送达了 Codex 的 `result.json`（消息 692，含 391 和 TG-OK-A）。第二条任务先后将消息 694 更新为 `waiting_worker` 和 `cancelled`，Worker 执行数为 0，项目已恢复默认 Worker 名单。`telegram-verifier` 的原始测试缺少数据文件，任务以 `verifier_error` 停止，消息 704 的文本回执为 `SENT`，本次未发送附件。 |
 | 安全与运维 | 非特权隔离、越权拒绝、超时清理、独占资源、持久急停、认证 standalone 的索引和恢复、补丁及审批核对、重复初始化后的账号权限。见 [调度](../tests/local_scheduler.py)、[恢复](../tests/management_acceptance.py)、[部署](../tests/deployment_runtime.py) | 第 13 项已核对开机自启配置及两个定时器的触发记录。异机备份和还原列入未来升级（原第 15 项） |
 | 跨角色研究 | 一次提交历史研究任务，浏览器读取已保存的订单簿文档，两名工程 Worker 并行实现回放和统计，合并后用原始测试核对 8 个历史决策点。采购建议用例验证了审核返工、QA 拒绝和同一任务 ID 查询。见 [综合测试](../tests/study_runtime.py) | Telegram 消息 718 经真实 Codex 和 Claude Worker 完成全部 9 个阶段。消息 720 送达报告及两份实现，用交付源码独立复跑原始测试，4 项全部通过 |
@@ -130,11 +130,15 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 
 以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级恢复演练与开机自启配置核验。第 14 项已完成隔离、清理、单任务容量及线上 Worker 的四核 CPU 限速验收。原第 11 项的 X 发布（OAuth 授权、真实发帖和回执对账）已改为可选集成，移出项目验收清单。
 
-| 编号 | 待完成的交付 | 部署者需要参与的环节 |
-|---|---|---|
-| 10 | 通用网站与 API 账号的身份核验、按角色只读访问、会话恢复、失效和撤销 | 选定允许自动化只读访问且可以登录的网站，随后完成登录或 MFA |
+单机版的浏览器验收覆盖智能体按任务需要申请并访问公开 HTTPS 网站。项目须已有浏览器资源和通过该资源验证的操作员。首次导航至新的来源时，任务进入 `waiting_site` 并释放执行名额。任务发起人和管理员可在 Telegram 用 `/approval <引用>` 查看，再用 `/approve <引用>` 或 `/reject <引用>` 决定，也可在 Web 控制台「审批」操作。批准后原任务自动继续，此项目浏览器可复用该授权。管理员可在「项目权限」或用 `/permissions deny <浏览器资源> <HTTPS 来源>` 撤销。第 16 项的本地回归结果见[验收证据](#验收证据)。
 
-当前只剩第 10 项，选定允许自动化只读访问的站点并完成登录后验收。第 16 项的本地回归结果见[验收证据](#验收证据)。
+2026-12-07，在独立的临时项目中为浏览器授权 `https://example.org` 和 `https://doc.rust-lang.org`。使用 Worker 的 Browser Use MCP 入口驱动已安装的 Chromium，在同一会话中导航到两个不同站点并读取页面快照，分别核对了标题 `Example Domain` 和 Cargo 测试文档中的 `--frozen`。两个页面均无需登录，回执为 `artifacts/deployment/acceptance/browser-use/20261207T223540Z/allowlist.json`。
+
+同日在独立项目中清空白名单，脚本化操作员通过与原生 Worker 相同的 MCP 入口申请访问 `https://example.org`。普通任务发起人经 Telegram 回环查看并批准，原任务恢复后在实际 Chromium 中读到 `Example Domain`，第二个任务直接读到同一标题。测试还覆盖其他普通用户不可见、管理员通过 Web API 拒绝、取消前后的授权处理、暂停与恢复，以及权限文件已写入后重复处理仍尊重管理员的撤销。可用 `AIOS_TEST_PUBLIC_BROWSER=1` 运行该测试复验公网导航。部署后 Worker、API、Telegram 三个服务重新加载，鉴权健康检查为 `ready`，审批列表返回 HTTP 200。[首访审批测试](../tests/browser_approval.py)
+
+本次全仓回归 130 项全部通过，耗时 241.937 秒。Ruff 通过，BasedPyright 为 0 错误、0 告警，Dashboard 生产构建通过。日志位于 `artifacts/deployment/acceptance/browser-use/first-visit-xwFOOn7R/unittest.log`。另用部署中的 Codex CLI 和 Chromium 在 `inventory-study-12` 的本地测试页核对标题，操作员状态为 `ready`。此部署对 GUI 操作员的能力验证有效期为一小时；过期后任务可能进入 `waiting_worker`，需复验操作员。网站授权按项目浏览器保留至管理员撤销。
+
+**未来升级（原第 10 项）。** 选定通用网站或 API 测试账号后，由账号所有人完成登录或 MFA，再验证外部身份、按角色只读访问、会话恢复、失效和撤销。
 
 **未来升级（原第 15 项）。** 届时再安排异机备份与还原，核对权限、成果、审批和原生会话。当前单机版使用本地备份，并在同一台主机的独立实例验证恢复。[本机还原测试](../tests/management_acceptance.py)
 
@@ -220,7 +224,7 @@ Web 管理员已登记项目 `eth-btc`，绑定 `~/work/eth-btc`。两个 Codex 
 1. **主机与 MacBook**。核对部署用户的 linger、默认目标、服务依赖和持久目录。在 MacBook 上通过 SSH 隧道使用 Web 控制台和 noVNC 接管桌面。
 2. **模型与 Worker 身份**。新主机应选定主备模型、允许的数据分类和配额，完成原生 CLI 登录后，用真实网页和截图验证操作员能力。本机记录见上文第 7、8 项。
 3. **Telegram**。提供专用测试 Bot 和获准私聊用户的数字 ID，在主机私有文件录入 Bot token，从客户端发送验证消息。
-4. **通用网站与 API 账号**。选择允许自动化只读访问的站点并提供测试身份，由账号所有人完成登录或 MFA。
+4. **Browser Use**。用尚未授权的公开 HTTPS 网站验证申请、审批和内容读取，再用第二个任务访问同一来源，确认可复用授权。
 
 ### Hermes 主模型
 
@@ -272,7 +276,7 @@ Hermes 的主模型负责理解任务、提出计划和分工。控制器根据�
 
 人工接管后可从 XFCE 的 **Applications → Office → LibreOffice Writer** 打开 Word 文档。Ubuntu 主机上的安装命令为 `sudo apt-get install --no-install-recommends libreoffice-writer libreoffice-gtk3 desktop-file-utils`。桌面以只读方式挂载 `/etc/libreoffice` 来加载 Word 格式配置。XFCE 和 Xvfb 共用仅有回环接口的私有网络，Writer 通过该网络的本地 X11 套接字显示窗口。若在桌面运行期间首次安装，请在保存文档并结束接管后运行 `systemctl --user restart aios-desktop.service`。
 
-项目 `local` 的 `desktop:77` 绑定使用 `"applications": ["editor", "writer"]`。Worker 获得限时授权后，可用 Writer 打开和保存桌面目录中的 Word 文档。管理员登录 Web 控制台，选择项目并打开「项目权限」，即可勾选 Worker 能操作的应用，或按浏览器资源编辑允许访问的 HTTPS 来源。每行填写一个来源，如 `https://example.org`，非默认端口须写明。只有已登记本地站点的资源会显示本地站点开关。清空来源并关闭本地站点后，该浏览器停止接受新会话。网站依赖的子域、登录页和内容服务需要分别授权。
+项目 `local` 的 `desktop:77` 绑定使用 `"applications": ["editor", "writer"]`。Worker 获得限时授权后，可用 Writer 打开和保存桌面目录中的 Word 文档。管理员登录 Web 控制台，选择项目并打开「项目权限」，即可勾选 Worker 能操作的应用，或按浏览器资源编辑允许访问的 HTTPS 来源。每行填写一个来源，如 `https://example.org`，非默认端口须写明。只有已登记本地站点的资源会显示本地站点开关。清空来源并关闭本地站点后，已绑定该浏览器的 Worker 仍可针对任务所需的公开 HTTPS 来源提交首访申请；浏览器须取得授权后才能打开页面。网站依赖的子域、登录页和内容服务需要分别授权。
 
 点击「保存权限」后，新启动的 Worker 和桌面接管浏览器读取同一份设置。项目有正在使用的 GUI 会话时，先结束会话再保存。若另一位管理员已修改设置，点击「重新加载」后再编辑。静态项目在控制器配置的 `project_tools` 中登记资源。Web 创建的项目从其所属主体的 `control_projects` 记录读取 `project_tools`，浏览器和桌面使用相同的绑定格式。权限保存在 `resource_root/permissions/`，不同主体创建的同名项目分别保存设置。启用持久 Profile 的 Worker 在首次升级或更改允许站点集合后会使用独立 Profile，可能需要重新登录。
 

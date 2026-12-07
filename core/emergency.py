@@ -94,6 +94,10 @@ def _invalidate(db: Database[Document]) -> None:
             {"$set": {"status": "cancelled"}},
         )
     _ = db.workflow_runs.update_many(
+        {"queue.site.status": {"$in": ["WAITING_APPROVAL", "APPROVED"]}},
+        {"$set": {"queue.site.status": "INVALIDATED"}},
+    )
+    _ = db.workflow_runs.update_many(
         {
             "queue.state": {
                 "$in": [
@@ -102,6 +106,7 @@ def _invalidate(db: Database[Document]) -> None:
                     "waiting_worker",
                     "waiting_master",
                     "waiting_budget",
+                    "waiting_site",
                 ]
             }
         },

@@ -11,6 +11,7 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
+from core.browser_access import resume_site_requests
 from core.controller_config import Config
 from core.documents import Document, document, string_field
 from core.project_budget import ProjectLimitReached
@@ -159,6 +160,7 @@ def execute(db: Database[Document], config: Config, args: Arguments) -> Document
     if action == "work":
         while True:
             scheduler.recover()
+            resume_site_requests(db, config, args.project)
             pending: Document = {**scope, "queue.state": "queued"}
             if config.team_policy is None:
                 pending["kind"] = {"$ne": "team"}

@@ -294,6 +294,7 @@ def execute(
                         "waiting_master",
                         "waiting_worker",
                         "waiting_budget",
+                        "waiting_site",
                     ]
                 },
             },

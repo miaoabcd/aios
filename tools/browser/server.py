@@ -29,6 +29,8 @@ from core.project_permissions import (
     BrowserSites,
     Permissions,
     allows_navigation,
+    browser_scope,
+    https_origin,
     session_permissions,
 )
 from core.resources import default_resource_root, use_resource
@@ -77,6 +79,8 @@ async def gateway(
     origins: tuple[str, ...],
     validate_owner: Callable[[], None],
     audit: Path | None = None,
+    *,
+    request_scope: str | None = None,
 ) -> None:
     started_epoch = epoch()
     registry = {
@@ -105,6 +109,25 @@ async def gateway(
             if not isinstance(url, str) or not allows_navigation(url, origins):
                 if isinstance(url, str):
                     record(audit, "browser_navigate_denied", url.encode())
+                if request_scope and audit is not None and isinstance(url, str):
+                    origin = await requestable_origin(url)
+                    if origin is not None:
+                        with audit.open("a", encoding="utf-8") as stream:
+                            _ = stream.write(
+                                json.dumps(
+                                    {
+                                        "operation": "browser_site_requested",
+                                        "origin": origin,
+                                        "browser_scope": request_scope,
+                                    }
+                                )
+                                + "\n"
+                            )
+                        raise ValueError(
+                            "Website approval required for "
+                            + origin
+                            + ". End this turn so the controller can request approval."
+                        )
                 raise ValueError("Navigation outside the configured origin")
         filename = arguments.get("filename")
         if filename is not None and (
@@ -120,22 +143,49 @@ async def gateway(
     await serve(server)
 
 
+async def public_addresses(
+    host: str, port: int
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    addresses = await asyncio.wait_for(
+        asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), 8
+    )
+    values = [ipaddress.ip_address(str(row[4][0])) for row in addresses]
+    if any(not ip.is_global or ip.is_multicast for ip in values):
+        return []
+    return values
+
+
+async def requestable_origin(url: str) -> str | None:
+    try:
+        if "\\" in url or any(ord(c) < 32 for c in url):
+            return None
+        parsed = urlsplit(url)
+        origin = https_origin(f"{parsed.scheme}://{parsed.netloc}")
+        if parsed.hostname and await public_addresses(
+            parsed.hostname, parsed.port or 443
+        ):
+            return origin
+    except (ValueError, OSError, asyncio.TimeoutError):
+        pass
+    return None
+
+
 async def upstream(
     host: str, port: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
     """Resolve per connection and connect to the validated numeric address."""
     try:
-        addresses = await asyncio.get_running_loop().getaddrinfo(
-            host, port, type=socket.SOCK_STREAM
-        )
-        values = [ipaddress.ip_address(str(row[4][0])) for row in addresses]
-        if not values or any(
-            not value.is_global or value.is_multicast for value in values
-        ):
+        values = await public_addresses(host, port)
+        for address in dict.fromkeys(values):
+            try:
+                peer, output = await asyncio.wait_for(
+                    asyncio.open_connection(str(address), port), 8
+                )
+                break
+            except (OSError, asyncio.TimeoutError):
+                continue
+        else:
             return
-        peer, output = await asyncio.wait_for(
-            asyncio.open_connection(str(values[0]), port), 8
-        )
         try:
             _ = await asyncio.gather(copy(reader, output), copy(peer, writer))
         finally:
@@ -192,7 +242,12 @@ async def run(args: Arguments) -> None:
             session_permissions(args.resource_root, args.permission_project)
         )
         sites = effective_sites(args, permissions)
-        if not sites.allowed:
+        request_scope = (
+            browser_scope(args.permission_project, "browser:" + args.project, args.root)
+            if args.scheduler_run and args.permission_project and args.audit_file
+            else None
+        )
+        if not sites.allowed and not request_scope:
             raise ValueError("Browser access is disabled for this project")
         if args.persistent:
             _ = files.enter_context(locked(folder / "profile.lock", wait=False))
@@ -295,7 +350,16 @@ async def run(args: Arguments) -> None:
             streams = await services.enter_async_context(stdio_client(params))
             client = await services.enter_async_context(ClientSession(*streams))
             _ = await client.initialize()
-            await gateway(client, sites.allowed, validate_owner, args.audit_file)
+            if request_scope:
+                await gateway(
+                    client,
+                    sites.allowed,
+                    validate_owner,
+                    args.audit_file,
+                    request_scope=request_scope,
+                )
+            else:
+                await gateway(client, sites.allowed, validate_owner, args.audit_file)
 
 
 def browser_arguments(argv: list[str] | None = None) -> Arguments:

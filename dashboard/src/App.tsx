@@ -254,8 +254,11 @@ function App() {
   }
   const ref = String(detail?.reference || ""),
     run = String(detail?.run_id || detail?._id || "");
-  const label = (r: Row) =>
-    String(
+  const label = (r: Row) => {
+    const site = r.snapshot as Row | undefined;
+    if (site?.operation === "allow_browser_origin")
+      return `${site.project} · ${site.origin}`;
+    return String(
       r.reference ||
         r.agent_id ||
         r.account_id ||
@@ -268,6 +271,7 @@ function App() {
         r.source ||
         "详情",
     );
+  };
   const signout = () => {
     setTab("tasks");
     setToken("");
@@ -647,9 +651,15 @@ function App() {
               关闭
             </button>
             <h2>{label(detail)}</h2>
+            {ref.startsWith("site:") && (
+              <p>
+                批准后，该项目的浏览器可在以后的任务中访问此网站。管理员可在项目权限中撤销授权。
+              </p>
+            )}
             <pre>{JSON.stringify(detail, null, 2)}</pre>
             <div className="actions">
               {tab === "approvals" &&
+                detail.status === "WAITING_APPROVAL" &&
                 ["approve", "reject"].map((c) => (
                   <button
                     key={c}
@@ -662,11 +672,15 @@ function App() {
                           ),
                           "POST",
                           { action_hash: detail.action_hash },
-                        ),
+                        ).then(setDetail),
                       )
                     }
                   >
-                    {c === "approve" ? "批准此版本" : "拒绝"}
+                    {c === "approve"
+                      ? ref.startsWith("site:")
+                        ? "允许此网站"
+                        : "批准此版本"
+                      : "拒绝"}
                   </button>
                 ))}
               {tab === "approvals" &&

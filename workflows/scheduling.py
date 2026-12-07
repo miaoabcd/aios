@@ -17,6 +17,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.agent_registry import WorkerBlocked
+from core.browser_access import WaitingSite
 from core.cancellation import TaskCancelled
 from core.documents import Document, document, string_field
 from core.emergency import action_window, stopped
@@ -506,6 +507,9 @@ class Scheduler:
             if not outcome:
                 raise RecoveryError("Missing workflow outcome")
             state = "done"
+        except WaitingSite as exc:
+            outcome = state = "waiting_site"
+            changes["queue.site"] = exc.details
         except ProjectLimitReached as exc:
             outcome = state = "waiting_budget"
             changes["queue.limit"] = exc.resource
@@ -621,6 +625,11 @@ class Scheduler:
             "queue_spec": {"$exists": True},
             "decision": {"$exists": False},
         }
+        if self.jobs.update_one(
+            {**base, "queue.state": "waiting_site"},
+            {"$set": {"queue.pause": action == "pause"}},
+        ).matched_count:
+            return "waiting_site"
         if action == "pause":
             if self.jobs.update_one(
                 {**base, "queue.state": "queued"},

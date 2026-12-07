@@ -6,7 +6,7 @@
 
 ## 实施排期
 
-表中保留最初的工作日估算。第 44–51 步的本地交付和第 52 步的项目专用数据库准备详见[运行手册与验收证据](Local_Acceptance_and_Deployment.md)。第二阶段在目标主机核对开机自启配置，并复验 MacBook 远程接管、授权模型、Telegram 及平台账号。
+表中保留最初的工作日估算。第 44–51 步的本地交付和第 52 步的项目专用数据库准备详见[运行手册与验收证据](Local_Acceptance_and_Deployment.md)。第二阶段在目标主机核对开机自启配置，并复验 MacBook 远程接管、授权模型、Telegram 和公开网页浏览。
 
 ### 第一阶段 · 本地完成全部功能
 
@@ -29,7 +29,7 @@
 
 | 步骤 | 接入顺序 | 验收与完成条件 | 工作日 |
 |---|---|---|---:|
-| 52 · 真实接入 | ① 常驻 MongoDB standalone、专用库和最小权限账号，启动已验收的服务。② 连接已授权的 Hermes 主备模型及 Worker 原生认证，核验两个主要 CLI 的网页操作、至少一个 CLI 的截图理解，以及 MacBook 远程接管。③ 连接专用 Telegram 测试 Bot。④ 用获准的通用网站与 API 账号复验身份、只读访问和会话恢复。 | 在实际客户端复验成功交付、无可用 Worker、取消、验证器异常四种结果。核对目标机开机自启配置，演练服务重启、急停、恢复和本机备份还原，按原任务 ID 核对成果哈希及 Worker 启动次数。外部账号沿用逐次动作审批。某项缺少凭证或设备时记录为待实测，其余接入照常验收；全项通过后记录最终交付。 | 3–6 |
+| 52 · 真实接入 | ① 常驻 MongoDB standalone、专用库和最小权限账号，启动已验收的服务。② 连接已授权的 Hermes 主备模型及 Worker 原生认证，核验两个主要 CLI 的网页操作、至少一个 CLI 的截图理解，以及 MacBook 远程接管。③ 连接专用 Telegram 测试 Bot。④ 通过 Browser Use 首访申请、任务发起人或管理员审批、读取公开网页以及后续任务复用授权，验证公开网站访问。通用网站与 API 的真实账号验收列入未来升级。 | 在实际客户端复验成功交付、无可用 Worker、取消、验证器异常四种结果。核对目标机开机自启配置，演练服务重启、急停、恢复和本机备份还原，按原任务 ID 核对成果哈希及 Worker 启动次数。外部账号沿用逐次动作审批。某项缺少凭证或设备时记录为待实测，其余接入照常验收；全项通过后记录最终交付。 | 3–6 |
 
 <a id="local-controller"></a>
 
@@ -388,7 +388,7 @@ binding=(--config secrets/controller.json --project demo --account A --reference
 
 **备份与恢复。** 随 MongoDB 备份保留 `credentials`，将对应版本的密钥存入独立的加密备份。恢复到隔离环境后，先恢复密文，再以原版本名和权限恢复密钥，运行 `verify`。旧数据库备份反映备份时的状态，恢复后应核对其后的撤销记录再启用账号。
 
-以下集成测试在独立目录生成测试密钥，使用认证 MongoDB 及 `mongodump`、`mongorestore` 复验恢复，并从协作 Worker 的 Bubblewrap 环境检查密钥和数据库连接信息的可见性。固定补丁流水线和协作 Worker 均使用 `workers.native_runtime` 的隔离挂载。真实平台账号的接入和验收安排在第 52 步。
+以下集成测试在独立目录生成测试密钥，使用认证 MongoDB 及 `mongodump`、`mongorestore` 复验恢复，并从协作 Worker 的 Bubblewrap 环境检查密钥和数据库连接信息的可见性。固定补丁流水线和协作 Worker 均使用 `workers.native_runtime` 的隔离挂载。通用网站与 API 的真实账号接入和验收安排在未来升级。
 
 ```bash
 .venv/bin/python -B -m unittest -v tests.vault_runtime

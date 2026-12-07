@@ -49,12 +49,14 @@ def allows_navigation(url: str, origins: tuple[str, ...]) -> bool:
         return False
     try:
         parsed = urlsplit(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        return (https_origin(origin) if parsed.scheme == "https" else origin) in origins
     except ValueError:
         return False
-    authority = parsed.netloc.lower()
-    if parsed.scheme == "https":
-        authority = authority.removesuffix(":443")
-    return f"{parsed.scheme}://{authority}" in origins
+
+
+def browser_scope(project: str, resource: str, root: Path) -> str:
+    return digest([project, resource, str(root.resolve())])
 
 
 class BrowserSites(PolicyModel):
@@ -85,6 +87,11 @@ class Permissions(PolicyModel):
         return {key: tuple(sorted(set(apps))) for key, apps in desktops.items()}
 
 
+class StoredPermissions(Permissions):
+    # A repeated approval cannot restore an origin that an administrator later removed.
+    site_grants: dict[str, str] = Field(default_factory=dict)
+
+
 class PermissionEdit(PolicyModel):
     revision: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     permissions: Permissions
@@ -104,11 +111,11 @@ def _path(root: Path, project: str) -> Path:
     return directory / (project + ".json")
 
 
-def _read(path: Path) -> Permissions:
+def _read(path: Path) -> StoredPermissions:
     try:
-        return Permissions.model_validate_json(path.read_bytes())
+        return StoredPermissions.model_validate_json(path.read_bytes())
     except FileNotFoundError:
-        return Permissions(browsers={}, desktops={})
+        return StoredPermissions(browsers={}, desktops={})
 
 
 @contextmanager
@@ -151,7 +158,8 @@ def project_permissions(
             return _view(defaults, saved)
     path = _path(root, project)
     with action_window(), locked(path.with_suffix(".lock"), wait=False):
-        current = _view(defaults, _read(path))
+        saved = _read(path)
+        current = _view(defaults, saved)
         if current.revision != edit.revision:
             raise RevisionChanged("Project permissions changed")
         changes = edit.permissions
@@ -166,15 +174,55 @@ def project_permissions(
         ):
             raise ValueError("No registered local site")
         if changes != current.permissions:
-            temporary = path.with_suffix(".tmp")
-            with temporary.open("w") as stream:
-                _ = stream.write(changes.model_dump_json())
-                stream.flush()
-                os.fsync(stream.fileno())
-            _ = temporary.replace(path)
-            directory = os.open(path.parent, os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _write(
+                path,
+                StoredPermissions(
+                    browsers=changes.browsers,
+                    desktops=changes.desktops,
+                    site_grants=saved.site_grants,
+                ),
+            )
         return _view(defaults, changes)
+
+
+def _write(path: Path, settings: StoredPermissions) -> None:
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as stream:
+        _ = stream.write(settings.model_dump_json())
+        stream.flush()
+        os.fsync(stream.fileno())
+    _ = temporary.replace(path)
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def grant_requested_site(
+    root: Path,
+    project: str,
+    defaults: Permissions,
+    key: str,
+    origin: str,
+    reference: str,
+) -> bool:
+    """Apply a human decision exactly once, preserving concurrent administrator edits."""
+    path = _path(root, project)
+    with action_window(), locked(path.with_suffix(".lock"), wait=False):
+        saved = _read(path)
+        sites = _view(defaults, saved).permissions.browsers[key]
+        origin = https_origin(origin)
+        if reference in saved.site_grants:
+            return origin in sites.origins
+        origins = tuple(dict.fromkeys((*sites.origins, origin)))
+        change = BrowserSites(local=sites.local, origins=origins)
+        _write(
+            path,
+            StoredPermissions(
+                browsers={**saved.browsers, key: change},
+                desktops=saved.desktops,
+                site_grants={**saved.site_grants, reference: origin},
+            ),
+        )
+        return True

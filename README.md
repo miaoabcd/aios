@@ -27,7 +27,7 @@ Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务
 
 ### 智能体能做什么
 
-- **Browser Use（浏览器操作）**让智能体在 Linux 上使用 Chromium，通过 Playwright MCP 访问项目授权的网站和 Web 应用。例如，在报表页面选择日期范围、查询数据并下载报表。页面快照和工具回执可供复核，各项目的浏览器配置相互隔离。
+- **Browser Use（浏览器操作）**让智能体在 Linux 上使用 Chromium，通过 Playwright MCP 访问项目授权的网站和 Web 应用。例如，在报表页面选择日期范围、查询数据并下载报表。Worker 根据任务决定需要访问的网站。首次访问未列入白名单的公开 HTTPS 来源时，任务暂停。任务发起人或管理员可通过 Telegram 或控制台批准，原任务随后继续。同一项目浏览器以后访问该来源时可直接使用，管理员可随时撤销。页面快照和工具回执可供复核，各项目的浏览器配置相互隔离。
 - **Computer Use（虚拟桌面操作）**让智能体在隔离的 Xvfb/XFCE 桌面上看屏幕、操作鼠标和键盘。交互方式与人在 Windows 或 macOS 上使用图形软件相似，具体应用由 Linux 环境和任务授权决定。它可以通过菜单打开文档、编辑并保存。需要人处理对话框时，你可以通过 VNC 或 noVNC 接管，接管期间由你独占输入。
 - **研究、编程与审核。** 两名智能体可以分别分析资料、交换质疑，并在汇总中保留分歧。工程任务可以指定 Codex 实现、Claude 审核、QA 验收。控制器冻结补丁，在独立 Git worktree 中运行项目的原始测试，把结论与对应的代码版本一并保存。
 - **外部账号与发布。** 智能体按指定账号和内容风格起草帖子。你核对账号、正文和附件后，批准这个具体版本。账号凭证存放在加密凭证库，由相应的网站或 API 适配器使用。需要发布到 X 时，可选用官方 API 适配器。改稿需要重新审批，发布后保存平台回执。若提交结果不明，先与平台记录核对，再决定后续动作。[账号与发布设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
@@ -64,7 +64,7 @@ The Telegram bot accepts private messages from allowlisted user IDs. The web das
 
 ### What agents can do
 
-- **Browser Use.** An agent drives Chromium on Linux through Playwright MCP to work in project-authorized websites and web apps. For example, it can select a date range, run a query, and download the report. Page snapshots and tool receipts provide evidence, and browser profiles are isolated by project.
+- **Browser Use.** An agent drives Chromium on Linux through Playwright MCP to work in project-authorized websites and web apps. For example, it can select a date range, run a query, and download the report. The worker chooses the sites its task needs. On the first visit to a public HTTPS origin outside the allowlist, the task waits for its owner or an administrator to approve in Telegram or the dashboard. The task then resumes. Later tasks using the same project browser can visit the origin until an administrator revokes access. Page snapshots and tool receipts provide evidence, and browser profiles are isolated by project.
 - **Computer Use.** An agent observes an isolated Xvfb/XFCE desktop and operates its mouse and keyboard, much as a person uses graphical software on Windows or macOS. The available applications depend on the Linux environment and the task grant. The agent can open a document from a menu, edit it, and save it. You can take over through VNC or noVNC to handle a dialog, with exclusive control of input during takeover.
 - **Research, coding, and review.** Two workers can analyze material independently, challenge each other's findings, and preserve disagreements in the summary. For engineering work, you can assign Codex to implement, Claude to review, and QA to verify. The controller freezes the patch, runs the project's original tests in a separate Git worktree, and records the revision behind the verdict.
 - **External accounts and publishing.** An agent drafts a post for a particular account and editorial voice. You review the account, text, and attachments and approve that exact revision. Credentials stay in an encrypted vault for use by the relevant website or API adapter. Projects that publish to X can use the optional adapter for its official API. Edits require fresh approval. The adapter records the platform receipt and reconciles an uncertain outcome before another action is taken. [Account and publishing design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)

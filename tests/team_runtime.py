@@ -253,7 +253,7 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
         worker = self.root / "bin/claude"
         body = worker.read_text()
         extension = dedent("""\
-            def inspect_page(full=False):
+            def inspect_page(full=False, url="http://127.0.0.1:8787/"):
                 import subprocess
                 spec=next(iter(json.loads(sys.argv[sys.argv.index("--mcp-config")+1])["mcpServers"].values()))
                 child=subprocess.Popen([spec["command"],*spec["args"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
@@ -268,7 +268,8 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
                     request(1,"initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"acceptance","version":"1"}})
                     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\\n')
                     child.stdin.flush()
-                    request(2,"tools/call",{"name":"browser_navigate","arguments":{"url":"http://127.0.0.1:8787/"}})
+                    navigation=request(2,"tools/call",{"name":"browser_navigate","arguments":{"url":url}})
+                    if navigation.get("isError"): return navigation["content"][0]["text"]
                     snapshot=request(3,"tools/call",{"name":"browser_snapshot","arguments":{}})
                     import re
                     if full: return snapshot["content"][0]["text"]
@@ -288,7 +289,7 @@ elif task.startswith("Capability probe"):""",
         )
         body = body.replace(
             'if role=="engineer":',
-            """if role=="operator" and "fabricate" not in material["objective"]: answer["text"]=inspect_page(full=True)
+            """if role=="operator" and "fabricate" not in material["objective"]: answer["text"]=inspect_page(full=True, url=material["objective"].split()[-1] if material["objective"].startswith("Visit ") else "http://127.0.0.1:8787/")
     if role=="engineer":""",
         )
         _ = worker.write_text(body)

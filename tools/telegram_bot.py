@@ -45,6 +45,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         "/sessions 列出会话，/desktop 查看接管方式，/screenshot [桌面资源] 获取截图。",
         "",
         "审批和发布",
+        "首次访问新网站时，Worker 会申请项目授权。普通用户可以审批自己任务的网站申请。",
         "/approvals 列出待办，/approval <引用> 查看详情。核对后用 /approve <引用> 或 /reject <引用>。",
         "/accounts 查看账号，/account_status <账号ID> 查看状态，/drafts 查看草稿，/publications 查看发布记录。",
     ]
@@ -509,6 +510,15 @@ class Gateway:
                     },
                     upsert=True,
                 )
+            if args.startswith("site:") and len(items) == 1 and items[0]["status"] == "WAITING_APPROVAL":
+                site = document(items[0]["snapshot"])
+                return "\n".join((
+                    f"项目 {site['project']} 的浏览器 {site['resource']} 申请访问 {site['origin']}。",
+                    f"任务 {site['run_id']}，发起人 {site['principal']}。",
+                    "批准后，同一项目浏览器的后续任务可直接访问此网站，管理员可在项目权限中撤销。",
+                    f"/approve {args}",
+                    f"/reject {args}",
+                ))
             return items
         if cmd in ("/approve", "/reject"):
             reviewed = self.db.bot_reviews.find_one(
@@ -612,6 +622,17 @@ class Gateway:
                                 ),
                             },
                         }
+                    elif report.get("status") == "waiting_site":
+                        site = document(report["site"])
+                        snapshot = document(site["snapshot"])
+                        if site["status"] == "APPROVED":
+                            notice = f"项目 {project} 已批准访问 {snapshot['origin']}，正在等待浏览器恢复任务。"
+                        else:
+                            notice = "\n".join((
+                                f"项目 {project} 的 Worker 申请访问 {snapshot['origin']}。批准后此项目的浏览器可再次访问。",
+                                f"查看申请 /approval {site['reference']}",
+                            ))
+                        reply = {**address, "method": "sendMessage", "text": notice}
                     else:
                         reply = {
                             **address,

@@ -14,6 +14,7 @@ from pymongo.database import Database
 from core.accounts import Accounts
 from core.agent_registry import Registry
 from core.approvals import Approval
+from core.browser_access import SiteApproval
 from core.controller_config import Config, ProjectTools
 from core.documents import Document, string_field
 from core.emergency import action_window, private_state_dir, stop_jobs
@@ -325,8 +326,27 @@ class Control:
             self.db, cfg, LocalArguments(project=project, run_id=run, action=command)
         )
 
-    def approval(self, project: str, ref: str) -> Approval:
+    def _site_approval_scope(self, project: str) -> Document:
+        self.human()
+        scope = self.scope(project)
+        # Administrators can review site tickets from a user's private project
+        # without receiving access to that project's workspace or credentials.
+        return {} if self.actor.admin else scope
+
+    def approval(self, project: str, ref: str) -> Approval | SiteApproval:
         kind, _, key = ref.partition(":")
+        if kind == "site":
+            site = self.db.workflow_runs.find_one(
+                {
+                    **self._site_approval_scope(project),
+                    "queue.site.reference": ref,
+                    "queue.state": "waiting_site",
+                },
+                {"queue.site": 1},
+            )
+            if site is None:
+                raise ValueError("Website approval unavailable")
+            return SiteApproval(self.db, site, self.actor.principal)
         rows = self.db.platform_actions if kind == "platform" else self.db.approvals
         ctx = self.context(project)
         row = rows.find_one(
@@ -365,6 +385,17 @@ class Control:
                 ).show()
                 if detail["status"] == "WAITING_APPROVAL":
                     items.append(detail)
+        if self.actor.service:
+            return items
+        for site in self.db.workflow_runs.find(
+            {
+                **self._site_approval_scope(project),
+                "queue.state": "waiting_site",
+                "queue.site.status": "WAITING_APPROVAL",
+            },
+            {"queue.site": 1},
+        ).limit(100):
+            items.append(SiteApproval(self.db, site, self.actor.principal).show())
         return items
 
     def publishing(self, project: str, request: str = "control") -> Publishing:

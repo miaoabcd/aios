@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 import tempfile
 import threading
 import time
@@ -19,6 +20,7 @@ from pymongo.errors import DuplicateKeyError
 from typing_extensions import TypedDict
 
 from core.agent_registry import Registry, WorkerBlocked
+from core.browser_access import WaitingSite, requested_site
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import (
     Document,
@@ -419,6 +421,8 @@ class Collaboration:
             else queue["state"],
             "assignments": row["team_roles"],
         }
+        if status["status"] == "waiting_site":
+            status["site"] = queue["site"]
         if status["status"] == "waiting_budget":
             status["limit"] = queue.get("limit")
         if row["mode"] == "study":
@@ -708,49 +712,103 @@ class Collaboration:
             skill: (ROOT / "skills" / skill / "SKILL.md").read_text()
             for skill in skills
         }
+        parked = self.db.executions.find_one({"_id": ident, "state": "waiting_site"})
+        attempt = 1
+        if parked:
+            previous = document(parked["site"])
+            decision = document(row["queue"]).get("site")
+            if (
+                not is_document(decision)
+                or decision.get("reference") != previous["reference"]
+                or decision.get("status") != "GRANTED"
+            ):
+                raise WaitingSite(previous)
+            attempt = (
+                TypeAdapter(int).validate_python(parked["attempt"], strict=True) + 1
+            )
+            material["approved_navigation"] = {
+                "origin": document(previous["snapshot"])["origin"],
+                "instruction": "Continue from the requested website. Do not repeat earlier form submissions or other external actions.",
+            }
+        turn_name = stage if attempt == 1 else f"{stage}-attempt-{attempt}"
         prompt = json.dumps(material, ensure_ascii=False)
         audits = (
-            {key: self.ws.root / (stage + "-" + key + ".jsonl") for key in servers}
+            {key: self.ws.root / (turn_name + "-" + key + ".jsonl") for key in servers}
             if role == "operator"
             else {}
         )
         agent_tools = {key: audited(servers[key], path) for key, path in audits.items()}
         model = self.registry.roster.model_for(name) or req.models.get(role)
         with self.registry.allocate(
-            name, role, req.data_class, req.models.get(role), operation=ident
+            name,
+            role,
+            req.data_class,
+            req.models.get(role),
+            operation=ident if attempt == 1 else f"{ident}/{attempt}",
         ) as agent:
             self._check(lease, True)
-            try:
-                _ = self.db.executions.insert_one(
+            fields: Document = {
+                "run_id": self.ctx.run_id,
+                "principal_id": self.ctx.principal_id,
+                "project_id": self.ctx.project_id,
+                "request_id": self.ctx.request_id,
+                "stage": stage,
+                "state": "started",
+                "attempt": attempt,
+                **lease.stage_fields(),
+            }
+            if parked:
+                if not self.db.executions.update_one(
                     {
                         "_id": ident,
-                        "run_id": self.ctx.run_id,
-                        "principal_id": self.ctx.principal_id,
-                        "project_id": self.ctx.project_id,
-                        "request_id": self.ctx.request_id,
-                        "stage": stage,
-                        "state": "started",
-                        **lease.stage_fields(),
-                    }
-                )
-            except DuplicateKeyError:
-                raise RecoveryError(
-                    "Stage already started; reconcile the worker"
-                ) from None
-            work = self.ws.clone(stage, rev)
-            with monitor_cancellation(lambda: self._check(lease)):
-                reply = run_turn(
-                    agent,
-                    prompt,
-                    work,
-                    self.ws.root / "logs",
-                    self.ctx.worker_path,
-                    self.timeout,
-                    model,
-                    agent_tools,
-                    response_schema=(StudyDesign if stage == "design" else Answer).model_json_schema()
-                    if agent.engine == "claude" else None,
-                )
+                        "state": "waiting_site",
+                        "site.reference": document(parked["site"])["reference"],
+                    },
+                    {"$set": fields},
+                ).matched_count:
+                    raise RecoveryError("Website retry already started")
+            else:
+                try:
+                    _ = self.db.executions.insert_one({"_id": ident, **fields})
+                except DuplicateKeyError:
+                    raise RecoveryError(
+                        "Stage already started; reconcile the worker"
+                    ) from None
+            work = self.ws.clone(turn_name, rev)
+
+            def park_requested_site() -> None:
+                if site := requested_site(audits, self.ctx, stage, attempt):
+                    self._check(lease)
+                    if not self.db.executions.update_one(
+                        {"_id": ident, "state": "started", **lease.stage_filter()},
+                        {"$set": {"state": "waiting_site", "site": site}},
+                    ).matched_count:
+                        raise RecoveryError(
+                            "Lost execution lease before website approval"
+                        )
+                    raise WaitingSite(site)
+
+            try:
+                with monitor_cancellation(lambda: self._check(lease)):
+                    reply = run_turn(
+                        agent,
+                        prompt,
+                        work,
+                        self.ws.root / "logs",
+                        self.ctx.worker_path,
+                        self.timeout,
+                        model,
+                        agent_tools,
+                        response_schema=(
+                            StudyDesign if stage == "design" else Answer
+                        ).model_json_schema()
+                        if agent.engine == "claude"
+                        else None,
+                    )
+            except (ValueError, OSError, subprocess.SubprocessError):
+                park_requested_site()
+                raise
+            park_requested_site()
             if reply.status not in ("completed", "review_received") or not reply.text:
                 raise RecoveryError("Worker produced no successful turn")
             answer = parse_worker_answer(reply.text, design=stage == "design")
@@ -807,7 +865,7 @@ class Collaboration:
                 "role": role,
                 "worker_id": name,
                 "engine": agent.engine,
-                "attempt": 1,
+                "attempt": attempt,
                 "policy_version": self.policy.version,
                 "status": "verified",
                 "text": answer.text,
