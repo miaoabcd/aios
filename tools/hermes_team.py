@@ -25,6 +25,7 @@ from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operat
 from core.model_manager import WaitingMaster
 from core.native_login import login_path
 from core.project_budget import ProjectLimitReached
+from core.project_models import ProjectDataDenied
 from core.team_policy import PolicyModel, Proposal, TeamRequest
 from tools.linux_runtime import isolated_command
 from tools.team_gateway import TEAM_TOOLS
@@ -189,6 +190,10 @@ def plan_with_hermes(
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     _ = self.wfile.write(raw)
+            except ProjectDataDenied:
+                _ = team.waiting("waiting_policy")
+                faults.append("PROJECT_POLICY")
+                self.send_error(403, "Project data policy")
             except ProjectLimitReached as exc:
                 _ = team.waiting("waiting_budget", limit=exc.resource)
                 faults.append("PROJECT_LIMIT")
@@ -337,6 +342,8 @@ def plan_with_hermes(
                 if faults or not team.db.workflow_runs.find_one(team.scope):
                     # Never publish unverified Hermes stdout.
                     status = team.status()
+                    if status["status"] == "waiting_policy" and "PROJECT_POLICY" in faults:
+                        return status
                     if status["status"] == "waiting_budget" and "PROJECT_LIMIT" in faults:
                         return status
                     if PREFIX + "submit_plan" in calls and status["status"] in ("waiting_worker", "waiting_budget"):

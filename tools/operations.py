@@ -1,7 +1,6 @@
 """Local emergency control and verified standalone backup / restore for a quiesced deployment."""
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -13,18 +12,11 @@ from typing import cast
 from pymongo import MongoClient
 from pymongo.database import Database
 
+from core.attachments import file_sha256
 from core.controller_config import managed_projects_root
 from core.documents import Document, document, load_document, string_field
 from core.emergency import mark_stopped, private_state_dir, resume, stop_jobs, stopped
 from core.locks import locked
-
-
-def _hash(file: Path) -> str:
-    h = hashlib.sha256()
-    with file.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def manifest(root: Path) -> dict[str, str]:
@@ -33,7 +25,7 @@ def manifest(root: Path) -> dict[str, str]:
         if p.is_symlink() or not (p.is_dir() or p.is_file()):
             raise ValueError("Backup contains an unsupported file")
         if p.is_file():
-            result[str(p.relative_to(root))] = _hash(p)
+            result[str(p.relative_to(root))] = file_sha256(p)
     return result
 
 

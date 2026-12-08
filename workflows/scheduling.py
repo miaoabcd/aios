@@ -24,6 +24,7 @@ from core.emergency import action_window, stopped
 from core.locks import ResourceBusy
 from core.model_manager import WaitingMaster
 from core.project_budget import ProjectLimitReached
+from core.project_models import ProjectDataDenied
 from core.resources import default_resource_root, reserve_resources
 from workers.mcp import StdioTool
 from workers.session import NativeSession
@@ -513,6 +514,8 @@ class Scheduler:
         except ProjectLimitReached as exc:
             outcome = state = "waiting_budget"
             changes["queue.limit"] = exc.resource
+        except ProjectDataDenied:
+            outcome = state = "waiting_policy"
         except WaitingMaster:
             outcome = state = "waiting_master"
         except WorkerBlocked:
@@ -650,6 +653,7 @@ class Scheduler:
                         "waiting_master",
                         "waiting_worker",
                         "waiting_budget",
+                        "waiting_policy",
                     ]
                 },
             },

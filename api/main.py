@@ -31,7 +31,9 @@ from core.identifiers import Name
 from core.locks import ResourceBusy
 from core.model_manager import ModelManager, WaitingMaster, claim_probes
 from core.project_budget import ProjectLimitReached, ProjectLimits
+from core.project_models import ProjectDataDenied, ProjectModels
 from core.project_permissions import PermissionEdit, PermissionView, RevisionChanged
+from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
     Management,
@@ -41,6 +43,7 @@ from core.team_policy import (
     TeamRequest,
 )
 from tools.desktop_control import Viewers, screenshot
+from tools.skill_sources import github_package
 from tools.web_login import WebLogins
 from workflows.plans import ResultVerificationError, StoreUnavailable
 from workflows.verification import RecoveryError
@@ -52,6 +55,14 @@ class CliModelEdit(PolicyModel):
 
 class NewProject(PolicyModel):
     name: Name
+
+
+class GitHubSkill(PolicyModel):
+    url: Annotated[str, Field(min_length=1, max_length=2048)]
+
+
+class ProjectAssignment(PolicyModel):
+    assigned: bool
 
 
 class Task(PolicyModel):
@@ -138,9 +149,17 @@ def application(
             raise HTTPException(401, "Authentication required") from None
         return Control(db, cfg, policy, actor)
 
+    @app.exception_handler(ProjectDataDenied)
+    async def data_denied(_: Request, exc: ProjectDataDenied) -> JSONResponse:
+        return JSONResponse({"code": "project_data_denied", "detail": str(exc)}, status_code=403)
+
     @app.exception_handler(PermissionError)
     async def denied(_: Request, _exc: PermissionError) -> JSONResponse:
         return JSONResponse({"detail": "Access denied"}, status_code=403)
+
+    @app.exception_handler(SkillError)
+    async def invalid_skill(_: Request, exc: SkillError) -> JSONResponse:
+        return JSONResponse({"code": "invalid_skill", "detail": str(exc)}, status_code=422)
 
     @app.exception_handler(ValueError)
     @app.exception_handler(RecoveryError)
@@ -188,6 +207,21 @@ def application(
     ) -> Document:
         return control.create(body.name)
 
+    @app.get("/projects/{project}/members")
+    def members(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return control.members(project, access)
+
+    @app.put("/projects/{project}/members/{principal}")
+    def assign(
+        project: str,
+        principal: str,
+        body: ProjectAssignment,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        return control.assign(project, principal, body.assigned, access)
+
     @app.get("/projects/{project}")
     def project_info(
         project: str, control: Annotated[Control, Depends(session)]
@@ -198,6 +232,55 @@ def application(
             "tasks": len(control.tasks(project)),
             "resources": sorted(config.project_tools.get(project, {})),
         }
+
+    @app.get("/projects/{project}/skills")
+    def skills(project: str, control: Annotated[Control, Depends(session)]) -> Document:
+        return {
+            "global": global_names(),
+            "installed": control.skill_library(project).installed(),
+        }
+
+    @app.post("/projects/{project}/skills/upload")
+    async def upload_skill(
+        project: str,
+        kind: Literal["markdown", "zip"],
+        request: Request,
+        control: Annotated[Control, Depends(session)],
+    ) -> Document:
+        _ = await asyncio.to_thread(control.skill_library, project)
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_PACKAGE:
+                raise SkillError("上传文件最大为 8 MiB。")
+            data.extend(chunk)
+        package = await asyncio.to_thread(
+            Package.read, bytes(data), archive=kind == "zip"
+        )
+        return await asyncio.to_thread(control.install_skill, project, package)
+
+    @app.post("/projects/{project}/skills/github")
+    def github_skill(
+        project: str, body: GitHubSkill, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        _ = control.skill_library(project)
+        return control.install_skill(project, github_package(body.url))
+
+    @app.delete("/projects/{project}/skills/{name}")
+    def remove_skill(
+        project: str, name: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        control.remove_skill(project, name)
+        return {"removed": name}
+
+    @app.get("/projects/{project}/model-policy")
+    def project_models(project: str, control: Annotated[Control, Depends(session)]) -> Document:
+        return control.planning_policy(project)
+
+    @app.put("/projects/{project}/model-policy")
+    def set_project_models(
+        project: str, body: ProjectModels, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        return control.planning_policy(project, body)
 
     @app.get("/projects/{project}/workers")
     def project_workers(
@@ -391,9 +474,12 @@ def application(
         async def watch() -> AsyncIterator[str]:
             previous = ""
             while not await request.is_disconnected():
-                current = json.dumps(
-                    await asyncio.to_thread(control.events, project), ensure_ascii=False
-                )
+                try:
+                    current = json.dumps(
+                        await asyncio.to_thread(control.events, project), ensure_ascii=False
+                    )
+                except PermissionError:
+                    return
                 yield (
                     "data: " + current + "\n\n"
                     if current != previous

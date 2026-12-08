@@ -18,6 +18,7 @@ from core.controller_config import Config
 from core.documents import Document, document
 from core.model_manager import WaitingMaster
 from core.project_budget import ProjectLimitReached
+from core.project_models import ProjectDataDenied
 from core.team_policy import (
     DataClass,
     Management,
@@ -47,6 +48,7 @@ class Arguments(argparse.Namespace):
     plan: bool = False
     worker: str = ""
     role: str = ""
+    data_class: DataClass | None = None
     resource: str | None = None
     expect: str | None = None
     url: str | None = None
@@ -112,6 +114,7 @@ def execute(
             tools.get(args.resource or ""),
             args.expect,
             url=args.url,
+            data_class=args.data_class,
             timeout=config.timeout,
         )
     if command in ("probe-model", "refresh-health"):
@@ -141,13 +144,15 @@ def execute(
                 continue
             if not profile.classes:
                 raise ValueError("Profile grants no data class")
-            data = next(
-                c for c in ("public", "internal", "restricted") if c in profile.classes
-            )
+            settings = team.budget.model_policy()
+            data = settings.probe_grade(profile.classes)
+            if data is None or (settings.profiles is not None and name not in settings.profiles):
+                checks.append({"profile": name, "health": "waiting_policy"})
+                continue
             try:
                 decision = team.manager.decide(
                     ctx.run_id,
-                    TypeAdapter(DataClass).validate_python(data),
+                    data,
                     {
                         "objective": "将问候样例分类为 question 和 single。",
                         "eligible": [],
@@ -162,6 +167,8 @@ def execute(
                         "sample": decision.model_dump(),
                     }
                 )
+            except ProjectDataDenied:
+                checks.append({"profile": name, "health": "waiting_policy"})
             except ProjectLimitReached as exc:
                 checks.append(
                     {"profile": name, "health": "waiting_budget", "limit": exc.resource}
@@ -169,6 +176,7 @@ def execute(
             except WaitingMaster:
                 checks.append({"profile": name, "health": "unavailable"})
         if command == "refresh-health" and ctx.artifact_root:
+            settings = team.budget.model_policy()
             for name, agent in policy.agents.items():
                 if not team.registry.roster.includes(name) or not agent.enabled:
                     continue
@@ -182,11 +190,16 @@ def execute(
                         }
                     )
                     if registered is None:
-                        checks.append(
-                            team.registry.probe(
-                                name, role, ctx.artifact_root / "probes"
-                            )
-                        )
+                        grade = settings.probe_grade(agent.data_classes)
+                        if grade is None:
+                            checks.append({"agent": name, "role": role, "health": "waiting_policy"})
+                            continue
+                        try:
+                            check = team.registry.probe(name, role, ctx.artifact_root / "probes", data_class=grade)
+                        except ProjectDataDenied:
+                            checks.append({"agent": name, "role": role, "health": "waiting_policy"})
+                        else:
+                            checks.append(check)
         return {"checks": checks}
     if command == "model-status":
         return {
@@ -253,6 +266,8 @@ def execute(
                     {"objective": req.objective, "kind": req.kind},
                     Proposal,
                 )
+            except ProjectDataDenied:
+                return team.waiting("waiting_policy")
             except ProjectLimitReached as exc:
                 return team.waiting("waiting_budget", limit=exc.resource)
             except WaitingMaster:
@@ -294,6 +309,7 @@ def execute(
                         "waiting_master",
                         "waiting_worker",
                         "waiting_budget",
+                        "waiting_policy",
                         "waiting_site",
                     ]
                 },
@@ -378,6 +394,7 @@ def main() -> None:
     probe = subs.add_parser("probe")
     _ = probe.add_argument("worker")
     _ = probe.add_argument("role")
+    _ = probe.add_argument("--data-class", choices=("public", "internal", "restricted"))
     _ = probe.add_argument("--resource")
     _ = probe.add_argument("--expect")
     _ = probe.add_argument("--url", help="Allowed browser page whose title should match --expect")

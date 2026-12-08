@@ -263,6 +263,11 @@ class ModelManager:
                 continue
             previous_fault = ""
             for attempt in range(2):
+                if self.budget is not None:
+                    project = self.budget.model_policy()
+                    project.check_data(data_class)
+                    if project.profiles is not None and name not in project.profiles:
+                        break
                 call_id = uuid4().hex
                 meta: Document = {
                     "run_id": run_id,

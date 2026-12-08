@@ -1,6 +1,6 @@
 # Personal AI OS
 
-[中文](#zh) · [English](#en) · [架构图 / Architecture](#architecture) · [本地运行 / Getting started](#start)
+[中文](#zh) · [English](#en) · [用户手册 / User manual (中文)](doc/User_Manual.md) · [架构图 / Architecture](#architecture) · [本地运行 / Getting started](#start)
 
 <a id="zh"></a>
 
@@ -8,28 +8,36 @@
 
 Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的多智能体工作站。你在私聊中交代目标，由不同角色操作网页、使用桌面软件、研究资料或编写代码。你可以在同一会话里查看任务进展、审批具体动作并收到成果，也可以打开 Web 控制台查看任务时间线或接管桌面。每项成果都能追溯到产生它的任务、Worker 和执行记录。
 
+**第一次使用。** 在 Telegram 私聊发 `/help`、`/projects`，用 `/use 项目名` 选择已分配的项目，再发送目标和交付要求。在 Web 控制台选同一项目，打开「任务」即可跟踪运行。两个入口登记为同一主体时可查同一批任务。[完成第一项任务](doc/User_Manual.md#first-task) · [控制台导航](doc/User_Manual.md#access)
+
 ### 用 Telegram 管理任务
 
-例如，你可以在手机上交代“从项目报表站点下载上月报表，整理三项主要变化”，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
+例如，你可以在手机上交代“在项目报表网站选择上月，读取合计数并整理三项主要变化”，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
 
-修复代码时，可在授权私聊中发送 `/fix 修复减法函数处理负数时的错误`。网关核对 Telegram 用户和项目，将消息绑定到一个请求。Telegram 重投同一条消息时，控制器沿用原请求。你先收到受理状态，随后可以查询执行情况，或用 `/stop <run_id>` 停止这次运行。补丁、原始测试结果和审核意见通过校验后，以附件发回原私聊。如果 Worker 不可用或校验失败，回复会说明任务停在哪里。
+在已登记源码、原始测试并绑定修复身份的项目中，可在授权私聊发送 `/fix 修复减法函数处理负数时的错误`。网关核对 Telegram 用户和项目，将消息绑定到一个请求。Telegram 重投同一条消息时，控制器沿用原请求。你先收到受理状态，随后可以查询执行情况，或用 `/stop <run_id>` 停止这次运行。补丁、原始测试结果和审核意见通过校验后，以附件发回原私聊。如果 Worker 不可用或校验失败，回复会说明任务停在哪里。
 
 | 在 Telegram 中要做的事 | 私聊命令 |
 | --- | --- |
 | 查看私聊命令和用法 | `/help`（首次使用时，`/start` 也会打开帮助） |
 | 选择项目、Worker、角色和协作模式 | `/projects`、`/use <project_id>`、`/agents`、`/agent <Worker> [角色]`、`/mode <模式>` |
+| 安装项目技能（所有项目成员） | `/skills` 查看，`/skill_install <GitHub 地址>` 安装，也可发送带 `/skill_install` 说明的 `SKILL.md` 或 ZIP 附件 |
+| 分配或收回项目（超级用户） | `/members <项目>`、`/assign <项目> <用户ID>`、`/unassign <项目> <用户ID>` |
 | 管理项目的网站与桌面应用权限（管理员） | `/permissions`、`/permissions allow <资源> <值>`、`/permissions deny <资源> <值>` |
 | 查看任务、现场和成果 | `/tasks`、`/status <task_id>`、`/logs <task_id>`、`/screenshot`、`/result <task_id>` |
 | 查看并决定一项待审批动作 | `/approvals`、`/approval <引用>`、`/approve <引用>`、`/reject <引用>` |
 | 干预执行 | `/pause <task_id>`、`/resume <task_id>`、`/stop <task_id>`。管理员可用 `/stopall` 全局急停 |
 
-用 `/new <项目名>` 或控制台的「创建项目」会在部署用户的 `~/work/agentWorks/` 下新建独立目录。`workspace/` 存放项目文件和 Git 仓库，`artifacts/` 存放任务产物和执行日志。创建回执显示实际目录。
+只有超级用户可以创建项目，并在控制台「项目设置 → 项目成员」或 Telegram 分配给已登记的普通用户。普通用户通过项目选择器或 `/use` 选择已分配的项目。用 `/new <项目名>` 或控制台的「创建项目」会在部署用户的 `~/work/agentWorks/` 下新建独立目录。`workspace/` 存放项目文件和 Git 仓库，`artifacts/` 存放任务产物和执行日志。创建回执显示实际目录。项目设置和运行数据分布在 MongoDB 与项目目录中。新项目的 Git 只管理 `workspace/`，该仓库的忽略规则由项目自行添加。[项目目录与版本控制](doc/User_Manual.md#projects)
 
-Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。项目的每日调用、每日事件和磁盘限额默认不限。FastAPI 和本地 CLI 也可提交任务和取回结果，各入口执行相同的项目权限。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+项目成员可在控制台「团队 → 项目技能」上传技能文件或从公开 GitHub 安装。安装一次，同项目成员的后续 Worker 都可使用。安装人或超级用户可以卸载；全局技能继续按角色加载。
+
+Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。超级用户可以为每个项目限定可用的主备规划模型，以及规划器和 Worker 可接收的任务资料等级。Telegram 为每位用户分别记住各项目的协作模式，发 `/mode auto` 可恢复自动选择。项目的每日调用、每日事件和磁盘限额默认不限。自动化客户端可用个人令牌通过 FastAPI 提交和查询任务。部署者也可在可信主机用本地 CLI 按控制器配置操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+
+部署者可在可信主机上为项目启用 Google Drive 交付。首次授权时，AIOS 在个人网盘根目录创建固定文件夹（默认名为「AIOS 交付」）。每个启用交付的项目都有以项目名命名的子目录。绑定后受理的协作任务成功完成时，工作流会把明确交付的 PDF、Word、表格等原文件上传到项目子目录，纯文字报告保存为 Markdown。用 `/status <任务ID>` 或控制台可查看上传状态和文件链接。[配置 Google Drive](doc/Local_Acceptance_and_Deployment.md#google-drive)
 
 ### 智能体能做什么
 
-- **Browser Use（浏览器操作）**让智能体在 Linux 上使用 Chromium，通过 Playwright MCP 访问项目授权的网站和 Web 应用。例如，在报表页面选择日期范围、查询数据并下载报表。Worker 根据任务决定需要访问的网站。首次访问未列入白名单的公开 HTTPS 来源时，任务暂停。任务发起人或管理员可通过 Telegram 或控制台批准，原任务随后继续。同一项目浏览器以后访问该来源时可直接使用，管理员可随时撤销。页面快照和工具回执可供复核，各项目的浏览器配置相互隔离。
+- **Browser Use（浏览器操作）**让智能体在 Linux 上使用 Chromium，通过 Playwright MCP 访问项目授权的网站和 Web 应用。例如，在报表页面选择日期范围、查询数据并读取报表。Worker 根据任务决定需要访问的网站。首次访问未列入白名单的公开 HTTPS 来源时，任务暂停。任务发起人或管理员可通过 Telegram 或控制台批准，原任务随后继续。同一项目浏览器以后访问该来源时可直接使用，管理员可随时撤销。页面快照和工具回执可供复核，各项目的浏览器配置相互隔离。
 - **Computer Use（虚拟桌面操作）**让智能体在隔离的 Xvfb/XFCE 桌面上看屏幕、操作鼠标和键盘。交互方式与人在 Windows 或 macOS 上使用图形软件相似，具体应用由 Linux 环境和任务授权决定。它可以通过菜单打开文档、编辑并保存。需要人处理对话框时，你可以通过 VNC 或 noVNC 接管，接管期间由你独占输入。
 - **研究、编程与审核。** 两名智能体可以分别分析资料、交换质疑，并在汇总中保留分歧。工程任务可以指定 Codex 实现、Claude 审核、QA 验收。控制器冻结补丁，在独立 Git worktree 中运行项目的原始测试，把结论与对应的代码版本一并保存。
 - **外部账号与发布。** 智能体按指定账号和内容风格起草帖子。你核对账号、正文和附件后，批准这个具体版本。账号凭证存放在加密凭证库，由相应的网站或 API 适配器使用。需要发布到 X 时，可选用官方 API 适配器。改稿需要重新审批，发布后保存平台回执。若提交结果不明，先与平台记录核对，再决定后续动作。[账号与发布设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
@@ -37,7 +45,7 @@ Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务
 ### 任务怎样执行和恢复
 
 1. **规划与委派。** Hermes 通过受限的模型上下文协议（MCP）查询可用 Worker 并提交结构化计划。控制器检查角色能力、数据权限、模型健康、并发和共享配额。每个请求都能指定角色、Worker 和允许的模型。备用模型须经策略授权。Hermes 离线时，已批准的确定性流程仍可执行，需要新决策的任务会等待。
-2. **协作与隔离。** LangGraph 按任务选择 Single（单人）、Pipeline（顺序交接）、Parallel（独立并行后汇总）、Debate（交叉质疑与仲裁）、Review & Repair（限轮修复）或 Study（综合研究与交付）。选择 `/mode study` 后可一次提交完整目标，例如比较三家供应商并写出采购建议。两名 Worker 分头工作，报告通过审核和 QA 后按原任务 ID 交付。调度器按依赖和优先级分派任务，通过租约独占所需桌面或浏览器。达到项目限额时可查看原因，额度恢复后可继续任务。Codex、Claude、Gemini 使用各自的原生 CLI 和专用 HOME。Worker 在独立副本中工作，通过持久消息交接证据。
+2. **协作与隔离。** LangGraph 按任务选择 Single（单人）、Pipeline（顺序交接）、Parallel（独立并行后汇总）、Debate（交叉质疑与仲裁）、Review & Repair（限轮修复）或 Study（综合研究与交付）。选择 `/mode study` 后可一次提交完整目标，例如比较三家供应商并写出采购建议。两名 Worker 分头工作，报告通过审核和 QA 后按原任务 ID 交付。调度器按依赖和优先级分派任务，通过租约独占所需桌面或浏览器。达到项目限额时可查看原因，额度恢复后可继续任务。部署可启用 Codex、Claude 或 Gemini；各实例使用原生 CLI 和专用 HOME。Worker 在独立副本中工作，通过持久消息交接证据。
 3. **记忆与交付。** MongoDB 保存检查点、租约、消息和版本化项目记忆。需求、设计决策、风险和验收条件可供后续任务使用。补丁、测试日志与截图保存在项目成果目录。控制器对照执行记录核验成果哈希，再向请求者交付。
 4. **人工控制与恢复。** 暂停在安全检查点生效。重启后可按原运行 ID 继续，执行结果不明时先核对。运维设计包括 systemd 服务、独立于模型的全局急停，以及数据库、配置和成果的备份恢复。急停标记跨重启保留，由管理员明确恢复调度。[运行与恢复设计](doc/Personal_AI_OS_Technical_Reference.md#ref-9)
 
@@ -47,11 +55,13 @@ Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务
 
 Personal AI OS turns a Linux host into a multi-agent workstation you can direct from **Telegram**. Send a goal in a private chat and assign agents to operate websites, use desktop software, research a question, or change code. The same chat carries task updates, approval requests, and results. The web dashboard offers a task timeline and desktop takeover. Each deliverable is tied to the task, worker, and execution record that produced it.
 
+**Your first task.** In a private chat, send `/help`, then `/projects` and `/use PROJECT`. Describe your goal and what you want delivered. In the web dashboard, select that project and open Tasks to follow the run. Both interfaces show your tasks when registered to the same principal. [First task walkthrough (Chinese)](doc/User_Manual.md#first-task) · [Dashboard guide (Chinese)](doc/User_Manual.md#access)
+
 ### Managing work from Telegram
 
-From your phone, for example, you can ask the team to download last month’s report from a project website and summarize the three largest changes. Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
+From your phone, for example, you can ask the team to read last month’s figures on a project website and summarize the three largest changes. Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
 
-For a coding task, send `/fix Correct the subtraction function for negative inputs` in an authorized private chat. The gateway checks the Telegram user and project and binds the message to one request. If Telegram delivers the same message again, the controller reuses the request. You receive an acknowledgment, can check progress, and can stop that run with `/stop <run_id>`. Once verified, the patch, original test results, and review are returned as an attachment to the originating chat. If a worker is unavailable or verification fails, the reply identifies the blocker.
+On a project with registered source files, original tests, and a chat identity enabled for the repair workflow, send `/fix Correct the subtraction function for negative inputs` in an authorized private chat. The gateway checks the Telegram user and project and binds the message to one request. If Telegram delivers the same message again, the controller reuses the request. You receive an acknowledgment, can check progress, and can stop that run with `/stop <run_id>`. Once verified, the patch, original test results, and review are returned as an attachment to the originating chat. If a worker is unavailable or verification fails, the reply identifies the blocker.
 
 | What you want to do in Telegram | Private-chat commands |
 | --- | --- |
@@ -62,13 +72,19 @@ For a coding task, send `/fix Correct the subtraction function for negative inpu
 | Inspect and decide a pending action | `/approvals`, `/approval <reference>`, `/approve <reference>`, `/reject <reference>` |
 | Intervene in execution | `/pause <task_id>`, `/resume <task_id>`, `/stop <task_id>`. Administrators can issue a global emergency stop with `/stopall` |
 
-Use `/new <name>` or **Create project** in the dashboard to create a directory under the deployment user’s `~/work/agentWorks/`. Its `workspace/` contains the project files and Git repository. Task outputs and execution logs go in `artifacts/`. The creation response shows the directory used.
+Only superusers can create projects. In **Project settings → Project members**, or via Telegram `/members <project>`, `/assign <project> <user_id>` and `/unassign <project> <user_id>`, they can manage access for registered users. Regular users select an assigned project in the dashboard or with `/use`. Use `/new <name>` or **Create project** in the dashboard to create a directory under the deployment user’s `~/work/agentWorks/`. Its `workspace/` contains the project files and Git repository. Task outputs and execution logs go in `artifacts/`. The creation response shows the directory used.
 
-The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Project limits on daily calls, daily events, and disk space default to unlimited. FastAPI and the local CLI also support task submission and result retrieval under the same project permissions. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+Each managed project’s Git repository covers only `workspace/`. Add ignore rules there for files specific to the project. MongoDB and sibling directories hold project settings and runtime data. [Project storage (Chinese)](doc/User_Manual.md#projects)
+
+Project members can install skills in **Team → Project skills** by uploading a `SKILL.md` or ZIP package, or by pasting a public GitHub repository or skill directory URL. On Telegram, use `/skills` and `/skill_install <GitHub URL>`, or send a file with the caption `/skill_install`. Workers on the same project share installed skills. The installer or a superuser can remove one with `/skill_remove <name>`. Global skills still load according to each worker’s role.
+
+The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Administrators can narrow the eligible planning profiles and the task data classes that planners and workers may receive for each project. Telegram remembers each user’s collaboration mode separately per project. Use `/mode auto` to return that project to automatic selection. Project limits on daily calls, daily events, and disk space default to unlimited. Automation clients submit and retrieve tasks through FastAPI using a personal bearer token. Operators use the local CLI with trusted host configuration. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+
+A deployment operator can enable Google Drive delivery for a project from the trusted host. On first authorization, AIOS creates a fixed folder in My Drive named `AIOS 交付` by default. Each connected project gets its own subfolder named after the project. For collaborative tasks admitted after binding, a successful run uploads the requested PDFs, Word documents, spreadsheets, and other final files to that subfolder in their original formats. Text-only reports are saved as Markdown. Check the upload status and file links in the dashboard or with `/status <task_id>`. [Google Drive setup (Chinese)](doc/Local_Acceptance_and_Deployment.md#google-drive)
 
 ### What agents can do
 
-- **Browser Use.** An agent drives Chromium on Linux through Playwright MCP to work in project-authorized websites and web apps. For example, it can select a date range, run a query, and download the report. The worker chooses the sites its task needs. On the first visit to a public HTTPS origin outside the allowlist, the task waits for its owner or an administrator to approve in Telegram or the dashboard. The task then resumes. Later tasks using the same project browser can visit the origin until an administrator revokes access. Page snapshots and tool receipts provide evidence, and browser profiles are isolated by project.
+- **Browser Use.** An agent drives Chromium on Linux through Playwright MCP to work in project-authorized websites and web apps. For example, it can select a date range, run a query, and read the report. The worker chooses the sites its task needs. On the first visit to a public HTTPS origin outside the allowlist, the task waits for its owner or an administrator to approve in Telegram or the dashboard. The task then resumes. Later tasks using the same project browser can visit the origin until an administrator revokes access. Page snapshots and tool receipts provide evidence, and browser profiles are isolated by project.
 - **Computer Use.** An agent observes an isolated Xvfb/XFCE desktop and operates its mouse and keyboard, much as a person uses graphical software on Windows or macOS. The available applications depend on the Linux environment and the task grant. The agent can open a document from a menu, edit it, and save it. You can take over through VNC or noVNC to handle a dialog, with exclusive control of input during takeover.
 - **Research, coding, and review.** Two workers can analyze material independently, challenge each other's findings, and preserve disagreements in the summary. For engineering work, you can assign Codex to implement, Claude to review, and QA to verify. The controller freezes the patch, runs the project's original tests in a separate Git worktree, and records the revision behind the verdict.
 - **External accounts and publishing.** An agent drafts a post for a particular account and editorial voice. You review the account, text, and attachments and approve that exact revision. Credentials stay in an encrypted vault for use by the relevant website or API adapter. Projects that publish to X can use the optional adapter for its official API. Edits require fresh approval. The adapter records the platform receipt and reconciles an uncertain outcome before another action is taken. [Account and publishing design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8a)
@@ -76,7 +92,7 @@ The Telegram bot accepts private messages from allowlisted user IDs. The web das
 ### How work runs and recovers
 
 1. **Planning and delegation.** Hermes discovers eligible workers and submits structured plans through a restricted Model Context Protocol (MCP) gateway. The controller checks capabilities, data permissions, model health, concurrency, and shared quotas. Each request can specify roles, workers, and allowed models. Model fallback requires policy approval. If Hermes goes offline, approved deterministic work can continue while tasks that need a new decision wait.
-2. **Collaboration and isolation.** LangGraph runs Single for one worker, Pipeline for ordered handoffs, Parallel for independent work and aggregation, Debate for challenges and arbitration, Review & Repair for bounded revisions, and Study for a complete research deliverable. Select `/mode study` to submit a goal such as comparing three suppliers. Two workers handle separate parts, and the reviewed, QA-checked report is delivered under the original task ID. The scheduler respects dependencies and priority, reserving browsers and desktops with leases. Operators can see which project limit a task reached and resume it when capacity is available. Codex, Claude, and Gemini use their native CLIs and dedicated home directories. Workers use separate clones and hand off evidence through durable messages.
+2. **Collaboration and isolation.** LangGraph runs Single for one worker, Pipeline for ordered handoffs, Parallel for independent work and aggregation, Debate for challenges and arbitration, Review & Repair for bounded revisions, and Study for a complete research deliverable. Select `/mode study` to submit a goal such as comparing three suppliers. Two workers handle separate parts, and the reviewed, QA-checked report is delivered under the original task ID. The scheduler respects dependencies and priority, reserving browsers and desktops with leases. Operators can see which project limit a task reached and resume it when capacity is available. Deployments can enable Codex, Claude, or Gemini. Each worker instance uses its native CLI and a dedicated home directory. Workers use separate clones and hand off evidence through durable messages.
 3. **Memory and delivery.** MongoDB stores checkpoints, leases, messages, and versioned project memory. Later tasks can reuse requirements, design decisions, risks, and acceptance criteria. Patches, test logs, and screenshots live in the project's artifact directory. Before delivery, the controller checks artifact hashes against the execution record.
 4. **Intervention and recovery.** A pause takes effect at a safe checkpoint. After a restart, the controller can resume under the original run ID or hold an uncertain execution for reconciliation. The operations design includes systemd services, a model-independent emergency stop, and backup and restore of the database, configuration, and artifacts. The stop flag survives a restart and requires an administrator to resume scheduling. [Operations and recovery design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-9)
 
@@ -94,6 +110,7 @@ flowchart TD
     Control --> Schedule["调度器 / Scheduler"]
     Schedule --> Graph["LangGraph"]
     Graph --> Worker["Workers · Codex / Claude / Gemini"]
+    Skills["全局与项目技能 / Global and project skills"] --> Worker
     Worker -->|Browser MCP| Browser["Chromium · Web apps"]
     Worker -->|Desktop MCP| Desktop["Xvfb / XFCE · Linux apps"]
     Graph -->|Draft| Approval["人工审批 / Human approval"]
@@ -108,6 +125,8 @@ flowchart TD
     Graph <--> DB
     Verify <--> Files["成果文件 / Artifacts"]
     Verify --> DB
+    Files -->|Verified final documents| Delivery["Drive 交付 / Delivery worker"]
+    Delivery -->|If bound for this run| Drive["个人 Drive / Project folder"]
     Control -->|Recorded status| Gateway
     Verify -->|Verified result| Gateway
 ```
@@ -120,6 +139,8 @@ flowchart TD
 | 任务入口与 Hermes / Task entry and planning | [CLI](tools/team.py) · [Hermes integration](tools/hermes_team.py) · [MCP gateway](tools/team_gateway.py) |
 | Worker 能力与模型预算 / Capabilities and budgets | [Agent registry](core/agent_registry.py) · [Model manager](core/model_manager.py) · [Project budgets](core/project_budget.py) |
 | 调度、工作流与记忆 / Scheduling, workflows, and memory | [Scheduler](workflows/scheduling.py) · [Collaboration](workflows/collaboration.py) · [Project store](workflows/team_store.py) |
+| 项目成员与技能 / Project membership and skills | [Project control](core/control.py) · [Skill packages](core/project_skills.py) · [GitHub installer](tools/skill_sources.py) |
+| 文档交付 / Document delivery | [Verification](workflows/deliverables.py) · [Delivery worker](workflows/drive_delivery.py) · [Drive binding](tools/google_drive.py) |
 | 隔离与图形操作 / Isolation and GUI tools | [Worker runtime](workers/native_runtime.py) · [Browser](tools/browser/) · [Computer Use](tools/computer_use/) |
 
 <a id="start"></a>

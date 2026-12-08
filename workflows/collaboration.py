@@ -20,6 +20,7 @@ from pymongo.errors import DuplicateKeyError
 from typing_extensions import TypedDict
 
 from core.agent_registry import Registry, WorkerBlocked
+from core.attachments import file_sha256
 from core.browser_access import WaitingSite, requested_site
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import (
@@ -30,10 +31,12 @@ from core.documents import (
     string_field,
 )
 from core.emergency import action_window, private_state_dir
+from core.google_drive import DriveProject
 from core.identifiers import Objective
 from core.locks import locked
 from core.model_manager import ModelManager
 from core.project_budget import ProjectBudget
+from core.project_skills import ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
     ROLE_GUIDES,
@@ -48,6 +51,7 @@ from core.team_policy import (
 from core.tool_receipts import audited, observations
 from workers.mcp import StdioTool
 from workers.team_turn import run_turn
+from workflows.deliverables import Delivery, freeze, output_folders, producing_stage
 from workflows.pipeline import frozen_cargo_inputs, read_regular_file, run_regression
 from workflows.plans import RequestContext
 from workflows.scheduling import Lease, QueueSpec
@@ -68,6 +72,10 @@ class Answer(PolicyModel):
     files: dict[str, str] = Field(default_factory=dict, max_length=32)
 
 
+class DeliveryAnswer(Answer):
+    delivery: Delivery
+
+
 class Arbitration(PolicyModel):
     summary: str = Field(min_length=1, max_length=6000)
     disagreements: list[str] = Field(max_length=16)
@@ -82,12 +90,12 @@ class StudyDesign(Answer):
     branches: tuple[StudyBranch, ...] = Field(min_length=2, max_length=2)
 
 
-def parse_worker_answer(raw: str, *, design: bool) -> Answer:
+def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False) -> Answer:
     text = raw.strip()
     opening, _, body = text.partition("\n")
     if opening.rstrip() in {"```json", "```"} and body.endswith("\n```"):
         text = body.removesuffix("\n```")
-    schema = StudyDesign if design else Answer
+    schema = StudyDesign if design else DeliveryAnswer if delivery else Answer
     return schema.model_validate_json(text)
 
 
@@ -153,6 +161,7 @@ class Collaboration:
         }
         if self.db.team_requests.find_one(source, {"_id": 1}):
             return
+        self.budget.model_policy().check_data(req.data_class)
         self.budget.reserve(self.ctx.run_id + "/admission")
         try:
             _ = self.db.team_requests.update_one(
@@ -345,6 +354,7 @@ class Collaboration:
             if any(old[k] != v for k, v in immutable.items()):
                 raise ValueError("Request already has a different plan")
             return self.status()
+        self.budget.model_policy().check_data(req.data_class)
         self.budget.reserve(self.ctx.run_id + "/admission")
         try:
             roles = self.assignments(req, mode, tools)
@@ -354,7 +364,9 @@ class Collaboration:
             return self.waiting("waiting_worker")
         if "engineer" in roles:
             _ = self.ctx.regression_test()
+        drive = DriveProject(self.db, self.ctx.project_id, self.ctx.project).binding()
         row = {
+            **({"drive_delivery": {"binding": drive.model_dump(), "state": "pending", "next": 0}} if drive else {}),
             **self.scope,
             **immutable,
             "policy_hash": self.policy.fingerprint(),
@@ -421,6 +433,8 @@ class Collaboration:
             else queue["state"],
             "assignments": row["team_roles"],
         }
+        if is_document(delivery := row.get("drive_delivery")):
+            status["google_drive"] = {k: delivery[k] for k in ("state", "files", "error") if k in delivery}
         if status["status"] == "waiting_site":
             status["site"] = queue["site"]
         if status["status"] == "waiting_budget":
@@ -440,6 +454,9 @@ class Collaboration:
                     "text": proof["text"],
                     "test": proof["controller_test"],
                 }
+        if (is_document(drive_status := status.get("google_drive")) and drive_status["state"] == "pending"
+                and queue["state"] == "done" and status["status"] != "completed"):
+            drive_status["state"] = "not_delivered"
         return status
 
     def proof(self, stage: str) -> Document:
@@ -474,14 +491,14 @@ class Collaboration:
                 path.resolve() != path
                 or not path.is_relative_to(self.ws.root)
                 or not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != sha
+                or file_sha256(path) != sha
             ):
                 raise RecoveryError("Artifact verification failed")
         if "input_artifacts" in evidence:
             filename = stage + ".json"
             if filename not in hashes:
                 raise RecoveryError("Missing study response")
-            schema = StudyDesign if stage == "design" else Answer
+            schema = StudyDesign if stage == "design" else DeliveryAnswer if "delivery_kind" in evidence else Answer
             answer = schema.model_validate_json((self.ws.root / filename).read_bytes())
             if evidence["text"] != answer.text or evidence["verdict"] != answer.verdict:
                 raise RecoveryError("Study verdict differs from the verified response")
@@ -731,13 +748,42 @@ class Collaboration:
                 "instruction": "Continue from the requested website. Do not repeat earlier form submissions or other external actions.",
             }
         turn_name = stage if attempt == 1 else f"{stage}-attempt-{attempt}"
-        prompt = json.dumps(material, ensure_ascii=False)
         audits = (
             {key: self.ws.root / (turn_name + "-" + key + ".jsonl") for key in servers}
             if role == "operator"
             else {}
         )
         agent_tools = {key: audited(servers[key], path) for key, path in audits.items()}
+        declares = "drive_delivery" in row and (
+            producing_stage(row["mode"], role, stage)
+            or (row["mode"] == "study" and (stage == "browse" or stage.startswith("branch-")))
+        )
+        folders: dict[str, Path] = {}
+        verified: dict[str, dict[str, str]] = {}
+        if declares:
+            folders, visible = output_folders(self.ws.root, agent_tools)
+            for handoff in handoffs:
+                previous = string_field(handoff, "stage")
+                prefix = f"deliverables/{previous}/"
+                hashes = document(handoff["artifacts"])
+                originals = {p.removeprefix(prefix): string_field(hashes, p) for p in hashes if p.startswith(prefix)}
+                if originals:
+                    verified[previous] = originals
+                    folders[previous] = self.ws.root / "deliverables" / previous
+                    visible[previous] = "Verified upstream files: " + ", ".join(originals)
+            material["delivery"] = {
+                "instruction": (
+                    "Identify what the task explicitly asks to deliver. Return delivery={kind,documents}. "
+                    "For final files use kind=files and list only the requested finished originals. Each document has "
+                    "name (basename), source (one of the listed output folders), and empty content. Save it in the "
+                    "specified GUI folder in this turn, or reference a named verified upstream file by stage. "
+                    "Without a GUI, a small original can use source=utf8 or base64 "
+                    "with its exact content. For a pure text report use kind=report and put the complete report "
+                    "in text. If requested files could not be produced use missing. For tasks with no document "
+                    "or report use none. Leave documents empty for report, missing and none."
+                ),
+                "output_folders": visible,
+            }
         model = self.registry.roster.model_for(name) or req.models.get(role)
         with self.registry.allocate(
             name,
@@ -789,10 +835,13 @@ class Collaboration:
                     raise WaitingSite(site)
 
             try:
-                with monitor_cancellation(lambda: self._check(lease)):
+                library = ProjectSkills(self.ctx.project_id, self.ctx.project, self.ctx.artifact_root)
+                with library.activate(), monitor_cancellation(lambda: self._check(lease)):
+                    if project_skills := active_skills.get():
+                        material["project_skills"] = project_skills.guides
                     reply = run_turn(
                         agent,
-                        prompt,
+                        json.dumps(material, ensure_ascii=False),
                         work,
                         self.ws.root / "logs",
                         self.ctx.worker_path,
@@ -800,7 +849,7 @@ class Collaboration:
                         model,
                         agent_tools,
                         response_schema=(
-                            StudyDesign if stage == "design" else Answer
+                            StudyDesign if stage == "design" else DeliveryAnswer if declares else Answer
                         ).model_json_schema()
                         if agent.engine == "claude"
                         else None,
@@ -811,7 +860,7 @@ class Collaboration:
             park_requested_site()
             if reply.status not in ("completed", "review_received") or not reply.text:
                 raise RecoveryError("Worker produced no successful turn")
-            answer = parse_worker_answer(reply.text, design=stage == "design")
+            answer = parse_worker_answer(reply.text, design=stage == "design", delivery=declares)
             if isinstance(answer, StudyDesign):
                 first, second = answer.branches
                 permitted = (
@@ -848,6 +897,8 @@ class Collaboration:
             text_path = self.ws.root / (stage + ".json")
             _ = text_path.write_text(answer.model_dump_json())
             proof_files = [reply.output.stdout_path, text_path]
+            if isinstance(answer, DeliveryAnswer):
+                proof_files.extend(freeze(self.ws.root, stage, answer.delivery, folders, verified))
             observed = {key: observations(path, key) for key, path in audits.items()}
             proof_files.extend(audits.values())
             if patch:
@@ -874,13 +925,12 @@ class Collaboration:
                 "input_sha256": digest(material),
                 "message_ids": ids,
                 "model": model,
+                **({"delivery_kind": answer.delivery.kind} if isinstance(answer, DeliveryAnswer) else {}),
                 "outgoing": [msg.model_dump() for msg in answer.messages],
                 "gui_observations": observed,
                 "controller_test": test,
                 "hashes": {
-                    str(p.relative_to(self.ws.root)): hashlib.sha256(
-                        p.read_bytes()
-                    ).hexdigest()
+                    str(p.relative_to(self.ws.root)): file_sha256(p)
                     for p in proof_files
                 },
             }

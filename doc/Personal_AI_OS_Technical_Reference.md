@@ -1,6 +1,6 @@
 # Personal AI OS 技术参考
 
-本文定义全量功能、部署方案与验收条件。实施手册安排第 44–51 步在本地完成全部功能，第 52 步统一接入真实服务。[剩余排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan)
+本文保留系统设计、隔离实验、数据模型示意和阶段验收条件。查实际用户入口、命令和状态见[用户手册](User_Manual.md)，查本机配置和服务加载记录见[部署手册](Local_Acceptance_and_Deployment.md)。第 44–52 步是[原实施排期](Personal_AI_OS_Implementation_v1.4.md#delivery-plan)。下文原型代码、概念目录树和示例策略用于解释设计；实际工程路径、运行参数与权限以各节链接的实现为准。
 
 ## 本地试跑
 
@@ -243,42 +243,13 @@ chmod 700 "$HOME/aios" "$HOME/.config/aios"
 
 #### 建立目录与运行环境
 
-```bash
-umask 077
-cd ~/aios
-mkdir -p {core,config,data,logs,workers,tools,skills,projects,workspaces,artifacts,desktops,backups,secrets,tests,workflows,api,accounts,handlers,browser_profiles}
-chmod 700 secrets
-python3 -m venv .venv
-source .venv/bin/activate
-pip install fastapi 'uvicorn[standard]' pymongo cryptography langgraph langgraph-checkpoint-mongodb pydantic httpx pyyaml structlog mcp pytest pytest-asyncio
-pip freeze > requirements.lock.txt
-git init
-```
-
-目录用途：core 调度、workers CLI 适配、tools MCP、projects 共享记忆、workspaces 执行区、artifacts 成果、data 数据库、logs 日志、secrets 凭证、desktops 桌面配置、backups 备份、tests 测试。生产环境这些目录应按控制层与 Worker 权限分离，不能让 Worker 写控制代码或审批数据库。
+在已有仓库根目录用 Python 3.10 创建固定的 `.venv`，从 `requirements-control.lock` 安装依赖。控制台用 `npm --prefix dashboard ci` 复用锁文件，再构建静态资源。初始化产生主机私有配置和数据库账号。已有部署按服务维护流程操作。[本机初始化与目录表](Local_Acceptance_and_Deployment.md#本机入口)
 
 <a id="ref-1-4"></a>
 
 #### Git 忽略敏感文件
 
-```gitignore
-.venv/
-secrets/
-data/
-logs/
-workspaces/
-projects/
-artifacts/
-backups/
-desktops/
-browser_profiles/
-.env
-*.mongoarchive*
-*.db
-__pycache__/
-```
-
-验收：Python venv、Git、Node/npm 可用；Agent 沙箱不能获得管理员权限；工作目录正确；无敏感凭证进入 Git。
+平台的 [.gitignore](../.gitignore) 涵盖本地环境文件、`/secrets/`、`/data/`、`/artifacts/`、`/backups/`、`/workspaces/` 和其他运行目录。新建业务项目位于部署用户的 `~/work/agentWorks/<实际目录>/`，独立 Git 根目录是 `workspace/`。项目的凭证及本地文件若放入工作树，需要项目自身的忽略规则；已被跟踪的文件仍由 Git 跟踪。成员关系、项目设置和运行状态还需数据库备份。[项目文件与 Git 检查](User_Manual.md#projects)
 
 <a id="ref-1-5"></a>
 
@@ -359,74 +330,30 @@ python -c 'from langgraph.graph import StateGraph; from langgraph.checkpoint.mon
 
 ### LangGraph 与执行服务
 
-LangGraph StateGraph 决定下一步工作和中断恢复位置。现有修复流程使用固定 Pipeline，第 48 步交付全部五种模式及其选择规则。调度器领取图已释放的任务，管理资源与租约。Python asyncio 负责 CLI 进程。MongoDB standalone 是唯一自有业务数据库。
+LangGraph StateGraph 决定下一步工作和中断恢复位置。固定修复流程与协作任务各有入口。协作层实现六种模式，包含第 48 步之后加入的 Study。调度器领取图已释放的任务，管理资源与租约。Python asyncio 负责 CLI 进程。MongoDB standalone 是唯一自有业务数据库。
 
 <a id="ref-6-1"></a>
 
 #### 代码结构
 
-```text
-~/aios/
-├── core/
-│   ├── main.py
-│   ├── graph_service.py
-│   ├── model_manager.py
-│   ├── master_gateway.py
-│   ├── master_tool_guard.py
-│   ├── delegation_policy.py
-│   ├── request_router.py
-│   ├── completion_guard.py
-│   ├── usage_tracker.py
-│   ├── scheduler.py
-│   ├── dispatcher.py
-│   ├── registry.py
-│   ├── session_manager.py
-│   ├── workspace_manager.py
-│   ├── resource_manager.py
-│   ├── approval_manager.py
-│   ├── policy_engine.py
-│   └── event_bus.py
-├── workers/
-│   ├── base.py
-│   ├── codex.py
-│   ├── claude.py
-│   ├── gemini.py
-│   └── result_parser.py
-├── workflows/
-│   ├── single.py
-│   ├── pipeline.py
-│   ├── parallel.py
-│   ├── debate.py
-│   └── review.py
-├── tools/
-│   ├── computer_use/
-│   ├── browser/
-│   └── orchestrator_mcp/
-├── api/
-│   ├── main.py
-│   ├── projects.py
-│   ├── tasks.py
-│   ├── agents.py
-│   ├── approvals.py
-│   └── events.py
-├── config/
-│   ├── system.yaml
-│   ├── master.yaml
-│   ├── master_tools.yaml
-│   ├── models.yaml
-│   ├── workers.yaml
-│   ├── agents.yaml
-│   ├── roles.yaml
-│   ├── workflows.yaml
-│   └── permissions.yaml
-└── tests/
-```
+| 仓库位置 | 实际职责 |
+|---|---|
+| [api/main.py](../api/main.py)、[dashboard/src](../dashboard/src)、[tools/telegram_bot.py](../tools/telegram_bot.py) | Web/API 与 Telegram 入口 |
+| [core/control.py](../core/control.py)、[core/project_workers.py](../core/project_workers.py)、[core/project_skills.py](../core/project_skills.py) | 身份、项目成员、Worker 池和技能 |
+| [core/team_policy.py](../core/team_policy.py)、[core/model_manager.py](../core/model_manager.py)、[tools/team_gateway.py](../tools/team_gateway.py) | 结构化任务、规划模型及受限 MCP |
+| [workflows/scheduling.py](../workflows/scheduling.py)、[workflows/collaboration.py](../workflows/collaboration.py)、[workflows/team_store.py](../workflows/team_store.py) | 调度、协作、版本化记忆、消息和工作副本 |
+| [workflows/pipeline.py](../workflows/pipeline.py)、[workflows/mongo_recovery.py](../workflows/mongo_recovery.py) | 固定工程修复和恢复 |
+| [workers](../workers)、[tools/browser](../tools/browser)、[tools/computer_use](../tools/computer_use) | 原生 Worker、Chromium、虚拟桌面 |
+| [workflows/publishing.py](../workflows/publishing.py)、[workflows/drive_delivery.py](../workflows/drive_delivery.py) | 账号发布和最终文件交付 |
+| [tools/services.py](../tools/services.py)、[tools/operations.py](../tools/operations.py) | 常驻进程、备份及恢复 |
+
+可复制的团队配置见 [config/team.example.json](../config/team.example.json)。本机部署生成的私有配置、数据和成果路径见[部署目录表](Local_Acceptance_and_Deployment.md#本机入口)。
 
 <a id="ref-6-2"></a>
 
 #### 任务协议及 Worker 接口
 
-统一任务对象示例：
+以下对象用于解释内部执行字段。提交给人用 API 的请求使用 `project`、`request` 和嵌套的 `task`。[可运行的 API 示例](User_Manual.md#interfaces)
 
 ```json
 {
@@ -882,41 +809,21 @@ hermes
 
 #### Telegram 配置
 
-第 50 步在模拟 Bot API 上测试收发适配器。到第 52 步使用 Telegram 的 @BotFather 创建专用测试 Bot，再配置获准的收发进程。采用 Hermes Gateway 时使用以下命令，并先确认其输出受可信发送路径控制。
-
-```bash
-hermes gateway setup
-```
-
-根据实际版本配置 Telegram Bot Token 和授权数字用户 ID。示例 `~/.hermes/.env`：
-
-```dotenv
-TELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN
-TELEGRAM_ALLOWED_USERS=YOUR_NUMERIC_USER_ID
-```
-
-```bash
-chmod 600 ~/.hermes/.env
-hermes gateway
-```
-
-只允许指定用户；不要允许所有用户，不要在群聊中泄露日志、凭证或截图。发送 `Hello. Explain your available tools without running commands.` 测试。
+本项目通过 `tools.telegram_bot` 处理 Bot API 私聊。私有 `AIOS_BOT_TOKEN_FILE` 保存 Bot 令牌，访问表的 `bot_id`、`telegram` 将该 Bot 和允许的数字用户 ID 绑定到可信主体。Web 和 Telegram 使用相同 `principal` 时，共享项目分配并可查询同一主体的任务。请为同一 Bot 保留一个轮询进程。登录或变更白名单见[部署者操作](User_Manual.md#operations)，日常使用见[命令表](User_Manual.md#telegram)。
 
 <a id="ref-5-4"></a>
 
 #### 开机启动
 
-停止前台 gateway 后，依安装版本执行：
+先依部署手册生成、链接并加载用户单元。Bot 和访问表配置完成后执行以下命令，从登记用户的私聊发送 `/help` 和 `/projects` 验证。Hermes 的规划进程与 Telegram 的接收和发送入口分别运行。
 
 ```bash
-hermes gateway install
-systemctl --user list-units | grep hermes
-journalctl --user -u hermes-gateway -f
+systemctl --user enable --now aios-telegram.service
+systemctl --user status aios-telegram.service --no-pager
+systemctl --user show aios.target -p Wants
 ```
 
-当前用户执行 `sudo loginctl enable-linger "$(id -un)"`；在 [强制委派与结果验证](#ref-5b) 和 [隔离、运行维护与验收](#ref-9) 验收完成之前，不将 Gateway 接入真实工作项目。服务名以实际结果为准。不要同时启动多个使用同一 Bot Token 的 polling gateway。
-
-开机自启通过部署配置验收。核对部署用户已开启 linger，默认目标会拉起所用 Telegram 服务。验证私聊白名单和 Gateway 的普通用户权限。本项目部署使用 `aios-telegram.service`。[目标机验收记录](Local_Acceptance_and_Deployment.md#boot-config)
+核对部署用户的 linger 以及 `default.target` 对 `aios.target` 的依赖。[目标机验收记录](Local_Acceptance_and_Deployment.md#boot-config)
 
 <a id="ref-5a"></a>
 
@@ -946,75 +853,23 @@ hermes model --help
 hermes model
 ```
 
-真实接入时使用交互式选择器设置主 provider、模型及认证。备用模型及授权切换纳入验收，部署时默认关闭。先核实当前版本的原生 fallback 机制；若该版本缺少相应接口，可通过管理员显式切换或经验证的 Hermes runtime adapter 完成。下面的 YAML 是 AI OS 自有配置。
-
-对每个选定模型执行小规模测试：中文需求理解、结构化任务计划、MCP 工具调用、长上下文、错误返回。使用无敏感数据的样例。记录 Hermes 版本、provider、模型 ID、认证类型和测试结果，不记录 token。备用模型必须单独验证。
+上述命令用于检查 Hermes 自身的配置。本系统的受管任务以控制器团队策略选择获准的规划模型及备用 profile。管理员用公开样例验证模型并核对实际 ID；备用 profile 也要单独验证。[本机主备配置](Local_Acceptance_and_Deployment.md#hermes-主模型)
 
 <a id="ref-5a-3"></a>
 
 #### 定义 AI OS 自有配置
 
-`config/master.yaml`（应用自有规范，不是 Hermes 原生格式）：
+部署使用控制器 JSON 配置和团队策略 JSON。字段由 [Config](../core/controller_config.py) 与 [Management](../core/team_policy.py) 校验。下表可用于查找需要调整的配置。
 
-```yaml
-master:
-  runtime: hermes
-  primary_profile: master_primary
-  fallback_profiles: []  # 管理员验证后填入 master_backup
-  fallback_enabled: false
-  max_fallback_attempts: 1
-  direct_execution: false
-  delegation_mode: strict
-  allow_native_delegation: false
-  require_verified_execution: true
-  allow_worker_delegation: true
-  allow_policy_override: false
-  plan_schema_version: 1
-  responsibilities:
-    - intent_understanding
-    - task_planning
-    - agent_selection
-    - exception_handling
-    - result_aggregation
-```
+| 配置位置 | 用途 |
+|---|---|
+| 控制器的 `projects`、`project_tools`、`capacity` | 静态项目的源码/测试绑定、GUI 资源和主机队列并发 |
+| 团队策略的 `agents` | 实例、引擎、角色、专用 HOME、是否启用与允许的模型 |
+| 团队策略的 `profiles`、`primary`、`approved_fallback` | 规划模型、认证方式、允许的数据级别与已授权的主备关系 |
+| 控制台的「项目 Worker」及「项目限额」 | 为所选项目保存实例、执行模型和资源预算 |
+| 控制台的「模型」 | 核对规划模型健康、验证 CLI 模型 ID、选择已获准的 profile、设置额度组日调用上限 |
 
-`config/models.yaml`：
-
-```yaml
-profiles:
-  master_primary:
-    provider: configurable
-    model: configurable
-    auth_mode: native_hermes
-    enabled: true
-    allowed_data_classes: [public, internal]
-  master_backup:
-    provider: configurable
-    model: configurable
-    auth_mode: native_hermes
-    enabled: false
-    allowed_data_classes: [public]
-```
-
-`config/workers.yaml`：
-
-```yaml
-workers:
-  codex:
-    runtime: cli
-    executable: codex
-    authentication: native
-    model_selection: native_default
-    max_concurrent: 2
-  claude:
-    runtime: cli
-    executable: claude
-    authentication: native
-    model_selection: native_default
-    max_concurrent: 2
-```
-
-全局并发仍受 system.yaml 限制，不因各 Worker 上限相加而扩大。`agents.yaml` 仅用于角色实例与 profile 引用，不重复维护可执行文件、认证、模型等配置。加载时校验占位符、模型允许列表及配置版本；未配置的 profile 不得投入生产。实际 Hermes 配置由其官方 CLI 或已验证接口维护，管理层读取脱敏状态并检查是否与期望 profile 一致。
+使用现有部署的本机 CLI 登录时，控制器按已配置的认证方式调用原生客户端。新 Worker 实例仍需在可信配置中登记。[示例团队策略](../config/team.example.json) · [成员可选的 Worker](User_Manual.md#workers)
 
 <a id="ref-5a-4"></a>
 
@@ -1022,7 +877,7 @@ workers:
 
 订阅模式支持 `claude_cli` 和 `codex_cli`。控制器按资料分类选择已授权的规划模型，并通过相同的网关白名单校验结构化决策。Claude CLI 提供模型用量回执。Codex CLI 通过标准输入输出的 app-server 建立临时线程，控制器核对 CLI 解析出的模型 ID、该轮的重路由通知、结束状态及用量。管理员可在控制台用公开探针验证并启用主模型和备用模型的新 ID。[配置说明](Local_Acceptance_and_Deployment.md#hermes-主模型)
 
-第 47 步的本地实现使用版本化 JSON 汇集上述配置。配置入口为 `config/team.example.json`，校验、额度和故障处理分别位于 `core/team_policy.py`、`core/agent_registry.py` 和 `core/model_manager.py`。Hermes 进程、Worker 与两个可信代理之间使用独立挂载和受限连接。运行及验收命令见[实施手册](Personal_AI_OS_Implementation_v1.4.md#local-team)。
+第 47 步的本地实现使用版本化 JSON 汇集上述配置。配置入口为 `config/team.example.json`，校验、额度和故障处理分别位于 `core/team_policy.py`、`core/agent_registry.py` 和 `core/model_manager.py`。项目模型权限以项目 ID 和工作区真实路径定位。`core/project_models.py` 定义规划配置名和任务资料等级的允许列表。主模型、重试和备用模型逐次应用项目限制及模型自己的数据分类约束。Worker 执行前也检查任务等级，固定修复按 `internal` 处理。Hermes 进程、Worker 与两个可信代理之间使用独立挂载和受限连接。运行及验收命令见[实施手册](Personal_AI_OS_Implementation_v1.4.md#local-team)。
 
 - Hermes 与 Worker 复用现有 Linux 用户，但运行时使用独立挂载视图、HOME/凭证目录和最小权限；不共享整个宿主 HOME。
 - Master API key/OAuth 凭证不传给 Worker，Worker 凭证不传给 Master，MongoDB 不存明文密钥。
@@ -1138,7 +993,7 @@ master_tools:
 
 #### 实现 Agent Registry
 
-`config/roles.yaml`（[定义角色（config/roles.yaml）](#ref-7-1)）定义角色 ID 与权限。`config/agents.yaml` 引用角色，将实例绑定到 `workers.yaml` 中的引擎。启动时检查所有引用并同步至 MongoDB `agents` 集合。本地实验由人分别调用两个 CLI。下例供自动流水线使用，启用 engineer 和 reviewer。
+注册表按部署的团队策略检查实例、角色和模型，运行健康记录存入 MongoDB。以下 YAML 为早期设计示例。部署使用的 JSON 见[团队策略](../config/team.example.json)和[角色定义](#ref-7-1)。
 
 ```yaml
 agents:
@@ -1279,52 +1134,22 @@ permissions:
 
 #### systemd 服务
 
-| Service | 职责 |
+| 用户单元 | 实际职责 |
 |---|---|
-| aios-orchestrator.service | 调度 |
-| aios-api.service | 控制 API |
-| aios-desktop.service | 虚拟桌面 |
-| aios-novnc.service | 远程桌面 |
-| aios-worker.service | CLI Worker |
-| hermes-gateway.service | Telegram |
-| aios-backup.timer | 定期备份 |
-| aios-health.timer | 健康检查 |
+| `aios.target` | 启动 API、调度、Worker 和两个定时器。已启用的可选服务按单元依赖加入 |
+| `aios-mongo.service` | 使用本项目专用数据库的部署启动私有 standalone |
+| `aios-api.service` | FastAPI 与构建后的控制台 |
+| `aios-orchestrator.service`、`aios-worker.service` | 调度恢复、领取并执行任务、处理待交付文档 |
+| `aios-telegram.service` | 私聊白名单、命令、任务回执和结果 |
+| `aios-desktop.service`、`aios-novnc.service` | 按部署配置启用的虚拟桌面与远程查看；控制台接管也可按需启动查看进程 |
+| `aios-health.timer`、`aios-backup.timer` | 触发健康检查和定时备份 |
 
-用户级 systemd 服务示例（先实现 `core.worker_service`；该服务必须通过受限 Adapter 启动 Worker，unit 本身不是沙箱）：
-
-```ini
-[Unit]
-Description=Personal AI OS Worker supervisor
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=%h/aios
-Environment=PATH=%h/.local/npm/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/aios/.venv/bin/python -m core.worker_service
-Restart=on-failure
-RestartSec=5
-KillMode=control-group
-NoNewPrivileges=true
-MemoryMax=8G
-CPUQuota=400%
-TasksMax=512
-
-[Install]
-WantedBy=default.target
-```
-
-保存至 `~/.config/systemd/user/aios-worker.service` 后：
+单元由 [tools/services.py](../tools/services.py) 按仓库和环境文件的绝对路径生成。Worker 单元的启动入口为 `tools.services run worker`；硬资源约束能否生效还取决于宿主 cgroup 的委派。部署命令见[常驻服务](Local_Acceptance_and_Deployment.md#启动常驻服务)。
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now aios-worker.service
-systemctl --user status aios-worker.service
+systemctl --user status aios-worker.service --no-pager
 journalctl --user -u aios-worker.service -n 100 --no-pager
-sudo loginctl enable-linger "$(id -un)"
 ```
-
-按实际 CLI 与发行版验证 hardening；不要直接把凭证写在 unit 中。管理员服务和数据库服务保持各自原有身份。
 
 <a id="ref-9-4"></a>
 
@@ -1350,7 +1175,7 @@ sudo loginctl enable-linger "$(id -un)"
 
 #### Emergency Stop
 
-独立于模型的 `/stopall` 或管理员控制命令：设置全局停止标记 → 禁止入队和新调度 → 终止任务 cgroup/VM 进程树 → 撤销桌面和工具租约 → 禁用外部操作 → 保存日志及状态 → 标记未完成任务为中断/取消 → 等待人工恢复。停止标记跨重启保留；恢复必须经过管理员明确授权。停止只能阻止后续动作，不会撤销已经发生的外部操作。
+管理员可在 Web、Telegram（`/stopall`）或可信主机触发全局急停。控制层持久化停止标记，停止调度，取消等待中的任务，为运行中的任务登记取消请求，并使待批准或已批准的动作失效。恢复前检查运行中的任务及外部动作，管理员明确恢复调度。停止标记跨重启保留。[急停实现](../core/emergency.py) · [操作步骤](User_Manual.md#operations)
 
 <a id="ref-9-6"></a>
 
@@ -1582,7 +1407,7 @@ x11vnc -storepasswd
   --password-file "$HOME/.vnc/passwd" --rfb-port 5910 --web-port 6080
 ```
 
-RFB 和 WebSocket 均绑定回环地址。MacBook 可用 `ssh -N -L 6080:127.0.0.1:6080 YOUR_USER@YOUR_LINUX_IP` 建立隧道，远端设备实测安排在第 52 步。
+RFB 和 WebSocket 均绑定回环地址。MacBook 可用 `ssh -N -L 6080:127.0.0.1:6080 YOUR_USER@YOUR_LINUX_IP` 建立隧道，此命令适用于配置为 6080 的桌面；实际转发目标使用该桌面的 `web_port`。[远程接管](User_Manual.md#desktop)
 
 <a id="ref-4-4"></a>
 
@@ -1651,7 +1476,9 @@ Do not use shell commands for desktop operations.
 
 <a id="ref-7-1"></a>
 
-#### 定义角色（config/roles.yaml）
+#### 定义角色
+
+下例展示角色职责的设计表达。实际角色枚举及指南在 [core/team_policy.py](../core/team_policy.py)，实例角色与模型清单在部署的团队策略中。
 
 ```yaml
 roles:
@@ -1687,9 +1514,9 @@ roles:
 | 模式 | 流程 | 验收 |
 |---|---|---|
 | Single | User → Master → Worker | 单任务正常返回 |
-| Pipeline | 修复模板使用 Engineer → Reviewer，完整开发模板加入设计和 QA | 依赖顺序正确，失败阻断下游 |
+| Pipeline | Architect → Engineer 或 Operator → Reviewer → QA，可按显式配置加入 PM | 依赖顺序正确，失败阻断下游 |
 | Parallel | Master → 多 Worker → Aggregate | 并行且隔离，结果汇总 |
-| Debate | Codex 与 Claude 独立分析 → 交叉质疑 → Master 仲裁 | 最多三轮，保留分歧 |
+| Debate | Researcher 与 Reviewer 独立分析、交叉质疑，由规划模型仲裁；实例由策略选择 | 最多三轮，保留分歧 |
 | Review & Repair | Engineer → Reviewer → 修复 → QA | 有限循环，未通过不得报告成功 |
 | Study | 研究 → 设计两个分工 → 并行执行 → 汇总报告 → 独立审核 → QA | 各阶段共用一个任务 ID。登记浏览器后可取证和复查。审核或 QA 要求修改时限轮返工 |
 
@@ -1710,8 +1537,10 @@ flowchart LR
 
 #### 共享项目记忆
 
+MongoDB 按主体和项目保存版本。可信 CLI 的 `export-context` 导出选定版本，命令回执给出实际目录。导出布局如下。
+
 ```text
-projects/PROJECT_ID/
+<成果根>/memory/<作用域摘要>/<版本>/
 ├── PROJECT.md
 ├── REQUIREMENTS.md
 ├── ARCHITECTURE.md
@@ -1773,7 +1602,7 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | 完整开发 | Pipeline |
 | 多来源研究 | Parallel |
 | 量化策略 / 数学分析 | Debate |
-| 安全审核 | Debate + Review |
+| 安全审核 | Debate，保留仲裁及审核交接 |
 | Bug 修复 | Review & Repair |
 | 网页操作 | Single + Browser Use |
 | 复杂业务操作 | Pipeline + Computer Use |
@@ -1788,29 +1617,44 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 #### FastAPI API
 
+请求使用个人或服务的 Bearer 令牌。按项目查询任务、事件和资源时传 `?project=项目ID`。创建任务使用 `project`、`request`、`task` 三个字段，`task` 按 `TeamRequest` 校验。带账号动作的写操作还可能需要 `request`；具体字段参考 [FastAPI 路由定义](../api/main.py) 和[完整提交示例](User_Manual.md#interfaces)。
+
 | Method | Endpoint | 功能 |
 |---|---|---|
-| POST | /projects | 创建项目 |
-| GET | /projects | 项目列表 |
+| POST | /projects | 超级用户创建项目 |
+| GET | /projects | 当前身份可选的项目列表。普通用户只列出已分配项目 |
+| GET | /projects/{id}/members | 超级用户查看已登记普通用户、Telegram ID 和分配状态 |
+| PUT | /projects/{id}/members/{principal} | 超级用户设置该用户的成员资格，请求体为 `{"assigned": true}` 或 `{"assigned": false}` |
 | GET | /projects/{id} | 项目详情 |
+| GET | /projects/{id}/skills | 当前项目已安装技能与全局技能列表 |
+| POST | /projects/{id}/skills/upload?kind=markdown 或 zip | 项目成员上传原始文件字节 |
+| POST | /projects/{id}/skills/github | 项目成员从公开 GitHub 安装，请求体为 `{"url":"…"}` |
+| DELETE | /projects/{id}/skills/{name} | 安装人或项目超级用户卸载 |
+| GET、PUT | /projects/{id}/model-policy | 超级用户读取或替换项目模型策略。写入两个字段 `profiles`、`data_classes`，每项传 `null` 继承、传列表限制、传空列表全部禁用。返回项目设置和已启用的部署主备配置 |
+| GET、PUT | /projects/{id}/workers | 读取或设置项目 Worker 与模型。写入 `workers: null` 继承，空对象暂停新分配 |
+| GET、PUT | /projects/{id}/limits | 查看或设置每日调用、每日事件与磁盘上限 |
+| GET、PUT | /projects/{id}/permissions | 读取和按版本修改项目网站、桌面应用权限；冲突时重新读取 |
 | POST | /tasks | 创建任务 |
 | GET | /tasks | 任务列表。未结束的任务全部列出；已结束的运行和规划前取消的请求各列出最近 250 条。每个任务只出现一次，取读取时较新的状态。某一类还有更早的记录时，响应头 `X-Tasks-Truncated` 给出该类和已列出的条数，如 `runs=250, requests=250`；列表完整时不带这个响应头 |
 | GET | /tasks/{id} | 状态。任务被请求取消后带 `cancel_requested: true`，直到任务停止；固定修复任务的 `status` 此时也是 `cancel_requested` |
 | GET | /tasks/{id}/result | 成果。证据未通过校验时返回 409 和 `code: result_unverified`，数据库不可用时返回 503 |
 | GET | /tasks/{id}/stages | 各阶段的进度、执行者和结论，不含 Worker 正文 |
-| POST | /tasks/{id}/cancel | 取消 |
+| POST | /tasks/{id}/{command} | `run`、`pause`、`resume`、`cancel`，由任务状态决定可用操作 |
 | GET | /agents | Agent 列表 |
 | GET | /sessions | 会话 |
 | GET | /desktops | 桌面 |
+| POST | /desktops/{key}/{command} | `takeover`、`release` 或 `screenshot` |
 | GET | /approvals | 审批列表 |
+| GET | /approvals/{ref}、/approvals/{ref}/attachments/{index} | 查看冻结快照及对应附件 |
 | POST | /approvals/{id}/approve | 批准 |
 | POST | /approvals/{id}/reject | 拒绝 |
-| GET | /events | 事件 |
+| GET | /events、/events/stream | 当前作用域的事件及 SSE 推送 |
+| POST | /admin/stop、/admin/resume | 人工管理员全局急停或恢复 |
 | GET | /health | 健康检查，并返回当前身份及其是否为管理员 |
 | GET | /models | 规划模型配置、当前选择及健康状态。管理员还可查看各额度组的每日调用上限和当日计数 |
 | GET | /usage | 分 Master/Worker 及 quota_group 的用量明细：最近 500 次规划模型调用和最近 500 个 Worker 阶段，从新到旧。模型验证和健康检查不属于任何任务，`selection_reason` 为 `health probe` |
-| GET | /usage/summary | 整个项目的规划模型调用次数、已上报 Token 合计、未上报次数和 Worker 阶段数。调用包含各任务的调用，以及由本项目预算支付的模型验证和健康检查。这类调用的记录带 `budget`（项目预算键）。早期记录没有这个字段：控制器每次启动后，在第一次用量请求时按扣费记录补上一次；没有扣费记录的，若记录自带 `principal_id` 和 `project_id` 则仍归入该身份的该项目，否则不归入任何项目 |
-| POST | /plans | 提交结构化计划（Master 服务身份） |
+| GET | /usage/summary | 当前主体在项目下的 Worker 阶段数，以及匹配到的规划模型调用次数、已上报 Token 合计和未上报次数。规划调用也包含归入该项目预算的模型验证和健康检查。这类调用的记录带 `budget`（项目预算键）。早期记录没有这个字段：控制器每次启动后，在第一次用量请求时按扣费记录补上一次；没有扣费记录的，若记录自带 `principal_id` 和 `project_id` 则仍归入该身份的该项目，否则不归入任何项目 |
+| POST | /plans | 规划服务身份提交已规划的任务，与 /tasks 使用同一请求模型 |
 | POST | /admin/models/{id}/select | 管理员选择已验证 profile（如支持） |
 | PUT | /admin/models/{id}/claude-model | 管理员验证并启用 Claude CLI 主模型 ID |
 | PUT | /admin/models/{id}/codex-model | 管理员验证并启用已授权 Codex CLI 规划模型的新 ID |
@@ -1828,63 +1672,36 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 #### Web Dashboard
 
-React + TypeScript + Vite + Tailwind CSS + SSE/WebSocket。
+控制台使用 React、TypeScript、Vite 和 Tailwind CSS。API 在同一来源提供生产构建；页面按需轮询，事件页使用 `/events/stream` 接收 SSE。noVNC 使用独立端口提供远程桌面。
 
-页面：Project Management、Agent Management、Task Timeline、Session Management、Desktop Viewer、Approval Queue、Event Logs、Usage & Cost。
+| 分区 | 页面 |
+|---|---|
+| 工作 | 任务、审批、桌面 |
+| 团队 | 智能体、项目技能、会话、用量 |
+| 发布 | 外部账号、草稿、发布记录 |
+| 项目设置（超级用户） | 项目成员、项目 Worker、项目权限、项目限额 |
+| 系统 | 模型、事件 |
 
-界面布局参考（纯示意）：
-
-```text
-+---------------------------------------------------------+
-| Personal AI OS         Health / CPU / RAM     STOP ALL  |
-+------------------------+--------------------------------+
-| Projects               | Current Project                |
-| - Market making        | Workflow: Pipeline             |
-| - Business research    | Tasks: 7 / 12                  |
-+------------------------+--------------------------------+
-| Agent     Engine       | Status       Task              |
-| Architect Claude      | Running      Design            |
-| Engineer  Codex       | Running      Implement API     |
-| QA        Claude      | Queued       Tests             |
-+------------------------+--------------------------------+
-| Approval Queue         | Desktop Viewer / Event Logs    |
-| Merge branch           | View / Pause / Take over      |
-| [Reject] [Approve]     |                                |
-+---------------------------------------------------------+
-```
-
-启用 Web Dashboard 时优先实现任务列表、实时状态、日志、取消、审批和紧急停止。暂停在安全检查点执行，不宣称任意进程可无损暂停恢复。
+任务详情显示角色、阶段、结果及可用操作。详情可查看已配置的 Drive 交付状态。暂停在安全检查点生效。[当前控制台导航](../dashboard/src/App.tsx) · [用户手册](User_Manual.md#access)
 
 <a id="ref-8-3"></a>
 
 #### Telegram 控制命令
 
-以下为自定义扩展，不是 Hermes 默认命令全集。
+完整的参数、使用顺序和身份限制见[Telegram 私聊命令表](User_Manual.md#telegram)，实现见 [Bot 命令分派](../tools/telegram_bot.py)。
 
-| 命令 | 功能 |
+| 用途 | 入口 |
 |---|---|
-| `/help`、`/start` | 在授权私聊中查看命令用法。首次使用即可查看，管理员另可看到项目权限与全局急停命令。 |
-| /new project_name | 创建项目 |
-| /projects | 项目列表 |
-| /use project_id | 切换项目 |
-| /mode single\|pipeline\|parallel\|debate\|review_repair\|study | 工作模式 |
-| /agent codex\|claude | 指定引擎 |
-| /agents | Agent 列表 |
-| /status | 系统状态 |
-| /tasks | 当前任务 |
-| /logs task_id | 脱敏日志 |
-| /sessions | 会话 |
-| /desktop | 桌面访问说明 |
-| `/approvals`、`/approval <引用>`、`/approve <引用>`、`/reject <引用>` | 查看并处理待审批事项。公开网站首访申请可由本任务的发起人或管理员处理；批准的 HTTPS 来源加入对应项目浏览器的白名单。 |
-| /permissions | 人工管理员查看当前项目的桌面应用、本地站点和 HTTPS 网站权限 |
-| `/permissions allow <资源> <值>`、`/permissions deny <资源> <值>` | 授予或收回一项权限，与 Web 共用项目配置、版本检查和会话锁 |
-| /screenshot | 授权桌面截图 |
-| /pause task_id | 安全节点暂停 |
-| /resume task_id | 恢复 |
-| /stop task_id | 停止 |
-| /stopall | 紧急停止 |
+| 帮助与选择项目 | `/start`、`/help`、`/projects`、`/use` |
+| 创建和分配（超级用户） | `/new`、`/members`、`/assign`、`/unassign` |
+| 技能 | `/skills`、`/skill_install`（文件说明或 GitHub URL）、`/skill_remove` |
+| 协作与资源 | `/task <等级> <说明>` 声明单次任务资料等级，默认 `internal`。用 `/mode <模式>` 设置本用户在当前项目的模式，`/mode auto` 恢复自动选择。`/agents`、`/agent <Worker ID> [角色]`、`/resource` |
+| 交办与跟进 | 普通私聊消息、`/fix`、`/status [任务ID]`、`/tasks`、`/logs`、`/result` |
+| 干预执行 | `/pause`、`/resume`、`/stop`，全局急停为 `/stopall`（超级用户） |
+| 会话和 GUI | `/sessions`、`/desktop`、`/screenshot`、`/permissions`（超级用户） |
+| 审批及账号 | `/approvals`、`/approval`、`/approve`、`/reject`、`/accounts`、`/account_status`、`/drafts`、`/publications` |
 
-生产 Telegram 发送路径必须通过 [强制委派与结果验证](#ref-5b) 的可信入口与完成验证；原生 Hermes 自动回复若无法拦截不得直接用于严格模式。高风险控制命令需由确定性 Gateway handler 验证真实 Telegram 用户 ID，不能仅由 LLM 解释执行。紧急停止必须独立于模型。
+网关校验发送人、私聊、项目和当前动作状态。普通成员可安装项目技能，可批准自己任务的首次网站申请。涉及具体动作的决定绑定已展示的快照。
 
 <a id="ref-8-4"></a>
 
@@ -1896,6 +1713,7 @@ skills/
 ├── project-management/SKILL.md
 ├── codex-worker/SKILL.md
 ├── claude-worker/SKILL.md
+├── gemini-worker/SKILL.md
 ├── computer-use/SKILL.md
 ├── browser-use/SKILL.md
 └── safety-policy/SKILL.md
@@ -1923,6 +1741,8 @@ Use orchestration tools to coordinate CLI-based agents.
 
 按当前 Hermes 版本要求安装 Skill 和配置发现机制。Master 只安装管理、规划和安全类 Skill；codex-worker、claude-worker、computer-use、browser-use 等执行 Skill 仅安装至相应 Worker，不得成为 Master 旁路。Skill 是行为指引，不是强制安全边界。
 
+项目成员可在 Web 或 Telegram 安装独立的 Worker 技能。控制器按项目标识和实际工作目录绑定技能库，将每个技能的说明交给本项目 Worker，并将完整包只读挂载至该回合的 `/opt/project-skills/<name>/`。工程修复和独立审核也按相同项目绑定加载。项目包保留独立名称，Hermes 规划器继续使用管理类全局技能。[安装与升级](Local_Acceptance_and_Deployment.md#项目技能)
+
 <a id="ref-8-5"></a>
 
 #### 审批流程
@@ -1943,9 +1763,9 @@ flowchart TD
 
 浏览器首次访问的申请由受租约约束的 Browser Use 网关记录，控制器冻结项目、浏览器、任务、申请人及 HTTPS 来源。来源按主机和端口区分，跨来源重定向和第三方资源也受白名单约束。Worker 需要新的来源时显式导航并申请。队列将原任务置为 `waiting_site`，等待期间释放执行名额。审批决定存入 `workflow_runs.queue.site`。Worker 服务将通过的来源写入项目权限后，重新调度原任务。相同项目浏览器内已经授权的来源可直接访问。拒绝会结束该任务。
 
-普通任务的审批存入 `approvals`。账号动作的审批和执行状态共同存入 `platform_actions` 的同一文档。`GET /approvals` 汇总两类待办，分别返回 `task:<approval_id>` 或 `platform:<action_id>`。Web 和 Telegram 的批准、拒绝命令按此标识找到唯一记录，核验用户后更新。账号发布的领取与恢复规则见 [X 账号授权与发布](#ref-8a-7)。
+普通任务的审批存入 `approvals`。账号动作的审批和执行状态共同存入 `platform_actions` 的同一文档。`GET /approvals` 同时汇总普通动作、发布动作和网站首访申请，对应 `task:<approval_id>`、`platform:<action_id>` 和 `site:<引用标识>`。Web 和 Telegram 的批准、拒绝命令按此标识找到唯一记录，核验用户后更新。账号发布的领取与恢复规则见 [X 账号授权与发布](#ref-8a-7)。
 
-验收：Telegram/Web 能提交任务、查看状态、审批、取消、紧急停止及接管桌面；模型不能自行批准或重放授权。
+用户可从 Telegram 或 Web 提交、查询和干预任务。Telegram 提供桌面接管说明及获准的截图；实际接管通过 Web/noVNC。
 
 <a id="ref-8a"></a>
 
@@ -2171,11 +1991,16 @@ personas:
 | GET /accounts | 脱敏账号列表 |
 | POST /accounts | 人工登记账号 |
 | POST /accounts/{id}/authorize | 人工启动授权 |
-| POST /accounts/{id}/revoke | 人工撤销 |
+| POST /accounts/{id}/finish-login 或 /revoke | 完成人工登录或撤销 |
+| GET /oauth/callback | 已登记账号 OAuth 的回调。Drive 使用自己的本机授权回调 |
 | GET /accounts/{id}/status | 登录及健康状态 |
 | GET /drafts | 草稿列表 |
-| POST /drafts/{id}/request-approval | 请求发布批准 |
-| GET /platform-actions/{id} | 执行结果/对账状态 |
+| POST /drafts | 登记草稿 |
+| POST /drafts/{id}/from-research 或 /from-review | 使用可核验的研究或审核阶段证据 |
+| POST /drafts/{id}/review 或 /request-approval | 人工复核或申请批准 |
+| GET /platform-actions/{id} | 发布动作及状态 |
+| POST /platform-actions/{id}/publish 或 /reconcile | 执行已批准的发布或人工对账 |
+| GET /publications | 查看发布记录 |
 
 Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`；复用 `/approve ID`、`/reject ID`。审批显示具体账号和完整拟发布内容；不通过 Telegram 收集密码或 token。Master 的 MCP 只提供脱敏账号查询和请求操作，不提供授权修改、直接发布或 approve。
 
@@ -2198,30 +2023,36 @@ Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`
 
 账号模块在控制器中实现。模拟网站和回环平台的验收记录、通用账号的真实环境复验条件见[本地验收与真实接入](Local_Acceptance_and_Deployment.md)。
 
+<a id="drive-delivery"></a>
+
+### 个人 Drive 的文档交付
+
+`tools.google_drive` 将项目名与实际工作目录绑定到应用创建的固定总目录下的项目子目录。授权使用个人账号 OAuth 和 `drive.file`。受理协作任务时冻结目的地，执行阶段冻结声明的文档并记录哈希。成功完成后，交付 Worker 从可信记录核对原件，先保存远端文件 ID 再上传；暂时性故障按同一 ID 重试。纯文字报告以运行 ID 命名保存为 Markdown。执行结果与 `google_drive` 的上传结果分别查询。固定修复走原回执入口。[正式连接](Local_Acceptance_and_Deployment.md#google-drive) · [交付状态及排查](User_Manual.md#delivery) · [交付实现](../workflows/drive_delivery.py)
+
 ## 完整架构
 
 ```mermaid
 flowchart TD
-  U[MacBook / Telegram / Web UI] --> H[Hermes Master Agent]
-  H <--> L[Independent Master LLM / primary and fallback]
-  H --> GATE[Authenticated orchestration MCP / strict delegation]
-  GATE --> O[LangGraph + CLI execution service / no LLM required]
-  C <--> CL[Codex native model and auth]
-  A <--> AL[Claude native model and auth]
-  G <--> GL[Other native model and auth]
-  O --> C[Codex CLI]
-  O --> A[Claude Code CLI]
-  O --> G[Gemini CLI]
-  C --> T[MCP Tool Gateway]
-  A --> T
-  G --> T
-  O --> M[MongoDB standalone / Project Memory / Git / Artifacts]
-  T --> AC[Account Manager / Policy / Credential Vault]
-  AC --> PH[Platform Handlers / official API]
-  AC --> B[Playwright Browser]
-  T --> D[Computer Use Desktop]
-  T --> S[Restricted Shell / API]
-  D --> V[XFCE / Xvfb / noVNC]
+  U[Telegram / Web / Bearer API] --> CTRL[身份与项目控制器]
+  CLI[可信主机 CLI] --> O[调度器 / LangGraph 工作流]
+  CTRL --> H[Hermes 规划 / 主备模型]
+  H --> GATE[受限规划 MCP]
+  GATE --> O
+  CTRL --> O
+  O --> W[原生 CLI Worker 实例]
+  SK[全局和项目技能] --> W
+  W --> B[Browser Use / Chromium]
+  W --> D[Computer Use / Xvfb XFCE]
+  U --> V[Web 控制台 / noVNC 接管]
+  V --> D
+  CTRL --> AP[人工审批 / 冻结快照]
+  AP --> PH[受管账号与发布]
+  O <--> DB[(MongoDB / 检查点及运行记录)]
+  O --> F[Git 工作副本和本地成果]
+  F --> DV[核验并上传最终文档]
+  DV --> GD[个人 Drive 项目目录]
+
+
 ```
 
 | 模块 | 选型 | 自行开发 |

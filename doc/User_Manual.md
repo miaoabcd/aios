@@ -1,0 +1,485 @@
+# Personal AI OS 用户手册
+
+这份手册面向用 Telegram 或 Web 控制台交办任务的成员、负责项目设置的超级用户，以及维护 Linux 主机的部署者。第一次使用可从下面的「完成第一项任务」开始。文中的 `PROJECT`、`RUN_ID`、`WORKER_ID` 和 `USER@HOST` 都需要替换为自己的值。界面里的任务 ID 对应下文的运行 ID。
+
+| 我想做什么 | 去哪里看 |
+|---|---|
+| 登录并看到自己的项目 | [身份与入口](#access) · [完成第一项任务](#first-task) |
+| 开项目、分配成员、找到文件 | [项目与 Git](#projects) |
+| 选角色、模型、协作方式或设置限额 | [任务与协作](#tasks) · [Worker、模型和限额](#workers) |
+| 安装项目专用技能 | [技能安装、更新与卸载](#skills) |
+| 让 Worker 操作网页、编辑桌面文档 | [Browser Use](#browser) · [Computer Use](#desktop) |
+| 审批新网站或具体动作、查任务卡在哪里 | [审批](#approvals) · [任务状态与证据](#results) |
+| 收取文档、上传 Google Drive | [成果交付](#delivery) |
+| 修复代码、管理账号或发布草稿 | [工程修复](#fix) · [外部账号与发布](#accounts) |
+| 找一条命令、接入 API、管理服务 | [Telegram 命令表](#telegram) · [API 与 CLI](#interfaces) · [部署与恢复](#operations) |
+| 查错误、交接给管理员 | [故障排查](#troubleshooting) |
+
+<a id="access"></a>
+
+## 1. 身份、登录和控制台导航
+
+| 身份 | 从哪里进入 | 能做什么 |
+|---|---|---|
+| 项目普通成员 | 已登记的 Telegram 私聊用户或自己的 Web 令牌 | 选择已分配项目，提交和跟踪自己的任务，处理有权查看的审批，安装项目技能 |
+| 超级用户 | 已登记为管理员的人工身份 | 创建项目，向已登记的普通用户分配或收回项目，在可管理项目配置 Worker、网站、桌面应用和限额，管理规划模型和全局急停 |
+| 部署者 | Linux 部署用户的可信终端 | 配置访问表和服务、安装宿主软件、登记 GUI 资源、发放桌面授权、连接 Drive、备份与恢复 |
+| 规划服务身份 | 配置的服务凭据与受限规划接口 | 提交计划。日常交办、审批、分配成员使用人工身份 |
+
+**Telegram 登录。** 部署者需先在私有访问表登记你的 Telegram 数字用户 ID，并配置对应的 Bot。打开和该 Bot 的一对一私聊，发送 `/start` 或 `/help`，再发 `/projects`。没有回复时先核对 Bot、私聊和白名单。能看到帮助但列表为空时，请超级用户分配项目。Bot 的用户名、自己的显示名称和可变的 Telegram 用户名都不能替代数字 ID。
+
+**Web 登录。** 在服务器本机访问 `http://127.0.0.1:8080/`。在另一台电脑上，先运行下面的命令，保持 SSH 连接，再在该电脑的浏览器打开同一地址。SSH 登录身份与控制台令牌单独配置。
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 USER@HOST
+```
+
+输入部署者为你登记的控制台令牌。页面把令牌保存在当前页面内存，刷新或重新打开页面需再次输入。如果希望手机和 Web 看到同一批任务，部署者应把你的 Web 令牌和 Telegram ID 映射到相同的 `principal`。不要给团队成员分发超级用户令牌。
+
+| 控制台分区 | 页面 | 常用操作 |
+|---|---|---|
+| 工作 | 任务、审批、桌面 | 提交和筛选任务，打开阶段与结果，处理审批，查看截图或接管 |
+| 团队 | 智能体、项目技能、会话、用量 | 查项目可用实例、安装技能、查看会话和模型调用记录 |
+| 发布 | 外部账号、草稿、发布记录 | 查看授权状态，准备和审核草稿，查询平台回执 |
+| 项目设置 | 项目成员、项目 Worker、模型与数据权限、项目权限、项目限额 | 超级用户在已选择的项目下进行配置 |
+| 系统 | 模型、事件 | 查看规划模型和事件。管理员可以修改模型配置，在控制台操作全局急停和恢复 |
+
+<a id="first-task"></a>
+
+## 2. 完成第一项任务
+
+这个例子只使用提示中的数字，可同时验证项目权限、Worker、执行记录和结果。先由超级用户分配一个有可用研究员的项目。
+
+1. 在 Telegram 发 `/projects`，复制实际项目名，发 `/use PROJECT`。再发 `/agents` 查看可用实例及角色。
+2. 发 `/mode single`，随后把下面整段话作为**一条普通私聊消息**发送。希望明确指定执行者时，可先发 `/agent WORKER_ID researcher`。
+3. 保存受理回复里的任务 ID。用 `/status RUN_ID` 查看这一个任务。只有 `/status` 时显示当前项目的总体状态。
+4. 完成后发 `/result RUN_ID`。核对结果是否给出 35 件和约 29.6%，以及实际运行记录。若暂时没有结果，按[状态表](#results)处理原任务。
+
+> 请整理这次库存盘点。周一有 27 件现货，周五有 35 件。列出周五库存，计算相对周一的增长率，保留一位小数，最后用一句话说明计算方法。
+
+**使用控制台完成相同工作。** 登录后先选项目，进入「工作 → 任务」，填写目标。需要固定模式或人员时展开「高级选项」，选择协作模式、角色，再选择或填写 Worker ID。点击提交或按 Ctrl/⌘ + Enter。打开任务详情核对分工、进度和成果。若已在 Telegram 提交且两个入口绑定同一主体，可直接在 Web 按任务 ID 查原任务。
+
+<a id="projects"></a>
+
+## 3. 建立项目、分配成员和找到文件
+
+**超级用户创建和交接。**
+
+1. 使用控制台的「创建项目」，或在 Telegram 发 `/new PROJECT`。项目名为 1–128 个字符，可用英文字母、数字、下划线、连字符，第二个字符起还可用点，例如 `weekly-reports`。保留创建回执中的项目 ID 和实际目录。
+2. Web 选择该项目，打开「项目设置 → 项目成员」，在对应用户一行点击「分配项目」。Telegram 可先发 `/members PROJECT`，再发 `/assign PROJECT USER_ID`。用户必须已由部署者登记。可以将同一项目分配给多人。
+3. 成员用自己的令牌或私聊执行 `/projects`、`/use PROJECT` 验证。想让项目具备桌面、浏览器或专用 Worker 时继续配置对应资源。新建工作区已有 Git 初始提交，尚需填入业务资料。成员列表为空时，先由部署者[登记普通用户](#operations)，再回来分配。
+4. 结束合作时点击「收回项目」或发 `/unassign PROJECT USER_ID`。原项目选择也会失效。收回访问权会保留项目文件、历史任务和已经安装的项目技能。
+
+成员共享项目技能和项目级设置。任务、运行日志、审批和账号等数据另按主体与项目限定范围。给两人分配同一项目后，两人都可以使用已安装的技能。甲的私聊任务不会因此自动列入乙的任务列表。网站首访审批有单独的管理员权限，超级用户可跨发起人、跨项目审阅此类申请。审批权本身不开放该项目的其他任务或工作区。
+
+**受管项目目录。** 默认在部署用户的 `~/work/agentWorks/`。发生名称占用时，目录名可能带 `@标识` 后缀。已登记的旧项目继续使用原路径。请先看创建回执，再在宿主上定位文件。
+
+```text
+~/work/agentWorks/<实际目录>/
+  workspace/                工作文件和项目 Git 仓库，初始分支 main
+    .git/
+  artifacts/                运行记录、阶段产物、交付文件
+    .project-skills/        通过控制台或 Telegram 安装的项目技能包
+  settings/permissions/     配置资源后生成的权限文件
+  browsers/                 配置项目浏览器后的默认数据目录
+  desktops/                 配置项目桌面后的默认数据目录
+```
+
+**版本控制的边界。** 新建仓库只覆盖 `workspace/`，不会自动生成项目级 `.gitignore`。若需要在里面保存本地环境文件，请先为这个项目写忽略规则，再暂存代码。下例在项目目录下只读检查。最后一条有匹配时显示来自哪个文件、哪一行，没有匹配时退出码为 1。
+
+```bash
+cd ~/work/agentWorks/weekly-reports/workspace
+git rev-parse --show-toplevel
+git status --short --untracked-files=all
+git check-ignore -v -- .env
+```
+
+平台源码仓库有自己的忽略规则，覆盖部署凭证、数据库、备份和本地产物。成员分配、项目 Worker、规划与资料策略、限额及 Drive 绑定等另存 MongoDB，凭证由部署环境或凭证库存放。项目 Git 记录业务文件版本，恢复完整项目还需数据库和文件备份。新项目的源码、原始测试、浏览器、桌面和 Drive 均按各自入口配置。
+
+### 哪些设置随项目生效
+
+| 范围 | 设置或资料 | 管理入口及生效方式 |
+|---|---|---|
+| 项目成员 | 哪些普通用户能选择项目 | 超级用户在「项目成员」或用 `/assign`、`/unassign` 管理 |
+| 项目共享 | 工作区、准入的源码和测试、产物目录、浏览器与桌面资源绑定 | 创建项目生成专属目录。部署者登记任务可使用的文件和资源 |
+| 项目共享 | Worker 池、逐实例执行模型、允许使用的主备规划配置、允许发送给模型的任务资料等级 | 超级用户在「项目 Worker」「模型与数据权限」设置。已有任务按受理时的 Worker 分工执行，后续规划调用和新 Worker 回合仍核对资料权限 |
+| 项目共享 | 浏览器允许的 HTTPS 来源、本地站点、桌面可启动的应用 | 「项目权限」按资源设置。普通用户可批准自己任务的首次网站申请，批准后同项目使用该浏览器的任务可复用 |
+| 项目共享 | 项目技能、每日调用数、每日事件数、磁盘限额 | 成员在「项目技能」安装，超级用户在「项目限额」配置限额 |
+| 项目交付 | Google Drive 交付绑定和目标子目录 | 部署者绑定项目目录，目录共享对象由目录所有人在 Google Drive 管理 |
+| 用户和项目 | Telegram 协作模式、项目记忆、外部账号授权、草稿与发布记录 | 同一成员切换项目后读取对应项目的设置与记录。账号可进一步限定可读角色，每次发布动作单独审批 |
+| 任务和会话 | 本次资料等级、角色分工、审批快照、会话及结果 | 由提交者在任务中声明，控制器按任务绑定执行，可见范围由主体与项目决定 |
+| 整个部署 | Telegram 身份白名单、Web 登录身份、可用 CLI 与规划配置、模型组总额度、调度容量、全局技能、急停与备份 | 部署者或超级用户在相应系统入口维护。多个项目使用同一模型账号时，其供应商额度仍然共享 |
+
+<a id="tasks"></a>
+
+## 4. 写任务、选择协作方式
+
+一个可验收的目标应说明可用输入、执行动作和最终成果。例如「仅用下方两份报价，按相同税率列出三项差异，交付含供应商、单价、税率三列的 CSV。缺失的数据留空」。需要浏览器时写明网址及要读取的字段。需要编辑文件时写明任务获准访问的文件、格式和保存后的检查方法。工程任务还应给出复现条件和原始测试。普通 Telegram 文本可以交办任务。Bot 对带 `/skill_install` 说明的文档有专门的技能上传入口。日常任务的输入资料应由部署者放入并登记在任务可访问的位置，或直接在任务描述中给出。
+
+| 模式 | 适用工作 | 如何验收 |
+|---|---|---|
+| `single` | 单个角色完成一次分析、小改动或 GUI 操作 | 核对指定角色的答复、补丁或 GUI 工具回执 |
+| `pipeline` | 架构、实现或操作、审核和 QA 依次交接，可指定 PM | 按先后顺序检查各阶段结论和最后的检验 |
+| `parallel` | 研究员和审核员分别分析同一问题 | 检查两路输出和汇总，关注仍有分歧的部分 |
+| `debate` | 需要双方交叉质疑并裁决，例如比较两种统计口径 | 查看每轮意见、裁决及尚未消除的分歧 |
+| `review_repair` | 工程师实现、审核员或 QA 提出修改意见，在轮数内返工 | 查看补丁、反馈、测试和最终结论 |
+| `study` | 从研究、设计和两项分工，到报告、审核及 QA 的综合交付 | 核对两路输入、最终报告和独立验收。项目具备资源时也可加入浏览器取证 |
+
+控制台默认可以让系统按任务选择模式。Telegram 的 `/mode` 接受表中六个英文值。每个 Telegram 私聊用户在每个项目单独保存模式。切回该项目会恢复上次设置，`/mode auto` 清除此项目的手动选择。升级后，旧偏好只归到当时选择的项目。任务 JSON 可省略 `mode` 交由规划，`rounds` 取 1–3，默认 2，在支持轮次的工作流中生效。角色包括 `pm`、`architect`、`engineer`、`reviewer`、`qa`、`researcher`、`operator`。选择角色时须符合所选工作流。单人 GUI 任务需要操作员和相应资源。
+
+**给任务选人的顺序。** 先确定工作流需要哪些角色，再从该项目的实例池中选人。希望只让某一个研究员完成时，用 `single` 并指定 `researcher`。希望某个实例参与多角色流程时，指定它负责的角色，其余岗位由控制器分配。项目设有四个实例并不表示四个任务同时占用主机，队列并发与分工数量分别配置。
+
+**两种常用写法。**
+
+- 采购调研可选 `study`，给出两个候选供应商、公开来源、评估口径和交付格式。要求报告分别列出已证实信息、缺失信息和建议。需要浏览时选择项目浏览器，等待首访审批。
+- 单次网页核对可选 `single`，指定 `operator` 和项目浏览器，要求「读取指定页面标题和某个字段，返回实际看到的两项值」。结果中的页面快照或工具回执可用于复查。
+
+<a id="workers"></a>
+
+## 5. 配置 Worker、规划模型和项目限额
+
+**实例、角色、模型分开选择。** Hermes 负责规划与委派。规划模型接收任务目标并决定如何组织工作，Worker 使用本机的原生 CLI 执行具体阶段。同一 CLI 可以登记多个实例，例如两个 Codex 和两个 Claude 分任实现、研究、审核和 QA。实例 ID、支持角色及可用状态以「团队 → 智能体」或 `/agents` 为准。Gemini 是可配置的引擎，已有 Codex 和 Claude 的项目无需为此安装 Gemini。
+
+1. 部署者先在宿主安装、登录要使用的原生 CLI，在部署策略中登记实例及各自的持久 HOME，启用并验证角色。日常成员选择已配置的 Worker 即可。GUI 操作员还需通过对应资源的能力验证。
+2. 超级用户选项目，进入「项目设置 → 项目 Worker」。可以继承部署允许的实例，也可显式只开放部分实例，逐实例选择模型或使用 CLI 默认模型。显式空名单会使新任务没有可选实例。
+3. 成员可在一次任务的高级选项中指定角色及 Worker，或在 Telegram 发 `/agent WORKER_ID reviewer`。例如实例 ID 为 `claude-2` 时就填该 ID。控制器仍会校验角色、模型策略和健康状态。多角色精确分配见[API 示例](#interfaces)。
+4. 超级用户在「系统 → 模型」查看主备规划配置与健康状态。界面按已配置的 profile 提供选择、验证 CLI 模型或设置模型组日调用上限。备用模型需满足任务的数据级别和授权策略。配置 Worker 的执行模型请回到项目 Worker 页。
+5. 到「团队 → 用量」查看规划调用、Worker 阶段和已上报的 token。部分运行没有 token 数据。任务与阶段按当前主体和项目查询，由项目预算支付的规划模型探测也可出现在用量中。供应商的实际收费以账号账单为准。
+
+**限制项目可使用的规划模型和资料。** 超级用户选中目标项目，打开「项目设置 → 模型与数据权限」。两项独立设置默认都继承部署策略。
+
+1. 在「允许的规划模型」取消「继承部署策略」，勾选这个项目可用的主模型和备用模型。只勾主模型时，主模型不可用会让需要规划的任务进入 `waiting_master`。只勾备用时，调度器可直接使用它。两者都勾选时沿用部署的选择顺序。项目绑定的是规划配置名，管理员在部署中更换其实际模型 ID 后，项目使用更新后的配置。
+2. 在「允许发送给规划模型和 Worker 的资料」取消继承，选择公开 `public`、内部 `internal`、受限 `restricted` 中允许的等级，点击「保存权限」。各等级独立勾选。部署对具体模型和 Worker 的限制仍同时生效。任意一组显式清空都会禁用该组所有选项。例如，清空资料等级会阻止新的模型任务。
+3. 提交者按任务将使用的全部资料选择等级，包括工作文件、可能读入的项目上下文和技能。Web 任务「高级选项 → 资料等级」与 Telegram 的 `/task public 请汇总以下公开报价` 都只设置这一次任务。API 在 `task.data_class` 传同一英文值。普通文本和省略该字段的任务默认 `internal`，固定 `/fix` 始终使用 `internal`。系统执行提交者声明的等级，内容分类和脱敏需由提交方完成。
+4. 变更在下一次规划调用（含重试与切换）或下一次 Worker 回合启动时检查。新提交的任务等级不符时会直接提示。已入队任务在等待下一次调用时可进入 `waiting_policy`。管理员核对项目策略后，成员可在原任务点「恢复」或发 `/resume RUN_ID`。正在执行的原生 CLI 回合会继续到本回合结束，已发出的资料无法撤回。
+
+只允许公开资料的项目也能使用浏览器。部署者验证操作员时要使用只含公开资料的浏览器会话或桌面，在可信终端的 `tools.team … probe` 命令中加 `--data-class public`。GUI 探测默认按 `internal` 处理。
+
+自动化管理时，用超级用户令牌读取 `GET /projects/{project}/model-policy`，从返回的 `available` 查看部署配置名和实际模型。用 `PUT` 发往同一路径，完整提交 `profiles` 和 `data_classes`。例如，`{"profiles":null,"data_classes":["public"]}` 表示沿用部署的规划配置，只允许公开任务。将两个字段都设为 `null` 可恢复继承。
+
+**核对规划模型。** 在本机部署记录中，主规划模型使用 Claude CLI 的 `claude-opus-5-5`，获准备用模型使用 Codex CLI 的 `gpt-6.2-sol`，两者允许 `public` 和 `internal`。查看「系统 → 模型」确认部署当前实际启用的 profile。更换模型 ID 后用「验证并启用」让控制器用公开样例验证。成功后保留实际模型的回执。这个操作不替项目成员更换 Worker 的执行模型。[本机配置与验证](Local_Acceptance_and_Deployment.md#hermes-主模型)
+
+**项目预算。** 超级用户在「项目设置 → 项目限额」设置每日调用数、每日事件数、磁盘字节数。三项默认不限，数据库/API 用 `null` 表示不限。每日额度按 UTC 日统计，日上限设为 0 会阻止对应消耗。磁盘上限需为正，部署者须准备符合要求的项目专用限容文件系统。等待额度时先看是哪一种额度或资源，再决定是否调高或等下一 UTC 日。模型组的跨项目上限、单机并发、原生服务账号的额度仍分别生效。
+
+<a id="skills"></a>
+
+## 6. 安装、更新和卸载项目技能
+
+全局技能随平台版本维护，按规划器或 Worker 的职责使用。项目技能适合团队自己的模板、术语、审稿规则或工作说明。普通成员和超级用户都可以在有权访问的项目里安装。安装完成后同项目后续 Worker 回合可读，其他项目单独管理。
+
+**制作一个可直接上传的文件。** 将以下内容保存为 UTF-8 的 `SKILL.md`。名称使用 1–64 个小写英文字母、数字或分隔用的单连字符，描述为 1–1024 个字符。文件头之后要有正文。
+
+```markdown
+---
+name: weekly-report
+description: 用项目统一的库存周报格式整理本周变化。
+---
+
+收到库存周报任务时，依次写出期初、期末、净变化。
+百分比保留一位小数。如果输入没有期初库存，标明无法计算增长率。
+每个数字注明来自用户提供的哪一项输入。
+```
+
+| 安装渠道 | 操作 | 成功后怎么核对 |
+|---|---|---|
+| Web 上传 | 选项目，打开「团队 → 项目技能」，上传单个 Markdown 或 ZIP | 在「项目已安装」核对名称、来源和安装人 |
+| Web 从 GitHub 安装 | 在同一页粘贴公开仓库、技能目录或 `SKILL.md` 的 HTTPS 链接 | 检查记录的来源和解析后的提交版本 |
+| Telegram 上传 | 在私聊选择项目，把文件作为**文档**发送，在该文件的说明中只填 `/skill_install` | 在安装回执之后发 `/skills` |
+| Telegram 从 GitHub 安装 | 发 `/skill_install https://github.com/OWNER/REPO/tree/REF/path/to/skill`，替换实际地址 | 收到带项目名和技能名的回执，再发 `/skills` |
+
+若仓库根目录直接有 `SKILL.md`，可用仓库主页地址。仓库含多个技能时使用具体目录或指向 `SKILL.md` 的 `blob` 链接。安装器按公开可读的内容解析并固定到安装时的提交。私有材料可由成员上传本地包。ZIP 可在包根或唯一外层目录放 `SKILL.md`，模板等辅助文件放在同一技能目录的子路径。使用普通文件、常规 ZIP 存储或 Deflate 压缩。
+
+**限制与更新。** 每份指南最多 64 KiB，每个包最多 256 个文件、解包后最多 8 MiB，上传体最多 8 MiB。每个项目已安装内容累计最多 32 MiB，指南累计最多 256 KiB。全局技能名受保护。重复安装同名且内容一致的包会复用原记录。同名内容变更时，由原安装人或超级用户先卸载旧版，再安装新版。卸载入口在项目技能页面，也可发 `/skill_remove weekly-report`。
+
+**验证是否生效。** 用新任务要求 Worker「按 weekly-report 的库存周报格式处理这组数字」，比较成品与模板。Worker 回合启动时读取指南和只读包，资源位于 `/opt/project-skills/<技能名>/`。已启动回合使用自己的副本。技能中的指令不能替项目授予网站、桌面、账号或平台发布权限。
+
+<a id="browser"></a>
+
+## 7. Browser Use：让智能体在 Linux 上操作网站
+
+项目浏览器是由 Playwright MCP 驱动的 Chromium。它能导航、读取页面快照、点击、填写表单、按键、选择选项、等待页面和截图。每个项目浏览器使用登记的资源及访问策略。看到某网页能在自己的电脑打开，不代表项目浏览器已有访问权限。
+
+1. 打开项目，在 Telegram 发 `/resource`，查找 `browser:…`。没有浏览器时请部署者登记资源，并确认有通过该资源验证的操作员。
+2. 发 `/resource browser:实际名称`、`/mode single`，按需选 `/agent WORKER_ID operator`。也可在 Web 的任务高级选项中选择该资源。
+3. 提交「打开 https://example.org/，读取页面标题和首段，按实际看到的内容返回」。Worker 根据任务决定是否需要访问。第一次导航到未授权的公开 HTTPS 来源时，任务可能变成 `waiting_site`，并释放执行名额。
+4. 在 Web「审批」打开申请，或在私聊发 `/approval site:实际引用`。核对项目、资源、原任务、申请人和 HTTPS 来源，再用同一引用批准或拒绝。普通成员可批准自己任务的申请，超级用户也可处理。批准后系统继续原任务。
+5. 在结果中核对读到的值及工具回执。该项目的同一浏览器以后访问相同来源可复用白名单。管理员要撤销时到「项目设置 → 项目权限」或先发 `/permissions`，再发 `/permissions deny browser:实际名称 https://example.org`。
+
+管理员也可预先授权。进入「项目设置 → 项目权限」，在对应浏览器的「允许访问的 HTTPS 网站」每行填写一个来源，如 `https://example.org`，保存后重新查看。配置中登记了本地站点时可单独勾选。来源应只包含协议、主机和可选端口，任务里可以使用完整页面路径。同一来源不同路径共用授权。跳转至另一子域、身份提供方或依赖其他来源时，原授权不会自动涵盖它们。需要登录、MFA、订阅或受站点自身限制时，先明确任务能访问哪些公开资料。公开网页授权没有赋予外部账号身份，也不会自动批准发布。
+
+<a id="desktop"></a>
+
+## 8. Computer Use：操作 Linux 桌面、编辑文档与人工接管
+
+Computer Use 在 Xvfb/XFCE 虚拟桌面执行截图、鼠标和键盘操作。智能体可以像人在 Windows 或 macOS 上一样操作窗口、菜单和文件对话框，实际运行的是部署主机上的 Linux 应用。平台的应用权限标识目前有 `editor` 和 `writer`，默认许可集合为 `editor`。要处理 Word/ODT 文档，部署者先安装 LibreOffice Writer，超级用户再为相应桌面开放 `writer`。其他软件的系统安装与加入受管应用清单是两个步骤。
+
+**让 Worker 编辑一份文档。**
+
+1. 部署者登记并启动虚拟桌面，准备可供交付的文档或任务输出位置，给桌面发放有期限和动作次数的 grant，并验证视觉操作员。若用 Writer，先在「项目设置 → 项目权限」为目标桌面选中 Writer 并保存，部署者检查宿主已安装相应程序。成员可用 `/resource` 查看可选的 `desktop:编号`。
+2. 在任务高级选项选该桌面、`single` 和 `operator`，或在 Telegram 选择对应资源和模式。描述文档在桌面中的位置、要修改的正文、最终文件名和格式。
+3. 例如「用 Writer 新建一页库存盘点说明，在末行写入『已复核』。按 Word 格式保存为 盘点说明.docx，并把该文件作为最终交付」。如果任务只要求查看和编辑已有文件，也请写明是否覆盖原件。
+4. 运行中可用 `/screenshot desktop:编号` 或「工作 → 桌面 → 查看截图」。截图也会检查有效 grant。结束时核对实际保存的文件或交付回执，截图只能证明当时画面。
+
+**人工接管。** 在远程电脑上，除 8080 外，还需转发该桌面配置的 noVNC `web_port`。下例使用 `6157`，请按实际值替换。在已有 8080 隧道时只需另外开这个转发。
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6157:127.0.0.1:6157 USER@HOST
+```
+
+在「工作 → 桌面」选择对应桌面，点「接管桌面」，允许控制台打开新窗口，在 noVNC 中输入部署者配置的查看密码。接管会撤销旧 Worker grant，期间由人操作。处理完对话框或保存文件后，回控制台点「结束接管」。关闭浏览器页签不能替代结束接管。部署者需要给 Worker 发新的 grant 才能继续自动操作。部署者需使用桌面绑定指定的根目录、显示器号和 grant 文件，并限制授权时长和动作数。本机发放示例见[桌面授权命令](Local_Acceptance_and_Deployment.md#desktop-grant)。
+
+**桌面上的 Web Browser 图标。** 这个入口依赖桌面启动时提供的项目浏览器配置。桌面启动的浏览器有单独的临时会话，日常 Browser Use 任务直接选择 `browser:…`。如果 Writer 可用而浏览器图标打不开，分别核对桌面的浏览器启动参数、项目允许的站点和真正分配给任务的资源。
+
+<a id="approvals"></a>
+
+## 9. 看懂并处理审批
+
+| 引用前缀 | 在批准什么 | 批准前核对 |
+|---|---|---|
+| `site:` | 一个项目浏览器以后可复用的 HTTPS 来源 | 项目、浏览器、主机、申请人、触发任务。决定会影响这个项目浏览器后续访问 |
+| `task:` | 普通工作流中一个具体动作的冻结快照 | 项目、动作、版本、目标、正文及附件（如有），以及有效期限 |
+| `platform:` | 外部账号的一项发布动作 | 实际平台账号和外部身份、草稿版本、完整正文、附件、到期时间 |
+
+Web 进入「审批」，选择一条记录并查看快照。有附件时查看冻结版本，再选择批准或拒绝。Telegram 发 `/approvals` 或 `/approval 引用`，等 Bot 成功发出待审内容后再发 `/approve 引用` 或 `/reject 引用`。复制完整引用和前缀。同一操作若已经被别人处理、已过期、正文或附件变更，应重新读取当前记录。需要再次授权时只批准新快照。
+
+管理员在审批队列中可能看到其他项目或其他发起人的网站申请。普通用户只处理自己有权查看的记录。允许访问网站、授权某个外部账号、批准具体发布分别生效。Telegram 的 `/permissions allow` 和 `deny` 是管理员直接编辑项目配置的入口，普通用户申请首访走上面的 `site:` 流程。
+
+<a id="results"></a>
+
+## 10. 跟踪进度、处理阻塞和核验结果
+
+「任务」支持按内容或 ID 搜索，也可选择「全部」「进行中」「待处理」「已结束」。打开详情查看目标、角色分工、各阶段状态、反馈和成果。Telegram 用 `/tasks` 列表、`/logs RUN_ID` 读事件、`/result RUN_ID` 取结果。「系统 → 事件」用于查看当前作用域的事件，「团队 → 会话」用于定位角色、Worker 和运行之间的关系。
+
+| 常见状态 | 含义 | 该怎么做 |
+|---|---|---|
+| `received`、`accepted`、`queued` | 收到请求、已受理或等待执行名额 | 保存 ID，检查队列、项目和选定资源 |
+| `running` | 正在执行阶段 | 查看执行进度或日志，避免重新提交同一工作 |
+| `waiting_site` | 等待允许访问新来源 | 处理对应 `site:` 申请。拒绝可能以 `site_access_rejected` 结束 |
+| `waiting_master` | 规划工作缺少可用或获准的模型 | 管理员检查主备健康、数据分类和额度。条件恢复后操作原任务 |
+| `waiting_worker`、`worker_unavailable` | 没有符合角色、模型、项目名单或工具要求的实例 | 到「智能体」核对实例、角色、GUI 探测和授权，有可用实例后恢复 |
+| `waiting_policy` | 已受理任务的资料等级被项目策略拦截 | 管理员核对「模型与数据权限」，条件恢复后用原任务 ID 恢复 |
+| `waiting_budget` | 已达到额度或项目资源限制 | 管理员查看限额与用量。额度恢复后继续 |
+| `pause_requested`、`paused` | 已请求暂停或已在安全检查点暂停 | 等到已暂停再操作。准备好后点「恢复」或发 `/resume RUN_ID` |
+| `cancel_requested`、`cancelled` | 正在取消或已经取消 | 等到结束，查看已保存的证据。已取消任务重新执行需新请求 |
+| `needs_reconciliation`、`closing` | 某次启动或外部效果不能确认，或正在关闭记录 | 保留运行 ID，由部署者核对执行日志、文件或平台回执。控制台不提供强行恢复 |
+| `completed`、`changes_required` | 协作流程完成，或审核/QA 仍要求修改 | 查看成果、阶段意见和测试记录，带上具体反馈安排后续工作 |
+| `review_received`、`baseline_failed_to_reproduce`、`tests_failed`、`verifier_error` 等 | 固定修复流程的审核、基线、复测或验证状态 | 查看实际原始测试与验证器日志，见[工程修复](#fix) |
+
+详情页根据状态提供「重新规划」「立即运行」「暂停」「恢复」或取消操作。暂停在安全检查点生效。API 对结果重新检查证据，`result_unverified` 表示证据未通过校验。保留运行 ID 和本地成果，交部署者定位缺失或变化的文件。近期列表有上限，知道旧任务 ID 时可以直接查原任务。
+
+**判断交付是否完成。** 一次采购调研应核对来源、差异和最终建议。工程任务应核对原始测试、补丁和独立审核。桌面任务应核对保存后的原件或截图。带云交付的任务要再检查 Drive 状态。保留项目、任务 ID、阶段/Worker、所见状态和期望值，便于交接。
+
+<a id="delivery"></a>
+
+## 11. 收取最终文档和配置个人 Google Drive
+
+**日常交付。** 用 Web 任务详情或 Telegram 的 `/result RUN_ID` 读取经校验的成果。Bot 可以用 `result.json` 附件发送执行结果。外部网盘的文档原件另由 Drive 交付流程处理。请在任务中明确写「交付 PDF」「交付名为 inventory.csv 的表格」或「交付纯文字报告」，并说明成品应含哪些字段或章节。任务草稿、日志、截图和整个工作区不会因为启用网盘而全部同步。
+
+**启用一个项目。** 部署者在宿主机上操作，Google 账号所有人只需在授权时使用浏览器。应用通过 Google Drive API 的 `drive.file` 权限写入其创建的固定总目录，默认名为「AIOS 交付」，每个项目有自己的子目录。系统保存目录 ID，后续上传无需用户逐次选目录，也无需 Picker API。
+
+1. 部署者准备个人 Google Drive 的 OAuth Desktop app 客户端 JSON，在项目的私有目录保存并设为仅部署用户可读写。远程授权需将回环回调端口（默认 8765）通过 SSH 转发到部署机。
+2. 在服务器仓库根目录执行下面的命令。首次连接会输出授权地址。账号所有人打开该地址，同意授权，直到服务器终端显示项目子目录链接。第一步的客户端文件和凭证库的密钥须由部署者保管。
+
+   ```bash
+   set -a
+   . secrets/local/services.env
+   set +a
+   .venv/bin/python -m tools.google_drive --project PROJECT connect --client-file secrets/local/drive-desktop.json
+   .venv/bin/python -m tools.google_drive --project PROJECT status
+   ```
+
+3. 在已绑定项目里**新交办**一份两三句话的文字报告。成功完成后，Web 任务详情的「Google Drive 交付」或 Telegram 的 `/status RUN_ID` 显示 `uploaded` 和链接。打开并核对「AIOS 交付 / 项目名 / 运行ID.md」的内容。若交付的是 CSV、Word、PDF 等文件，核对原文件名及实际可打开的内容。
+4. 每个需要交付的项目分别连接。同名项目可在子命令前加 `--workspace /绝对路径/workspace` 明确绑定。停用时执行 `.venv/bin/python -m tools.google_drive --project PROJECT disconnect`，Drive 中已有的文件和目录会保留。连接步骤、远程转发和复验示例见[部署手册](Local_Acceptance_and_Deployment.md#google-drive)。
+
+| Drive 状态 | 解释和处理 |
+|---|---|
+| `pending` | 工作流已登记待交付，等待后台 Worker 处理 |
+| `uploaded` | 已上传并取得文件记录，可通过回执链接核对 |
+| `no_documents` | 该次成功执行声明没有最终文档。如业务需要文件，新任务中应明确指定 |
+| `retry` | 暂时性上传失败，后台复用已有文件 ID 重试。先查上传进度 |
+| `needs_authorization` | 凭证需要更新，请账号所有人使用原 Google 账号重新连接 |
+| `blocked` | 材料缺失、证据不符或发生不可自动重试的错误，交部署者核对本地原件和原因 |
+| `disconnected` | 原绑定已断开或不适用于这次交付，查项目绑定与任务受理时间 |
+
+Drive 适用于**绑定后受理且成功完成的协作任务**。`/fix` 使用独立的修复回执。已结束的历史任务不会在启用绑定后自动补传。纯文字报告的本地副本在该次运行的 `deliverables/final/`，文件原件在 `deliverables/<阶段>/`。上传前会核对交付声明与阶段哈希。
+
+<a id="fix"></a>
+
+## 12. 工程修复：复现问题、检查补丁和原始测试
+
+一般工程任务可以用 `review_repair` 或 `study`。Telegram 还提供一条固定的 `/fix` 路径，专门处理在原始测试中可复现的问题。它要求私聊主体为 `telegram-<数字用户ID>`，项目登记了可提交给 Worker 的源码和原始测试，且固定流程所需的工程与审核 Worker 可用。空白项目应先由部署者配置相应文件和测试。
+
+1. 发 `/use PROJECT`，核对项目后发送例如 `/fix 修复库存差值函数把减法写成加法的问题，保持已有测试不变`。保存受理回复的 ID。
+2. 系统在独立工作副本检查基线。若原始测试已通过，会以 `baseline_failed_to_reproduce` 结束。这时请补充正确复现条件，确认原始测试确实覆盖问题。
+3. 实现后，控制器检查补丁及原始测试结果，通过后交给独立审核。可能看到 `implementation_failed`、`tests_failed`、`verification_failed`、`verifier_error` 或 `review_failed`，各自代表实现、复测、校验或审核中的不同环节。
+4. 收到 `review_received` 或结果附件后，核对补丁、修改范围、前后测试及审核意见。代码是否合入业务仓库由维护者决定。无最终回执时先查原任务，避免同一问题生成重复作业。
+
+<a id="accounts"></a>
+
+## 13. 外部账号、草稿、审批和发布
+
+仅阅读公开网站可直接使用 Browser Use。需要代表一个特定外部账号读取资料或发帖时，使用受管账号。可登记通用 API（`generic_api`）、通用网站（`generic_website`）及可选的 X（`x`）。是否能完成真实操作取决于具体适配器、平台权限和部署配置。
+
+1. 超级用户在「发布 → 外部账号」登记账号、固定来源、期望外部身份、角色权限和 Persona。部署者通过可信入口录入凭证或配置 OAuth。不要把密码、验证码、Cookie 或刷新令牌填入任务或私聊。
+2. 从账号页发起授权。网站账号在专用登录界面由账号所有人完成登录或 MFA，再完成身份核验。账号状态由 `WAITING_AUTH` 进入 `ACTIVE` 后方可进行获准操作。撤销后显示 `REVOKED`。
+3. 指定读取账号时，在任务 JSON 中选择角色，例如 `"account_reads":{"researcher":["supplier-feed"]}`。账号 ID 和角色权限须已登记。账号持有的凭证由适配器使用。
+4. 在「发布 → 草稿」检查目标账号、来源、正文和附件，可使用已核验的研究阶段作为草稿依据，并进行人工或有证据的审核。内容或附件修改后核对新版本，再申请发布审批。
+5. 在「审批」核对 `platform:` 快照后决定是否批准。获批的动作由发布入口执行。到「发布记录」核对外部账号、操作和平台回执。Telegram 的 `/drafts` 和 `/publications` 分别查看草稿及发布结果。
+6. 如果平台提交后结果不明（`UNKNOWN`），由管理员先去平台查该账号的实际记录。有匹配记录时用其真实发布 ID 对账，确认平台未收到才登记缺失。未经核对不要再发一次。具体可信终端命令见[账号与发布](Local_Acceptance_and_Deployment.md#管理账号与发布)。
+
+<a id="telegram"></a>
+
+## 14. Telegram 私聊命令速查
+
+尖括号中的部分替换为实际值，方括号表示可选。先发 `/help` 可以看到适合当前身份的提示。除特别注明外，命令在当前项目下生效。
+
+| 命令 | 作用与注意事项 |
+|---|---|
+| `/start`、`/help` | 查看帮助，检查 Bot 是否识别当前身份 |
+| `/projects`、`/use <项目>` | 列出可选项目并切换。切换会清除已选 Worker、角色、资源和权限快照，恢复你在目标项目的协作模式 |
+| `/new <名称>` | 超级用户创建项目，返回项目 ID 和实际目录。用 `/use` 明确选择 |
+| `/members <项目>`、`/assign <项目> <用户>`、`/unassign <项目> <用户>` | 超级用户查看、分配或收回。用户可填已登记主体或其白名单 Telegram 数字 ID |
+| `/skills` | 分别列出全局技能、当前项目安装的技能 |
+| `/skill_install <GitHub 地址>`、`/skill_install`（文件说明） | 分别从公开 GitHub 或同一条消息的 Markdown/ZIP 文档安装 |
+| `/skill_remove <名称>` | 安装人或超级用户卸载当前项目的技能 |
+| `/agents`、`/agent <Worker ID> [角色]` | 查实例与能力，为后续任务指定实例和可选角色 |
+| `/mode <模式>` | 设置当前用户在此项目的协作方式，`/mode auto` 恢复自动选择。可选值见[协作表](#tasks) |
+| `/resource`、`/resource <资源>`、`/resource auto` | 列出项目资源、指定浏览器或桌面、恢复按任务选择资源 |
+| `/task <public\|internal\|restricted> <说明>` | 声明本次任务的资料等级，随后发送的普通消息仍使用 `internal` |
+| 普通文本、`/fix <说明>` | 分别交办普通任务和已配置的固定修复任务。简短会话也可能得到直接回复 |
+| `/status`、`/tasks`、`/status <任务ID>` | 查项目状态、任务列表及单个运行状态 |
+| `/logs <任务ID>`、`/result <任务ID>` | 查事件记录和经验证的结果 |
+| `/pause <任务ID>`、`/resume <任务ID>`、`/stop <任务ID>` | 暂停、恢复或取消一个任务 |
+| `/sessions`、`/desktop`、`/screenshot [桌面资源]` | 查会话和桌面接管入口，取授权截图。多个桌面时显式指定 |
+| `/approvals`、`/approval <引用>` | 查待办、阅读具体快照 |
+| `/approve <引用>`、`/reject <引用>` | 对已成功送达并核对的快照作决定 |
+| `/permissions`、`/permissions allow <资源> <值>`、`/permissions deny <资源> <值>` | 超级用户先查看版本，再增减项目浏览器来源或桌面应用等权限 |
+| `/accounts`、`/account_status <账号ID>` | 查当前账号记录及其授权状态 |
+| `/drafts`、`/publications` | 查草稿、发布记录 |
+| `/stopall` | 超级用户全局急停。全局恢复使用管理员控制台或可信主机运维命令 |
+
+<a id="interfaces"></a>
+
+## 15. 自动化调用、可信 CLI、项目记忆
+
+**从 API 提交。** Web 与 Telegram 共用控制层的主体和项目授权。FastAPI 用 `Authorization: Bearer …`。下面的 Python 示例在能访问本机 8080 的终端运行，隐藏输入令牌，先列出有权访问的项目，再提交一个无需外部资源的任务。输入与你想使用的项目完全一致的 ID，保留返回的 JSON。示例每次运行都会生成一个新请求号。业务客户端重试同一次提交时应保留原来的 `request` 和正文。
+
+```python
+from getpass import getpass
+import json
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+base = "http://127.0.0.1:8080"
+headers = {"Authorization": "Bearer " + getpass("控制台令牌: ")}
+with urlopen(Request(base + "/projects", headers=headers), timeout=15) as response:
+    projects = json.load(response)
+print("可选项目", projects)
+project = input("项目 ID: ").strip()
+if project not in projects:
+    raise SystemExit("请选择上面列出的项目")
+
+body = {
+    "project": project,
+    "request": "inventory-" + uuid4().hex,
+    "task": {
+        "objective": "库存从 27 件增至 35 件。计算净增加数并说明计算方法。",
+        "mode": "single",
+        "single_role": "researcher",
+        "data_class": "internal",
+    },
+}
+req = Request(base + "/tasks", data=json.dumps(body).encode(),
+              headers={**headers, "Content-Type": "application/json"}, method="POST")
+with urlopen(req, timeout=90) as response:
+    print(json.load(response))
+```
+
+同一身份可用 `GET /tasks/{run}?project=PROJECT` 查状态，`GET /tasks/{run}/stages?project=PROJECT` 查阶段，`GET /tasks/{run}/result?project=PROJECT` 查已验证结果。任务列表为 `GET /tasks?project=PROJECT`。有较早结果未列出时，响应有 `X-Tasks-Truncated`。项目事件流为 `GET /events/stream?project=PROJECT`，使用 Server-Sent Events（SSE）。`POST /plans` 限规划服务身份。
+
+**精确指定分工。** 可在上例的 `task` 对象中将 `mode` 改成 `review_repair`，移除 `single_role`，把目标改为已登记源码中的具体修复，并增加例如 `"assignments":{"engineer":"codex","reviewer":"claude","qa":"claude-2"}`。这些是示例 ID，各自必须属于该项目、支持该角色并满足独立审核要求。`models` 可按角色提供策略允许的模型，`resources` 使用项目实际登记的资源 ID。普通协作任务的数据级别默认为 `internal`，另支持 `public`、`restricted`。规划和执行策略均须允许该级别。字段约束见[任务定义](../core/team_policy.py)。
+
+**主机 CLI。** 部署者从仓库根目录、固定虚拟环境和已加载的私有服务环境运行。CLI 从可信控制器配置读取主体、静态项目绑定和数据库连接。它适合运维、探测和复验。成员日常使用 Web、Telegram 或个人 Bearer API。
+
+```bash
+.venv/bin/python -B -m tools.team --help
+.venv/bin/python -B -m tools.team --config secrets/local/controller.json --policy secrets/local/team.json --project local --request inventory-example agents
+```
+
+在相同全局参数后使用 `submit --task-file TASK.json`、`run`、`status`、`result` 可走完整 CLI 生命周期。`TASK.json` 只包含上例内部的 `task` 对象。四条命令保持同一项目、请求号和配置。对正在由常驻 Worker 消费的队列，通常提交后查询状态即可。具体可复验项目与命令见[本地团队示例](Personal_AI_OS_Implementation_v1.4.md#local-team)。
+
+**项目记忆与交接。** 控制器按主体和项目保存版本化记忆、角色消息与执行证据。可信 CLI 的 `context` 可查看记忆，`context --version N` 查指定版本，`export-context` 导出，`remember 版本 章节 文本` 按版本更新。可用章节为 `project`、`requirements`、`architecture`、`decisions`、`progress`、`risks` 和 `acceptance`。导出命令返回实际目录，每个版本有独立快照。并发修改时先重读版本。角色收件箱用 `messages 角色` 查询。业务资料交给下一位处理时保留项目名、运行 ID、最终文件名、审核意见和未决事项，使对方能定位实际执行记录。
+
+<a id="operations"></a>
+
+## 16. 部署者操作：初始化、登记用户、运维和恢复
+
+**新主机。** 准备 Linux、Python 3.10、Git、Node/npm、MongoDB 及其备份工具，以及所需的原生 CLI、Bubblewrap 和 GUI 软件。使用仓库固定的 `.venv` 和持久目录安装依赖。桌面、Telegram、Drive 按实际使用的能力配置。初始化、离线复验、渲染单元和服务启动的完整顺序见[本机入口](Local_Acceptance_and_Deployment.md#本机入口)。已有常驻实例应直接检查服务。离线 `init` 和 `verify` 都要求项目专用数据库已停止。
+
+| 本机位置 | 部署者在何时使用 |
+|---|---|
+| `secrets/local/access.json`、`admin.token` | 配置人工或服务主体、Web 令牌摘要和 Telegram 白名单。原始管理员令牌仅交给对应管理员 |
+| `secrets/local/services.env` | 载入控制器运行环境，包含带数据库名和认证信息的 MongoDB URI，以及私有配置路径 |
+| `secrets/local/controller.json`、`team.json` | 登记静态项目、路径、测试、GUI 资源、可用实例、角色、规划模型与策略 |
+| `data/local/mongo/`、`data/local/socket/` | 本部署专用 MongoDB 数据和私有 Unix socket。使用应用数据库的专用账户 |
+| `artifacts/deployment/units/` | 根据本机绝对路径渲染的 systemd 用户单元 |
+| `~/work/agentWorks/`、凭证库密钥目录 | 分别保存受管项目实际文件、与数据库密文配套的主机密钥。备份和恢复时分别核对 |
+
+**登记新成员。** 部署者先在私有访问表添加登录身份，再由超级用户在控制台分配项目。Web 令牌须至少 32 个字符，使用随机长令牌。`tokens` 的键存令牌原文的 SHA-256 十六进制摘要。Telegram 映射的键为数字 ID 的字符串，`bot_id` 为实际 Bot 的数字 ID。同一个人要跨入口使用时，两处使用相同的主体。下例展示需**合入现有配置**的字段形状。示例 ID 和摘要占位值必须替换，保留现有管理员及其他登录条目。
+
+```json
+{
+  "tokens": {
+    "<用户令牌的64位十六进制SHA-256>": {"principal": "telegram-123456789", "projects": []}
+  },
+  "bot_id": 987654321,
+  "telegram": {
+    "123456789": {"principal": "telegram-123456789", "projects": []}
+  }
+}
+```
+
+确认访问表和令牌文件属于部署用户、文件权限为 `0600`。Bot token 使用 `AIOS_BOT_TOKEN_FILE` 配置的私有文件。安排配置读入后，以新成员身份执行 `/help`，超级用户执行 `/assign PROJECT 123456789`，再由成员通过两个入口核对项目。撤销单个项目用「收回项目」。停用一个登录身份则由部署者更改对应访问表条目并让服务重新加载。
+
+**日常只读检查。** 以下命令在部署用户已经登录、有 systemd 用户总线的服务器终端运行。Web 的 `GET /health` 需要令牌，`ready` 表示控制层可用，Worker 角色及外部系统分别检查。
+
+```bash
+systemctl --user status aios-mongo aios-api aios-orchestrator aios-worker --no-pager
+systemctl --user list-timers 'aios-*'
+journalctl --user -u aios-worker -n 60 --no-pager
+set -a
+. secrets/local/services.env
+set +a
+.venv/bin/python -B -m tools.operations health
+```
+
+部署了 Telegram 时另查 `systemctl --user status aios-telegram --no-pager`。Web 前端由 API 提供构建后的静态文件。更新界面时在固定仓库执行 `npm --prefix dashboard run build`，根据改动让实际消费新代码的服务加载更新。涉及运行中的服务时，先确认空闲队列、无人接管、审批及外部动作状态，再按维护窗口操作。
+
+**急停和恢复。** 超级用户用控制台全局急停、Telegram `/stopall` 或可信终端的 `.venv/bin/python -B -m tools.operations stop`。停止标记跨服务重启保留。检查运行中任务、已领取的外部动作及是否需要人工核对。具备恢复条件后由管理员在 Web 恢复调度，或由部署者执行 `.venv/bin/python -B -m tools.operations resume`，再检查健康和原运行 ID。全局恢复不会重新创建已取消的任务。
+
+**备份和恢复。** 定时备份先阻止新写入并等待活动任务退出，暂时停止本部署的写服务，归档数据库和配置清单中登记的文件，再恢复原服务。受管项目按数据库登记加入备份，旧项目比对 `backup-files.json` 的覆盖范围。凭证库密钥需另行加密保管。手工备份需先静止写入，目标选择全新绝对目录。恢复前核对清单和哈希，使用**另一 standalone 实例、不同名称的空库和全新的文件目标目录**，再核验历史回执、审批、权限和文件。恢复后的不确定任务和外部动作需人工对账。本机备份覆盖范围以文件清单和受管项目登记为准，第三方平台上的文件与远端账号状态需另行核对。具体命令及验收记录见[急停、备份与恢复](Local_Acceptance_and_Deployment.md#急停备份与恢复)。
+
+<a id="troubleshooting"></a>
+
+## 17. 故障排查与交接
+
+| 看到了什么 | 建议依次核对 |
+|---|---|
+| Web 显示 `Failed to fetch` | 客户端 SSH 是否仍在线、8080 转发目标是否正确、服务器 `aios-api` 是否运行、浏览器是否打开控制台自身地址 |
+| Web 返回 401 / 403 | 401 重新输入自己的已登记令牌。403 核对所选项目、成员分配和操作要求的人工/管理员身份 |
+| `systemctl --user` 无法连接总线 | 使用部署用户的正常登录或 SSH 会话，核对该用户的运行目录和用户管理器。需要退出后继续运行时由主机管理员配置 linger |
+| Bot 无回复 / 有帮助但没项目 | 依次核对专用 Bot、私聊数字 ID、服务、白名单。有帮助时再查项目分配、`/projects` 与 `/use` |
+| 项目存在，但手机与 Web 看不到同一任务 | 查两个入口的 `principal`、当前项目和运行 ID。项目名称相同仍需核对实际项目目录和分配 |
+| 项目没有浏览器或桌面选项 | 管理员检查资源绑定，验证操作员。只创建项目、安装技能或安装浏览器软件都不会添加项目绑定 |
+| 编辑网站/桌面权限报 412 / 423 | 412 重新加载最新配置再编辑。423 有 GUI 会话使用中，先结束对应操作再保存 |
+| 桌面窗口打不开、截图失败或输入不生效 | 依次检查弹窗、实际 noVNC 端口转发、查看密码、Xvfb/XFCE 服务、是否有人接管、Worker grant 是否有效及应用是否获准 |
+| 一直等待 Worker 或规划模型 | 核对工作流所需全部角色、项目实例池、模型数据分类和健康检查、GUI 能力验证期限。处理后恢复原任务 |
+| 技能失败 / HTTP 422 | 查看提示，核对 UTF-8、文件头、名称冲突、ZIP 层级、大小、公开 GitHub 目录或提交。匿名下载受限时可上传同一份包 |
+| HTTP 409 / `result_unverified` | 普通 409 先重读最新状态。有此错误码时，部署者核对结果证据、产物路径与哈希 |
+| HTTP 429 / 503 | 429 查看所触及的项目限额。503 先查专用 MongoDB 服务、socket、连接配置和凭据 |
+| 任务结束，Drive 里没文件 | 核对是否为绑定后受理的协作任务、是否成功完成、是否明确交付文件，查看 `google_drive` 状态及所连接项目目录 |
+| 发布显示 `UNKNOWN` 或任务需对账 | 记录项目、运行 ID、动作引用、目标和时间，检查平台回执或实际系统记录后交管理员处理 |
+
+**交接模板。** 向部署者提供「入口（Web 或 Telegram）／项目 ID／任务 ID 或审批引用／发生时间与时区／状态原文／期望成果／已经核对的步骤」。如果问题涉及 GUI，补充 `browser:…` 或 `desktop:…` 和是否正在接管。如果问题涉及文档，补充文件名、Drive 状态及是否能打开本地原件。分享日志或截图前移除令牌、数据库 URI 和私人账号信息。
+
+需要定位到实现时，查看[技术参考](Personal_AI_OS_Technical_Reference.md#ref-8)、[固定流程与协作复验](Personal_AI_OS_Implementation_v1.4.md#local-team)以及[本机部署与验收记录](Local_Acceptance_and_Deployment.md#remaining-work)。

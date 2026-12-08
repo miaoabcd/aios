@@ -2,12 +2,8 @@
 
 import base64
 import hashlib
-import os
 import secrets
-import stat
-from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, TypeAdapter
@@ -16,6 +12,7 @@ from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from core.attachments import attachment_bytes
 from core.documents import Document, document, string_field
 from core.emergency import action_window
 from core.identifiers import Name
@@ -42,35 +39,6 @@ class TaskAction(PolicyModel):
     operation: Name
     task_id: Name
     parameters: dict[Name, JsonValue]
-
-
-def _media_bytes(root: Path, reference: str, limit: int) -> bytes:
-    path = Path(reference)
-    if (
-        path.is_absolute()
-        or path == Path()
-        or ".." in path.parts
-        or str(path) != reference
-    ):
-        raise ValueError("Expected a project-relative attachment path")
-    # Open each component relative to its pinned parent, even if a worker renames it.
-    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as stack:
-        parent = os.open(root, directory)
-        _ = stack.callback(os.close, parent)
-        for part in path.parts[:-1]:
-            parent = os.open(part, directory, dir_fd=parent)
-            _ = stack.callback(os.close, parent)
-        fd = os.open(
-            path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent
-        )
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("Expected a regular attachment file")
-            data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("Combined attachments exceed 8 MiB")
-    return data
 
 
 class Approval:
@@ -136,7 +104,7 @@ class Approval:
         media: list[Document] = []
         blobs: list[bytes] = []
         for ref in draft.media:
-            blob = _media_bytes(self.ctx.project, ref, available)
+            blob = attachment_bytes(self.ctx.project, ref, available)
             available -= len(blob)
             blobs.append(blob)
             media.append(

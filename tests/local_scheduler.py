@@ -14,7 +14,9 @@ from urllib.parse import quote
 from core.documents import Document, document, load_document, string_field
 from core.locks import ResourceBusy
 from core.project_budget import ProjectBudget, ProjectLimits
+from core.project_models import ProjectModels
 from core.resources import use_resource
+from core.team_policy import Management
 from tests.gui import chrome_executable
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
 from tests.workspace import override
@@ -151,7 +153,6 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
 
     def test_verified_bot_transport_and_redelivery(self):
         from core.control import Access
-        from core.team_policy import Management
         from tests.control_runtime import platform
         from tools.local_tasks import Arguments, execute
         from tools.telegram_bot import Bot, Gateway
@@ -225,6 +226,18 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             self.assertIn("未注册", string_field(calls[-1], "text"))
             self.assertEqual([c["method"] for c in calls].count("sendDocument"), 1)
 
+    def test_fixed_plan_rechecks_project_data_class_before_worker_and_resumes(self):
+        ctx = self.config.context(self.project, "fixed-policy")
+        budget = ProjectBudget(self.db, ctx.project_id, ctx.project, ctx.artifact_root)
+        run = self.submit("fixed-policy")
+        policy = Management.model_validate({"version": "fixture", "agents": {}})
+        ProjectModels(profiles=None, data_classes=frozenset({"public"})).save(self.db, budget.key, policy)
+        self.assertEqual(self.cli("run", run)["status"], "waiting_policy")
+        self.assertEqual(self.cli("status", run)["status"], "waiting_policy")
+        self.assertIsNone(self.db.executions.find_one({"run_id": run}))
+        ProjectModels(profiles=None, data_classes=None).save(self.db, budget.key, policy)
+        self.assertEqual(self.cli("resume", run)["status"], "review_received")
+
     def test_fixed_plan_stops_before_review_and_resumes(self):
         ctx = self.config.context(self.project, "budget")
         budget = ProjectBudget(self.db, ctx.project_id, ctx.project, ctx.artifact_root)
@@ -247,6 +260,30 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             self.cli("run", clean)["status"], "baseline_failed_to_reproduce"
         )
         self.assertEqual(budget.status()["calls"], 2)
+
+    def test_project_skill_reaches_fixed_engineer_and_reviewer(self):
+        from core.project_skills import Package, ProjectSkills
+
+        ctx = self.config.context(self.project, "fixed-skills")
+        package = Package.read(
+            b"---\nname: repo-style\ndescription: Project conventions\n---\nUse stable labels.\n",
+            archive=False,
+        )
+        _ = ProjectSkills(self.project, ctx.project, ctx.artifact_root).install(
+            package, "fixture"
+        )
+        checks = dedent("""
+            assert "Use stable labels." in sys.stdin.read()
+            assert Path("/opt/project-skills/repo-style/SKILL.md").is_file()
+            engine = Path(sys.argv[0]).name
+        """).strip()
+        for engine in ("codex", "claude"):
+            executable = self.root / "bin" / engine
+            original = executable.read_text()
+            _ = executable.write_text(original.replace("engine = Path(sys.argv[0]).name", checks))
+        run = self.submit("fixed-skills")
+        self.assertEqual(self.cli("work", "--once")["run_id"], run)
+        self.assertEqual(self.cli("run", run)["status"], "review_received")
 
     def test_cli_priority_dependencies_and_results(self):
         first = self.submit("first", "--priority", "-5")

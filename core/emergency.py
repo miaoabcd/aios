@@ -78,7 +78,7 @@ def stop_jobs(db: Database[Document]) -> None:
 
 
 def _invalidate(db: Database[Document]) -> None:
-    pending = ["received", "waiting_worker", "waiting_master", "waiting_budget"]
+    pending = ["received", "waiting_worker", "waiting_master", "waiting_budget", "waiting_policy"]
     # After admission the run owns cancellation; its original intake record is history.
     for request in db.team_requests.aggregate([
         {"$match": {"status": {"$in": pending}}},
@@ -106,6 +106,7 @@ def _invalidate(db: Database[Document]) -> None:
                     "waiting_worker",
                     "waiting_master",
                     "waiting_budget",
+                    "waiting_policy",
                     "waiting_site",
                 ]
             }

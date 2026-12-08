@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -19,25 +20,61 @@ from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
 from core.locks import locked
 from core.project_budget import ProjectLimitReached
+from core.project_models import ProjectDataDenied, ProjectModels
+from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
-from core.team_policy import Management, Role, TeamRequest
+from core.team_policy import DataClass, Management, Mode, Role, TeamRequest, digest
 from tools.local_tasks import Arguments, execute
+from tools.skill_sources import download, github_package
 from tools.telegram_ingress import TelegramRoutes, receive_update
 from tools.telegram_permissions import manage_permissions
 from tools.telegram_reply import build_reply
 from workflows.verification import RecoveryError
 
 
+def _command_reply(address: Document, cmd: str, result: object) -> Document:
+    body = (
+        result
+        if isinstance(result, str)
+        else json.dumps(result, ensure_ascii=False, default=str, indent=2)
+    )
+    if cmd == "/screenshot" and isinstance(result, str):
+        return {**address, "method": "sendPhoto", "photo": result}
+    if len(body) > 3500:
+        return {
+            **address,
+            "method": "sendDocument",
+            "caption": cmd,
+            "document": {
+                "filename": "permissions.txt"
+                if cmd == "/permissions"
+                else "details.json",
+                "content": body,
+            },
+        }
+    return {**address, "method": "sendMessage", "text": body}
+
+
+def _project_list(ctl: Control, projects: list[str]) -> list[str] | str:
+    if projects:
+        return projects
+    if ctl.actor.admin:
+        return "暂无项目，可用 /new <名称> 创建项目。"
+    return "暂无已分配项目，请联系超级用户。"
+
+
 def _command_help(ctl: Control, chat: int) -> str:
     lines = [
-        "用 /projects 查看项目，用 /use <项目> 切换，或用 /new <名称> 创建项目。",
+        "用 /projects 查看可用项目，用 /use <项目> 切换。普通用户可选择超级用户已分配的项目。",
         "选好项目后，直接发送任务描述即可，例如「整理上月报表并列出三项主要变化」。",
         "",
         "选择团队和工具",
+        "/skills 查看技能。/skill_install <GitHub 地址> 安装，或发送 SKILL.md、ZIP 附件并填写说明 /skill_install。/skill_remove <名称> 卸载。",
         "/agents 查看 Worker 和角色，/agent <Worker> [角色] 指定执行者。",
-        "/mode <模式> 选择 single、pipeline、parallel、debate、review_repair 或 study（综合研究与交付）。",
+        "/mode <模式> 选择 single、pipeline、parallel、debate、review_repair 或 study。偏好仅在当前项目生效，/mode auto 恢复按任务决定。",
         "/resource 查看浏览器和桌面资源，/resource <资源> 选择，/resource auto 恢复自动选择。",
         "",
+        "/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 internal。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
         "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
@@ -56,6 +93,8 @@ def _command_help(ctl: Control, chat: int) -> str:
             [
                 "",
                 "管理员命令",
+                "/new <名称> 创建项目，/members <项目> 查看可分配的用户。",
+                "/assign <项目> <用户ID> 分配项目，/unassign <项目> <用户ID> 收回项目。",
                 "/permissions 查看项目允许的网站和桌面应用。",
                 "查看后用 /permissions allow <资源> <值> 授权，或用 /permissions deny <资源> <值> 收回权限。",
                 "/stopall 紧急停止所有任务。",
@@ -79,6 +118,27 @@ class Bot:
         ):
             raise ValueError("Expected official Bot API or loopback fixture")
         self.base: str = origin + "/bot" + token + "/"
+        self.file_base: str = origin + "/file/bot" + token + "/"
+
+    def skill_file(self, attachment: Document) -> Package:
+        name = str(attachment.get("file_name", "")).lower()
+        if name != "skill.md" and not name.endswith(".zip"):
+            raise SkillError("请发送 SKILL.md 或 ZIP 技能包。")
+        size = attachment.get("file_size")
+        if isinstance(size, int) and size > MAX_PACKAGE:
+            raise SkillError("上传文件最大为 8 MiB。")
+        meta = document(
+            self.call("getFile", {"file_id": string_field(attachment, "file_id")})
+        )
+        path = meta.get("file_path")
+        if not isinstance(path, str) or not all(
+            re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", segment)
+            for segment in path.split("/")
+        ):
+            raise SkillError("Telegram 返回了无法使用的文件地址。")
+        return Package.read(
+            download(self.file_base + path, MAX_PACKAGE), archive=name.endswith(".zip")
+        )
 
     def call(self, method: str, fields: Document) -> object:
         params = dict(fields)
@@ -197,6 +257,27 @@ class Gateway:
             raise PermissionError("Private chat unavailable")
         return Control(self.db, self.cfg, self.policy, actor)
 
+    def chat_preferences(self, ctl: Control, chat: int, projects: list[str]) -> tuple[str, Document]:
+        key = f"{self.access.bot_id}/{chat}"
+        prefs = self.db.bot_preferences.find_one({"_id": key}) or {}
+        if "mode" in prefs:
+            # The old preference applied to the selected project, including the implicit first one.
+            old_project = str(prefs.get("project", projects[0] if projects else ""))
+            guard = {"_id": key, "mode": prefs["mode"], "project": prefs.get("project")}
+            if old_project:
+                field = "modes." + digest([ctl.actor.principal, old_project])
+                _ = self.db.bot_preferences.update_one(guard, {"$rename": {"mode": field}})
+            else:
+                _ = self.db.bot_preferences.update_one(guard, {"$unset": {"mode": ""}})
+            prefs = self.db.bot_preferences.find_one({"_id": key}) or {}
+        project = str(prefs.get("project", projects[0] if projects else ""))
+        if project not in projects:
+            project = ""
+        modes = document(prefs.pop("modes", {}))
+        if project and (mode := modes.get(digest([ctl.actor.principal, project]))):
+            prefs["mode"] = mode
+        return project, prefs
+
     def message(self, update: Document) -> None:
         raw = update.get("message")
         if not is_document(raw):
@@ -222,16 +303,19 @@ class Gateway:
         except PermissionError:
             return
         text = msg.get("text")
+        attachment = msg.get("document")
+        if is_document(attachment):
+            caption = msg.get("caption")
+            if not isinstance(caption, str) or caption.strip() != "/skill_install":
+                return
+            text = caption
         if not isinstance(text, str) or not text.strip():
             return
         source = f"{self.access.bot_id}/{chat}/{number}"
-        signature = hashlib.sha256(text.encode()).hexdigest()
-        prefs = (
-            self.db.bot_preferences.find_one({"_id": f"{self.access.bot_id}/{chat}"})
-            or {}
-        )
+        signed = text + "\0" + str(attachment.get("file_unique_id", attachment.get("file_id"))) if is_document(attachment) else text
+        signature = hashlib.sha256(signed.encode()).hexdigest()
         projects = control.projects()
-        project = str(prefs.get("project", projects[0] if projects else ""))
+        project, prefs = self.chat_preferences(control, chat, projects)
         parts = text.strip().split(maxsplit=1)
         cmd, args = parts[0], parts[1].strip() if len(parts) > 1 else ""
         address: Document = {
@@ -256,15 +340,30 @@ class Gateway:
                 reply = document(row["reply"])
                 if cmd in ("/help", "/start"):
                     reply["text"] = _command_help(control, chat)
-                if cmd == "/permissions":
+                elif cmd == "/projects":
+                    # A pending reply may contain a list from before a membership change.
+                    reply = _command_reply(address, cmd, _project_list(control, projects))
+                else:
                     try:
-                        control.admin()
-                        _ = control.config(string_field(row, "project"))
+                        if cmd in (
+                            "/new",
+                            "/members",
+                            "/assign",
+                            "/unassign",
+                            "/stopall",
+                        ):
+                            control.admin()
+                        else:
+                            if cmd == "/permissions":
+                                control.admin()
+                            _ = control.config(
+                                args if cmd == "/use" else string_field(row, "project")
+                            )
                     except (PermissionError, ValueError):
                         return
                 _ = self.deliver(source, reply)
                 return
-            if cmd.startswith("/") and cmd != "/fix":
+            if cmd.startswith("/") and cmd not in ("/fix", "/task"):
                 reply = {
                     **address,
                     "method": "sendMessage",
@@ -280,27 +379,9 @@ class Gateway:
             result = self.command(
                 control, chat, number, project, prefs, cmd, args, update
             )
-            body = (
-                result
-                if isinstance(result, str)
-                else json.dumps(result, ensure_ascii=False, default=str, indent=2)
-            )
-            if cmd == "/screenshot" and isinstance(result, str):
-                reply = {**address, "method": "sendPhoto", "photo": result}
-            elif len(body) > 3500:
-                reply = {
-                    **address,
-                    "method": "sendDocument",
-                    "caption": cmd,
-                    "document": {
-                        "filename": "permissions.txt"
-                        if cmd == "/permissions"
-                        else "details.json",
-                        "content": body,
-                    },
-                }
-            else:
-                reply = {**address, "method": "sendMessage", "text": body}
+            reply = _command_reply(address, cmd, result)
+        except (SkillError, ProjectDataDenied) as exc:
+            reply = {**address, "method": "sendMessage", "text": str(exc)}
         except ProjectLimitReached as exc:
             reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
         except (ValueError, PermissionError, KeyError):
@@ -313,7 +394,10 @@ class Gateway:
             {"_id": source}, {"$set": {"status": "PREPARED", "reply": reply}}
         )
         _ = self.deliver(source, reply)
-        if cmd == "/fix" or not cmd.startswith("/"):
+        is_task = cmd in ("/fix", "/task") or not cmd.startswith("/")
+        if is_task and self.db.bot_jobs.find_one(
+            {"_id": f"tg-{self.access.bot_id}-{chat}-{number}"}, {"_id": 1}
+        ):
             _ = self.deliver(
                 f"draft/{chat}/{number}",
                 {
@@ -349,9 +433,22 @@ class Gateway:
                 args,
             )
         if cmd == "/projects":
-            return ctl.projects()
+            return _project_list(ctl, ctl.projects())
         if cmd == "/new":
             return ctl.create(args)
+        if cmd == "/members":
+            return ctl.members(args or project, self.access)
+        if cmd in ("/assign", "/unassign"):
+            ctl.admin()
+            parts = args.split()
+            if len(parts) != 2:
+                return f"用法：{cmd} <项目> <Telegram 用户 ID 或用户标识>"
+            name, recipient = parts
+            identity = self.access.telegram.get(recipient)
+            principal = identity.principal if identity else recipient
+            assigned = cmd == "/assign"
+            _ = ctl.assign(name, principal, assigned, self.access)
+            return f"已将项目 {name} 分配给 {principal}。" if assigned else f"已收回 {principal} 对项目 {name} 的访问权限。"
         if cmd == "/use":
             _ = ctl.config(args)
             _ = self.db.bot_preferences.update_one(
@@ -365,6 +462,34 @@ class Gateway:
             return {"project": args}
         if cmd == "/stopall":
             return ctl.stop()
+        if not project:
+            if ctl.actor.admin:
+                return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
+            return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
+        if cmd == "/skills":
+            installed = ctl.skill_library(project).installed()
+            return (
+                "全局技能："
+                + "、".join(global_names())
+                + "\n项目技能："
+                + ("、".join(str(row["name"]) for row in installed) or "暂无")
+            )
+        if cmd == "/skill_install":
+            _ = ctl.skill_library(project)
+            upload = document(update["message"]).get("document")
+            if is_document(upload):
+                package = self.bot.skill_file(upload)
+            elif args:
+                package = github_package(args)
+            else:
+                raise SkillError(
+                    "请提供 GitHub 地址，或发送带 /skill_install 说明的 SKILL.md、ZIP 附件。"
+                )
+            _ = ctl.install_skill(project, package)
+            return f"已为项目 {project} 安装技能 {package.name}。"
+        if cmd == "/skill_remove":
+            ctl.remove_skill(project, args)
+            return f"已从项目 {project} 卸载技能 {args}。"
         request = f"tg-{self.access.bot_id}-{chat}-{number}"
         if cmd == "/resource":
             choices = ctl.config(project).project_tools.get(project, {})
@@ -380,15 +505,6 @@ class Gateway:
             return {"resource": args}
         if cmd in ("/mode", "/agent"):
             ctx = ctl.context(project)
-            if cmd == "/mode" and args not in (
-                "single",
-                "pipeline",
-                "parallel",
-                "debate",
-                "review_repair",
-                "study",
-            ):
-                raise ValueError("Unknown mode")
             if cmd == "/agent":
                 name, _, position = args.partition(" ")
                 roster = ProjectWorkers.load(self.db, project, ctx.project)
@@ -402,13 +518,19 @@ class Gateway:
                     pref, {"$set": {"agent": name, "agent_role": role}}, upsert=True
                 )
                 return {"agent": name, "role": role or "auto"}
-            _ = self.db.bot_preferences.update_one(
-                pref, {"$set": {cmd[1:]: args}}, upsert=True
-            )
-            return {cmd[1:]: args}
+            field = "modes." + digest([ctl.actor.principal, project])
+            if args == "auto":
+                change = {"$unset": {field: ""}}
+            else:
+                mode = TypeAdapter(Mode).validate_python(args)
+                change = {"$set": {field: mode}}
+            _ = self.db.bot_preferences.update_one(pref, change, upsert=True)
+            return {"mode": args}
         if cmd == "/fix":
             if ctl.actor.principal != f"telegram-{chat}":
                 raise PermissionError("Fix route must match the trusted chat identity")
+            ctx = ctl.context(project)
+            ProjectModels.load(self.db, ProjectWorkers.key(project, ctx.project)).check_data("internal")
             routes = self.routes(ctl, chat, project)
             # Incoming Bot API messages may contain ordinary ancillary fields (date, entities).
             # Bind only the exact subset expected by the legacy verified result workflow.
@@ -548,9 +670,15 @@ class Gateway:
                 )
                 .limit(100)
             )
-        if cmd.startswith("/"):
+        if cmd == "/task":
+            parts = args.split(maxsplit=1)
+            if len(parts) != 2 or parts[0] not in ("public", "internal", "restricted"):
+                return "用法：/task <public|internal|restricted> <任务说明>"
+            task: Document = {"objective": parts[1], "data_class": TypeAdapter(DataClass).validate_python(parts[0])}
+        elif cmd.startswith("/"):
             return "未知命令。发送 /help 查看可用命令。"
-        task: Document = {"objective": cmd + (" " + args if args else "")}
+        else:
+            task = {"objective": cmd + (" " + args if args else "")}
         if isinstance(prefs.get("resource"), str):
             resource = string_field(prefs, "resource")
             task["resources"] = [resource]

@@ -73,6 +73,7 @@ class Arguments(argparse.Namespace):
     resource_root: Path = Path()
     scheduler_run: str | None = None
     audit_file: Path | None = None
+    output_dir: Path | None = None
 
 
 async def gateway(
@@ -255,7 +256,10 @@ async def run(args: Arguments) -> None:
         session = Path(files.enter_context(tempfile.TemporaryDirectory(dir=folder)))
         home = session / "home"
         home.mkdir(mode=0o700)
-        artifacts = Path(tempfile.mkdtemp(prefix="artifacts-", dir=folder))
+        artifacts = args.output_dir or Path(tempfile.mkdtemp(prefix="artifacts-", dir=folder))
+        if (artifacts.resolve(strict=True) != artifacts or not artifacts.is_dir()
+                or artifacts.stat().st_uid != os.getuid() or artifacts.stat().st_mode & 0o077):
+            raise ValueError("Expected a private task output directory")
         command = isolated_command(
             home, display=args.display, authority=args.authority, cwd="/work"
         )
@@ -378,6 +382,7 @@ def browser_arguments(argv: list[str] | None = None) -> Arguments:
     _ = parser.add_argument("--display", type=int)
     _ = parser.add_argument("--authority", type=Path)
     _ = parser.add_argument("--audit-file", type=Path)
+    _ = parser.add_argument("--output-dir", type=Path)
     _ = parser.add_argument("--scheduler-run")
     _ = parser.add_argument(
         "--resource-root", type=Path, default=default_resource_root()
@@ -405,6 +410,8 @@ def main() -> None:
             str(args.chrome.resolve()),
         ]
         params += ["--resource-root", str(args.resource_root.resolve())]
+        if args.output_dir:
+            params += ["--output-dir", str(args.output_dir)]
         if args.permission_root:
             params += ["--permission-root", str(args.permission_root)]
         if args.permission_project:

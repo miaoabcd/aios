@@ -1,0 +1,385 @@
+"""Verified collaboration outputs against a synthetic Google endpoint and real MongoDB."""
+
+import base64
+import hashlib
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+from pydantic import TypeAdapter
+
+from core.documents import Document, document, load_document, string_field
+from core.google_drive import (
+    API,
+    FOLDER,
+    SCOPE,
+    TOKEN,
+    UPLOAD,
+    Drive,
+    DriveError,
+    DriveProject,
+    OAuthGrant,
+)
+from core.team_policy import TeamRequest
+from core.vault_keys import VaultKeys
+from tests.team_runtime import CollaborationFixture
+from tests.workspace import WorkspaceTest
+from tools.google_drive import authorize
+from workers.mcp import StdioTool
+from workflows.deliverables import Delivery, OutputFile, freeze, output_folders
+from workflows.drive_delivery import deliver_next
+
+
+class DocumentTests(WorkspaceTest):
+    def test_private_oauth_callback_requires_only_the_authorization_code(self):
+        urls: Queue[str] = Queue()
+
+        def display(message: str, *, flush: bool):
+            self.assertTrue(flush)
+            urls.put(message.splitlines()[-1])
+
+        with (
+            patch("tools.google_drive.print", display),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            future = pool.submit(authorize, "fixture", 0)
+            query = parse_qs(urlsplit(urls.get(timeout=5)).query)
+            redirect = query["redirect_uri"][0]
+            self.assertEqual(urlsplit(redirect).hostname, "127.0.0.1")
+            self.assertEqual(query["scope"], [SCOPE])
+            self.assertNotIn("trigger_onepick", query)
+            self.assertNotIn("allow_folder_selection", query)
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                bad = client.get(redirect, params={"state": "wrong", "code": "discard"})
+                self.assertEqual(bad.status_code, 400)
+                reply = client.get(
+                    redirect,
+                    params={
+                        "state": query["state"][0],
+                        "code": "code",
+                    },
+                )
+                self.assertEqual(reply.status_code, 200)
+            code, target, verifier = future.result(timeout=5)
+            self.assertEqual((code, target), ("code", redirect))
+            challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                .decode()
+                .rstrip("=")
+            )
+            self.assertEqual(query["code_challenge"], [challenge])
+
+    def test_gui_freezes_only_named_originals(self):
+        desktop = self.root / "desktops"
+        (desktop / "display-77/home").mkdir(parents=True)
+        tools = {
+            "desktop-77": StdioTool(
+                "python",
+                ("-m", "tools.computer_use.server", "--root", str(desktop)),
+                {},
+            ),
+            "browser-work": StdioTool("python", ("-m", "tools.browser.server"), {}),
+        }
+        folders, visible = output_folders(self.root, tools)
+        self.assertEqual(visible["browser-work"], "/work")
+        self.assertIn(str(folders["browser-work"]), tools["browser-work"].args)
+        self.assertEqual(Path(visible["desktop-77"]).name, folders["desktop-77"].name)
+        body = b"PK\x03\x04office\xff"
+        _ = (folders["desktop-77"] / "成本表.xlsx").write_bytes(body)
+        _ = (folders["desktop-77"] / "private-draft.txt").write_text("draft")
+        _ = (folders["browser-work"] / "报告.pdf").write_bytes(b"%PDF-1.7\xff")
+        files = [
+            OutputFile(name="成本表.xlsx", source="desktop-77"),
+            OutputFile(name="报告.pdf", source="browser-work"),
+        ]
+        saved = freeze(
+            self.root, "operator-1", Delivery(kind="files", documents=files), folders
+        )
+        self.assertEqual([p.name for p in saved], [f.name for f in files])
+        self.assertEqual(saved[0].read_bytes(), body)
+        for name in ("../private-draft.txt", ".secret.txt", "link.pdf", "hard.pdf"):
+            with self.subTest(name=name), self.assertRaises((OSError, ValueError)):
+                if name == "link.pdf":
+                    (folders["browser-work"] / name).symlink_to(saved[0])
+                if name == "hard.pdf":
+                    os.link(saved[0], folders["browser-work"] / name)
+                _ = freeze(
+                    self.root,
+                    "unsafe",
+                    Delivery(
+                        kind="files",
+                        documents=[OutputFile(name=name, source="browser-work")],
+                    ),
+                    folders,
+                )
+
+    def test_remote_file_with_wrong_parent_or_checksum_is_blocked(self):
+        def existing(req: httpx.Request) -> httpx.Response:
+            self.assertEqual(req.method, "GET")
+            return httpx.Response(
+                200,
+                json={
+                    "id": "known",
+                    "name": "file.pdf",
+                    "trashed": False,
+                    "parents": ["other"],
+                    "sha256Checksum": "different",
+                },
+            )
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(existing)) as client,
+            self.assertRaises(DriveError),
+        ):
+            Drive(client, "fixture").upload(
+                "known",
+                "folder",
+                "file.pdf",
+                self.root / "file.pdf",
+                hashlib.sha256(b"original").hexdigest(),
+            )
+
+
+class DriveWorkflowTests(CollaborationFixture):
+    def test_fixed_folder_survives_lost_create_reply_and_project_reconnect(self):
+        project = DriveProject(self.db, "p", self.root / "project")
+        second = DriveProject(self.db, "other", self.root / "other")
+        store = self.root / "keys"
+        VaultKeys(store).create(1)
+        grant = OAuthGrant(
+            client_id="local", client_secret="test", refresh_token="fixture"
+        )
+        allocated: list[str] = []
+        folders: dict[str, Document] = {}
+        owner = "owner"
+
+        def network(req: httpx.Request) -> httpx.Response:
+            url = str(req.url).split("?")[0]
+            if url.endswith("/about"):
+                return httpx.Response(200, json={"user": {"permissionId": owner}})
+            if url == API + "/generateIds":
+                ident = f"folder-{len(allocated)}"
+                allocated.append(ident)
+                return httpx.Response(200, json={"ids": [ident]})
+            if req.method == "POST" and url == API:
+                body = load_document(req.content)
+                ident = string_field(body, "id")
+                if ident in folders:
+                    return httpx.Response(409)
+                self.assertEqual(body["mimeType"], FOLDER)
+                folders[ident] = body
+                if len(folders) <= 2:
+                    raise httpx.ReadTimeout("folder created, response lost")
+                return httpx.Response(201, json={"id": ident})
+            self.assertEqual(req.method, "GET")
+            body = folders[url.rsplit("/", 1)[-1]]
+            return httpx.Response(
+                200,
+                json={
+                    **body,
+                    "capabilities": {"canAddChildren": True},
+                    "trashed": False,
+                },
+            )
+
+        with (
+            patch("core.google_drive.vault_directory", return_value=store),
+            httpx.Client(transport=httpx.MockTransport(network)) as client,
+        ):
+            drive = Drive(client, "fixture")
+            with self.assertRaises(httpx.ReadTimeout):
+                _ = project.connect_fixed(drive, grant, 1, "交付成果")
+            self.assertIsNone(project.binding())
+            root = allocated[0]
+            self.assertEqual(
+                (folders[root]["name"], folders[root]["parents"]),
+                ("交付成果", ["root"]),
+            )
+            # An existing deployment has the root bound directly to each enrolled project.
+            legacy = project.connect(root, grant, 1)
+            with self.assertRaises(httpx.ReadTimeout):
+                _ = project.connect_fixed(drive, grant, 1, "重试")
+            _ = self.db.workflow_runs.insert_one(
+                {
+                    "_id": "original",
+                    "drive_delivery": {
+                        "binding": legacy.model_dump(),
+                        "state": "pending",
+                    },
+                    "queue": {"state": "queued"},
+                }
+            )
+            with self.assertRaisesRegex(DriveError, "pending deliveries"):
+                _ = project.connect_fixed(drive, grant, 1, "重试")
+            self.assertEqual(project.binding(), legacy)
+            _ = self.db.workflow_runs.update_one(
+                {"_id": "original"}, {"$set": {"drive_delivery.state": "uploaded"}}
+            )
+            first = project.connect_fixed(drive, grant, 1, "重试")
+            other = second.connect_fixed(drive, grant, 1, "其他项目")
+            self.assertNotEqual(first.folder, other.folder)
+            self.assertEqual(
+                (folders[first.folder]["name"], folders[first.folder]["parents"]),
+                ("p", [root]),
+            )
+            self.assertEqual(
+                (folders[other.folder]["name"], folders[other.folder]["parents"]),
+                ("other", [root]),
+            )
+            folders[first.folder]["name"] = "Renamed in Drive"
+            self.assertEqual(project.connect_fixed(drive, grant, 1, "重连"), first)
+            project.disconnect()
+            restored = project.connect_fixed(drive, grant, 1, "恢复")
+            self.assertEqual(restored.folder, first.folder)
+            self.assertNotEqual(restored.connection, first.connection)
+            folders[first.folder]["parents"] = ["elsewhere"]
+            with self.assertRaisesRegex(DriveError, "moved"):
+                _ = project.connect_fixed(drive, grant, 1, "重试")
+            owner = "other-owner"
+            with self.assertRaisesRegex(DriveError, "Google account"):
+                _ = project.connect_fixed(drive, grant, 1, "重试")
+            self.assertEqual(project.binding(), restored)
+            self.assertEqual(len(allocated), 3)
+
+    def test_delivery_after_completion_and_lost_upload_receipt(self):
+        store = self.root / "keys"
+        VaultKeys(store).create(1)
+        project = DriveProject(self.db, "p", self.root / "project")
+        grant = OAuthGrant(
+            client_id="local", client_secret="test", refresh_token="fixture"
+        )
+        metadata: dict[str, Document] = {}
+        uploaded: dict[str, bytes] = {}
+        allocations: list[str] = []
+        writes: list[str] = []
+        pdf = b"%PDF-1.7\n\xff\x00\n%%EOF"
+
+        def network(req: httpx.Request) -> httpx.Response:
+            url = str(req.url).split("?")[0]
+            if url == TOKEN:
+                return httpx.Response(200, json={"access_token": "local-token"})
+            self.assertEqual(req.headers["Authorization"], "Bearer local-token")
+            if url == API + "/generateIds":
+                count = int(req.url.params["count"])
+                ids = [f"id-{i + len(allocations)}" for i in range(count)]
+                allocations.extend(ids)
+                return httpx.Response(200, json={"ids": ids})
+            if req.method == "POST" and url == UPLOAD:
+                obj = load_document(req.content)
+                ident = string_field(obj, "id")
+                self.assertEqual(obj["parents"], ["personal-folder"])
+                metadata[ident] = obj
+                return httpx.Response(
+                    200, headers={"location": UPLOAD + "?upload_id=" + ident}
+                )
+            if req.method == "PUT":
+                ident = req.url.params["upload_id"]
+                writes.append(ident)
+                uploaded[ident] = req.content
+                if len(writes) == 1:
+                    raise httpx.ReadTimeout("simulated lost receipt")
+                return httpx.Response(200)
+            ident = url.rsplit("/", 1)[-1]
+            if ident not in uploaded:
+                return httpx.Response(404)
+            return httpx.Response(
+                200,
+                json={
+                    **metadata[ident],
+                    "trashed": False,
+                    "sha256Checksum": hashlib.sha256(uploaded[ident]).hexdigest(),
+                },
+            )
+
+        policy = self.policy()
+        team = self.setup_team(policy, "files")
+        history = self.setup_team(policy, "prior")
+        task = TeamRequest(
+            objective="交付 PDF 和 CSV", mode="single", single_role="researcher"
+        )
+        _ = history.submit(task, {})
+        self.assertNotIn("drive_delivery", history.record())
+        answer = {
+            "kind": "files",
+            "documents": [
+                {
+                    "name": "最终报告.pdf",
+                    "source": "base64",
+                    "content": base64.b64encode(pdf).decode(),
+                },
+                {
+                    "name": "数据.csv",
+                    "source": "utf8",
+                    "content": "日期,总量\n今天,4\n",
+                },
+            ],
+        }
+        for exe in (self.root / "bin" / name for name in ("codex", "claude", "gemini")):
+            fixture = exe.read_text().replace(
+                "    answer=json.dumps(answer)",
+                "    if 'delivery' in material: answer['delivery']="
+                + repr(answer)
+                + " if 'PDF' in material['objective'] else {'kind':'report','documents':[]}\n    answer=json.dumps(answer)",
+            )
+            _ = exe.write_text(fixture)
+        local_client = httpx.Client
+
+        def fixture_client(*, timeout: float) -> httpx.Client:
+            return local_client(timeout=timeout, transport=httpx.MockTransport(network))
+
+        with (
+            patch("core.google_drive.vault_directory", return_value=store),
+            patch(
+                "workflows.drive_delivery.httpx.Client",
+                side_effect=fixture_client,
+            ),
+        ):
+            _ = project.connect("personal-folder", grant, 1)
+            self.assertIsNone(DriveProject(self.db, "p", self.root / "other").binding())
+            self.assertNotIn("google_drive", history.submit(task, {}))
+            _ = team.submit(task, {})
+            self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(self.dispatch(team), "completed")
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(document(team.status()["google_drive"])["state"], "retry")
+            _ = self.db.workflow_runs.update_one(
+                team.scope, {"$set": {"drive_delivery.next": 0}}
+            )
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            receipt = document(team.result()["google_drive"])
+            self.assertEqual(receipt["state"], "uploaded")
+            files = TypeAdapter(list[Document]).validate_python(receipt["files"])
+            self.assertEqual([f["name"] for f in files], ["最终报告.pdf", "数据.csv"])
+            self.assertEqual(
+                uploaded, {"id-0": pdf, "id-1": "日期,总量\n今天,4\n".encode()}
+            )
+            self.assertEqual(writes, allocations)
+            self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(
+                self.db.executions.count_documents({"run_id": team.ctx.run_id}), 1
+            )
+            report = self.setup_team(policy, "markdown")
+            _ = report.submit(
+                TeamRequest(objective="请交付纯文字报告", mode="single"), {}
+            )
+            self.assertEqual(self.dispatch(report), "completed")
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            md = report.ws.root / "deliverables" / "final" / (report.ctx.run_id + ".md")
+            self.assertEqual(md.read_bytes(), uploaded["id-2"])
+            self.assertIn("observed by", md.read_text())
+            another = self.setup_team(policy, "destination-changed")
+            _ = another.submit(task, {})
+            self.assertEqual(self.dispatch(another), "completed")
+            _ = project.connect("another-folder", grant, 1)
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(
+                document(another.status()["google_drive"])["state"], "disconnected"
+            )
+            self.assertEqual(len(writes), 3)
+            project.disconnect()
+            self.assertNotIn("fixture", json.dumps(another.status()))

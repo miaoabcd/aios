@@ -17,6 +17,7 @@ try:
 except ImportError:  # The standalone worker pipeline also runs with the Python 3.10 standard library.
     from typing import TypedDict
 
+from core.project_skills import worker_instruction
 from tools.linux_runtime import isolated_command
 from workers._process import CommandOutput, capture_command
 from workers.claude import run_claude, run_claude_review
@@ -302,7 +303,7 @@ def run_local_fix(
     with turn_workspace(engineer_session, root=run_dir) as workspace:
         test_modules = {name: data for name, data in pinned.items() if name.parts[0] == "tests"}
         _write_files(workspace, {**original, **test_modules})
-        instruction = (f"{prompt}\n\nEditable sources: {', '.join(map(str, source_files))}."
+        instruction = (f"{prompt}{worker_instruction()}\n\nEditable sources: {', '.join(map(str, source_files))}."
                        f" Keep the original test {test_file} unchanged.")
         if writer.engine == "codex":
             turn = run_codex(instruction, workspace, run_dir, worker_home=writer.home,

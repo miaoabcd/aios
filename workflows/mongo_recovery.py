@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Protocol, cast
@@ -20,6 +21,8 @@ from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import Document, document, string_field
 from core.emergency import stopped
 from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.project_models import ProjectDataDenied
+from core.project_skills import ProjectSkills
 from core.project_workers import ProjectWorkers
 from workers.mcp import StdioTool
 from workers.session import NativeSession
@@ -150,6 +153,8 @@ class MongoFixWorkflow:
         row = self.runs.find_one({"_id": run_id}, {"project_id": 1, "project": 1})
         if row and isinstance(project_id := row.get("project_id"), str):
             budget = ProjectBudget(self.runs.database, project_id, Path(string_field(row, "project")), self.log_root)
+            if call:
+                budget.model_policy().check_data("internal")
             budget.reserve(f"{run_id}/{stage}", call=call)
 
     def _once(self, run_id: str, stage: str, execute: Callable[[], Document]) -> Document:
@@ -171,7 +176,11 @@ class MongoFixWorkflow:
         # A controller crash leaves this claim in place, even if the CLI outlives it.
         result: Document
         try:
-            with monitor_cancellation(lambda: self._check_cancel(run_id)):
+            binding = self.runs.find_one({"_id": run_id}, {"project_id": 1, "project": 1}) or {}
+            project = binding.get("project_id")
+            library = (ProjectSkills(project, Path(string_field(binding, "project")), self.log_root).activate()
+                       if isinstance(project, str) else nullcontext())
+            with library, monitor_cancellation(lambda: self._check_cancel(run_id)):
                 result = execute()
             if result.get("status") != "ready_for_review":
                 # Arbitrate completion and /stop on the same run before publishing a terminal result.
@@ -181,7 +190,7 @@ class MongoFixWorkflow:
                 if sealed.matched_count != 1:
                     self._check_cancel(run_id)
                     raise RecoveryError(f"{operation}: missing run")
-        except ProjectLimitReached:
+        except (ProjectDataDenied, ProjectLimitReached):
             # The call reservation runs before the native process starts. Release only our claim.
             fence = self.lease.stage_filter() if self.lease is not None else {}
             _ = self.executions.delete_one({"_id": operation, "state": "started", **fence})

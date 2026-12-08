@@ -1,0 +1,351 @@
+"""Google Drive v3 binary delivery and project-scoped OAuth credentials."""
+
+import mimetypes
+import re
+from pathlib import Path
+from typing import final
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from pydantic import Field, SecretStr
+from pymongo.database import Database
+
+from core.credential_vault import CredentialVault
+from core.documents import (
+    Document,
+    document,
+    is_string_list,
+    load_document,
+    string_field,
+)
+from core.emergency import check_running, private_state_dir
+from core.locks import locked
+from core.team_policy import PolicyModel, digest, safe_name
+from core.vault_keys import VaultKeys, vault_directory
+
+API = "https://www.googleapis.com/drive/v3/files"
+UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+TOKEN = "https://oauth2.googleapis.com/token"
+SCOPE = "https://www.googleapis.com/auth/drive.file"
+FOLDER = "application/vnd.google-apps.folder"
+FIELDS = "id,name,parents,sha256Checksum,trashed"
+
+
+class DriveError(ValueError):
+    """Safe to display. Never include a token, upload URL or provider response body."""
+
+    def __init__(self, message: str, *, retry: bool = False):
+        super().__init__(message)
+        self.retry: bool = retry
+
+
+class AuthorizationExpired(DriveError):
+    pass
+
+
+def drive_id(value: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", value):
+        raise DriveError("Invalid Google Drive file ID")
+    return value
+
+
+def checked(reply: httpx.Response) -> httpx.Response:
+    if not reply.is_success:
+        code = reply.status_code
+        raise DriveError(
+            f"Google returned HTTP {code}", retry=code in (403, 408, 429) or code >= 500
+        )
+    return reply
+
+
+class OAuthGrant(PolicyModel):
+    client_id: str
+    client_secret: str = Field(repr=False)
+    refresh_token: str = Field(repr=False)
+
+    def access(self, client: httpx.Client) -> str:
+        reply = client.post(
+            TOKEN, data={**self.model_dump(), "grant_type": "refresh_token"}
+        )
+        if reply.status_code in (400, 401):
+            raise AuthorizationExpired(
+                "Reconnect this project to the same Drive folder"
+            )
+        _ = checked(reply)
+        return string_field(load_document(reply.content), "access_token")
+
+
+class FolderBinding(PolicyModel):
+    connection: str
+    folder: str
+
+
+@final
+class DriveProject:
+    def __init__(self, db: Database[Document], project: str, workspace: Path):
+        self.db = db
+        self.project = safe_name(project)
+        self.key = digest([project, str(workspace.resolve())])
+
+    def binding(self) -> FolderBinding | None:
+        row = self.db.drive_projects.find_one(
+            {"_id": self.key}, {"_id": 0, "connection": 1, "folder": 1}
+        )
+        return FolderBinding.model_validate(row) if row else None
+
+    def lock(self):
+        return locked(private_state_dir() / ("drive-" + self.key + ".lock"))
+
+    def vault(self, connection: str) -> CredentialVault:
+        return CredentialVault(
+            self.db,
+            VaultKeys(vault_directory()),
+            "drive-delivery",
+            self.project,
+            self.key,
+            connection,
+        )
+
+    def connect_fixed(
+        self, drive: "Drive", grant: OAuthGrant, version: int, name: str
+    ) -> FolderBinding:
+        # Enrollment is rare. Serialize it across projects that may use the same personal Drive.
+        with locked(private_state_dir() / "drive-folder-setup.lock"):
+            owner = drive.owner_id()
+            old = self.binding()
+            folders = self.db.drive_folders
+            child_key = "project:" + digest([owner, self.key])
+            if old and not folders.find_one(
+                {"_id": {"$in": [owner, child_key]}, "folder": old.folder}, {"_id": 1}
+            ):
+                raise DriveError(
+                    "Reconnect with the Google account used to bind this project"
+                )
+            root = self._ensure_folder(drive, owner, name)
+            child = self._ensure_folder(drive, child_key, self.project, root)
+            if old and old.folder == root:
+                # Admission snapshots the destination. Let earlier root-bound runs finish first.
+                with locked(private_state_dir() / "actions.lock"):
+                    check_running()
+                    if self.db.workflow_runs.find_one(
+                        {
+                            "drive_delivery.binding": old.model_dump(),
+                            "drive_delivery.state": {
+                                "$in": ["pending", "retry", "needs_authorization"]
+                            },
+                            "$or": [
+                                {"queue.state": {"$ne": "done"}},
+                                {"queue.outcome": "completed"},
+                            ],
+                        },
+                        {"_id": 1},
+                    ):
+                        _ = self.connect(old.folder, grant, version)
+                        raise DriveError(
+                            "Retry setup after pending deliveries to the original folder finish"
+                        )
+                    return self.connect(child, grant, version)
+            return self.connect(child, grant, version)
+
+    def _ensure_folder(
+        self, drive: "Drive", key: str, name: str, parent: str | None = None
+    ) -> str:
+        folders = self.db.drive_folders
+        saved: Document | None = folders.find_one({"_id": key})
+        if saved is None:
+            if not name.strip():
+                raise DriveError("Enter a name for the delivery folder")
+            # Save the ID before the remote write so retries reuse the original folder.
+            saved = {
+                "_id": key,
+                "folder": drive.allocate(1)[0],
+                "name": name.strip(),
+                "created": False,
+            }
+            _ = folders.insert_one(saved)
+        folder = string_field(saved, "folder")
+        if not saved["created"]:
+            drive.create_folder(folder, string_field(saved, "name"), parent or "root")
+        _ = drive.folder_name(folder, parent)
+        if not saved["created"]:
+            _ = folders.update_one(
+                {"_id": key, "folder": folder}, {"$set": {"created": True}}
+            )
+        return folder
+
+    def connect(self, folder: str, grant: OAuthGrant, version: int) -> FolderBinding:
+        with self.lock():
+            old = self.binding()
+            # Reauthorizing the same folder also lets its interrupted deliveries resume.
+            if old and old.folder == folder:
+                vault = self.vault(old.connection)
+                vault.replace_secret(
+                    SecretStr(grant.model_dump_json()), vault.for_handler()
+                )
+                _ = self.db.workflow_runs.update_many(
+                    {
+                        "project_id": self.project,
+                        "drive_delivery.binding": old.model_dump(),
+                        "drive_delivery.state": "needs_authorization",
+                    },
+                    {
+                        "$set": {
+                            "drive_delivery.state": "pending",
+                            "drive_delivery.next": 0,
+                        },
+                        "$unset": {"drive_delivery.error": ""},
+                    },
+                )
+                return old
+            new = FolderBinding(connection=uuid4().hex, folder=drive_id(folder))
+            vault = self.vault(new.connection)
+            _ = vault.store(SecretStr(grant.model_dump_json()), version)
+            _ = self.db.drive_projects.replace_one(
+                {"_id": self.key}, new.model_dump(), upsert=True
+            )
+            if old:
+                _ = self.vault(old.connection).revoke()
+            return new
+
+    def disconnect(self) -> None:
+        with locked(private_state_dir() / "drive-folder-setup.lock"), self.lock():
+            old = self.binding()
+            if old:
+                _ = self.db.drive_projects.delete_one({"_id": self.key})
+                _ = self.vault(old.connection).revoke()
+
+
+@final
+class Drive:
+    def __init__(self, client: httpx.Client, token: str):
+        self.client = client
+        self.headers = {"Authorization": "Bearer " + token}
+
+    def owner_id(self) -> str:
+        reply = checked(
+            self.client.get(
+                "https://www.googleapis.com/drive/v3/about",
+                params={"fields": "user(permissionId)"},
+                headers=self.headers,
+            )
+        )
+        return drive_id(
+            string_field(document(load_document(reply.content)["user"]), "permissionId")
+        )
+
+    def create_folder(self, folder: str, name: str, parent: str) -> None:
+        check_running()
+        reply = self.client.post(
+            API,
+            params={"fields": "id"},
+            headers=self.headers,
+            json={
+                "id": drive_id(folder),
+                "name": name,
+                "mimeType": FOLDER,
+                "parents": [drive_id(parent)],
+            },
+        )
+        if reply.status_code != 409:
+            _ = checked(reply)
+
+    def folder_name(self, folder: str, parent: str | None = None) -> str:
+        reply = checked(
+            self.client.get(
+                API + "/" + drive_id(folder),
+                headers=self.headers,
+                params={
+                    "fields": "name,mimeType,parents,capabilities(canAddChildren),trashed,driveId"
+                },
+            )
+        )
+        obj = load_document(reply.content)
+        if (
+            obj.get("mimeType") != FOLDER
+            or obj.get("trashed") is not False
+            or obj.get("driveId")
+            or document(obj["capabilities"]).get("canAddChildren") is not True
+        ):
+            raise DriveError(
+                "The fixed delivery folder is no longer writable in My Drive"
+            )
+        if parent is not None and obj.get("parents") != [parent]:
+            raise DriveError("The project folder has moved outside the delivery folder")
+        return string_field(obj, "name")
+
+    def allocate(self, count: int) -> list[str]:
+        reply = checked(
+            self.client.get(
+                API + "/generateIds",
+                headers=self.headers,
+                params={"count": count, "space": "drive"},
+            )
+        )
+        ids = load_document(reply.content).get("ids")
+        if not is_string_list(ids) or len(set(ids)) != count or len(ids) != count:
+            raise DriveError("Google returned an invalid file ID allocation")
+        return [drive_id(item) for item in ids]
+
+    def upload(
+        self, ident: str, folder: str, name: str, path: Path, sha256: str
+    ) -> None:
+        url = API + "/" + drive_id(ident)
+        params = {"fields": FIELDS}
+        reply = self.client.get(url, params=params, headers=self.headers)
+        if reply.status_code == 404:
+            check_running()
+            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            init = self.client.post(
+                UPLOAD,
+                params={**params, "uploadType": "resumable"},
+                headers={
+                    **self.headers,
+                    "X-Upload-Content-Type": mime,
+                    "X-Upload-Content-Length": str(path.stat().st_size),
+                },
+                json={
+                    "id": ident,
+                    "name": name,
+                    "parents": [drive_id(folder)],
+                    "mimeType": mime,
+                },
+            )
+            if init.status_code != 409:
+                location = checked(init).headers["location"]
+                parts = urlsplit(location)
+                if (parts.scheme, parts.netloc, parts.path) != (
+                    "https",
+                    "www.googleapis.com",
+                    "/upload/drive/v3/files",
+                ):
+                    raise DriveError("Invalid Google resumable upload endpoint")
+                check_running()
+                with path.open("rb") as stream:
+                    sent = self.client.put(
+                        location,
+                        content=iter(lambda: stream.read(1024 * 1024), b""),
+                        headers={
+                            **self.headers,
+                            "Content-Type": mime,
+                            "Content-Length": str(path.stat().st_size),
+                        },
+                    )
+                if sent.status_code in (308, 404, 410):
+                    raise DriveError("Resumable upload interrupted", retry=True)
+                if sent.status_code != 409:
+                    _ = checked(sent)
+            reply = self.client.get(url, params=params, headers=self.headers)
+            if reply.status_code == 404:
+                raise DriveError(
+                    "Waiting for Google to confirm the uploaded file", retry=True
+                )
+        obj = load_document(checked(reply).content)
+        if (
+            obj.get("id") != ident
+            or obj.get("parents") != [folder]
+            or obj.get("name") != name
+            or obj.get("trashed") is not False
+            or obj.get("sha256Checksum") != sha256
+        ):
+            raise DriveError("Drive file differs from the verified deliverable")

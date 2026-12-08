@@ -20,7 +20,10 @@ import { Desktops } from "./pages/Desktops";
 import { Events, Publications, Sessions, Usage } from "./pages/Records";
 import { Models } from "./pages/Models";
 import { ProjectLimits } from "./pages/ProjectLimits";
+import { ProjectSkills } from "./pages/ProjectSkills";
+import { ProjectMembers } from "./pages/ProjectMembers";
 import { ProjectPermissions } from "./pages/ProjectPermissions";
+import { ProjectModelPolicy } from "./pages/ProjectModelPolicy";
 import { ProjectWorkers } from "./pages/ProjectWorkers";
 import { Accounts, Drafts } from "./pages/Publishing";
 import { Tasks } from "./pages/Tasks";
@@ -59,6 +62,7 @@ const NAV: { title: string; admin?: boolean; items: [string, string][] }[] = [
     title: "团队",
     items: [
       ["agents", "智能体"],
+      ["skills", "项目技能"],
       ["sessions", "会话"],
       ["usage", "用量"],
     ],
@@ -75,7 +79,9 @@ const NAV: { title: string; admin?: boolean; items: [string, string][] }[] = [
     title: "项目设置",
     admin: true,
     items: [
+      ["members", "项目成员"],
       ["workers", "项目 Worker"],
+      ["model-policy", "模型与数据权限"],
       ["permissions", "项目权限"],
       ["limits", "项目限额"],
     ],
@@ -261,8 +267,13 @@ function Console({
   const admin = state.admin;
   const stopped = state.status === "stopped";
   const projects = useMemo(
-    () => (known.data ? [...new Set([...known.data, ...added])] : null),
-    [known.data, added],
+    () =>
+      known.data
+        ? admin
+          ? [...new Set([...known.data, ...added])]
+          : known.data
+        : null,
+    [known.data, added, admin],
   );
   const project = projects?.includes(route.project) ? route.project : "";
   const page =
@@ -347,7 +358,10 @@ function Console({
     accounts: () => <Accounts />,
     drafts: () => <Drafts />,
     publications: () => <Publications />,
+    "model-policy": () => <ProjectModelPolicy />,
     workers: () => <ProjectWorkers project={project} api={api} />,
+    members: () => <ProjectMembers />,
+    skills: () => <ProjectSkills />,
     permissions: () => <ProjectPermissions project={project} api={api} />,
     limits: () => <ProjectLimits project={project} api={api} />,
     models: () => <Models />,
@@ -393,10 +407,12 @@ function Console({
                 ))}
               </select>
             </label>
-            <Button small onClick={() => setCreating(true)}>
-              <Icon name="plus" size={12} />
-              创建项目
-            </Button>
+            {admin && (
+              <Button small onClick={() => setCreating(true)}>
+                <Icon name="plus" size={12} />
+                创建项目
+              </Button>
+            )}
           </div>
           <nav className="grid gap-3" aria-label="主导航">
             {NAV.filter((group) => admin || !group.admin).map((group) => (
@@ -450,7 +466,7 @@ function Console({
         <main className="page">
           <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <p className="hint">项目 / {project || "尚未创建"}</p>
+              <p className="hint">项目 / {project || "暂无可用项目"}</p>
               <h1 className="text-xl font-semibold">{TITLES[page]}</h1>
             </div>
             <div className="flex items-center gap-2">
@@ -508,12 +524,21 @@ function Console({
             ) : !projects ? null : !project ? (
               <div className="card">
                 <Empty
-                  title="还没有项目"
-                  hint="创建一个项目后，就可以在这里提交任务、查看进展和审批动作。"
+                  title={admin ? "还没有项目" : "暂无已分配项目"}
+                  hint={
+                    admin
+                      ? "创建项目后可在「项目成员」中分配给用户。"
+                      : "请联系超级用户分配项目。"
+                  }
                   action={
-                    <Button variant="primary" onClick={() => setCreating(true)}>
-                      创建项目
-                    </Button>
+                    admin && (
+                      <Button
+                        variant="primary"
+                        onClick={() => setCreating(true)}
+                      >
+                        创建项目
+                      </Button>
+                    )
                   }
                 />
               </div>
@@ -525,17 +550,19 @@ function Console({
           </div>
         </main>
       </div>
-      <CreateProject
-        open={creating}
-        onClose={() => setCreating(false)}
-        onCreated={(name, directory) => {
-          setCreating(false);
-          setAdded((list) => [...list, name]);
-          setCreated({ name, directory });
-          known.reload();
-          navigate({ project: name, page });
-        }}
-      />
+      {admin && (
+        <CreateProject
+          open={creating}
+          onClose={() => setCreating(false)}
+          onCreated={(name, directory) => {
+            setCreating(false);
+            setAdded((list) => [...list, name]);
+            setCreated({ name, directory });
+            known.reload();
+            navigate({ project: name, page });
+          }}
+        />
+      )}
     </AppContext.Provider>
   );
 }

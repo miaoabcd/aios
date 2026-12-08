@@ -324,13 +324,13 @@ class ControlTests(ManagementFixture):
         self.assertTrue((ctx.project / ".git/HEAD").is_file())
         self.assertEqual(ctx.artifact_root, root / "alpha/artifacts")
         self.assertTrue((root / "alpha/artifacts").is_dir())
-        other = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="another"))
+        other = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="another", admin=True))
         independent = Path(string_field(other.create("alpha"), "directory"))
         self.assertEqual(independent.parent, root)
         self.assertNotEqual(independent, root / "alpha")
         self.assertEqual(str(independent), other.create("alpha")["directory"])
         _ = (root / "alpha").rename(root / "temporarily-moved")
-        third = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="third"))
+        third = Control(self.db, ctl.cfg, ctl.policy, Identity(principal="third", admin=True))
         self.assertNotEqual(third.create("alpha")["directory"], str(root / "alpha"))
         self.assertFalse((root / "alpha").exists())
         (root / "mine").mkdir()
@@ -363,6 +363,220 @@ class ControlTests(ManagementFixture):
         self.assertEqual(ctl.create("legacy"), {"project_id": "legacy"})
         self.assertEqual(ctl.context("legacy").project, old_binding.project)
         self.assertFalse((root / "legacy").exists())
+
+    def test_project_assignments_are_shared_by_console_bot_and_worker(self):
+        admin = self.control()
+        name = self.root.name
+        legacy = name + "-legacy"
+        actors = {
+            "admin": admin.actor.model_copy(
+                update={"projects": frozenset({"p", name, legacy})}
+            ),
+            "first": Identity(principal="member-one"),
+            "second": Identity(principal="member-two", projects=frozenset({"p"})),
+            "service": Identity(principal="assignment-service", service=True),
+        }
+        tokens = {role: ("membership-token-" + role) * 3 for role in actors}
+        access = Access(
+            tokens={
+                hashlib.sha256(tokens[role].encode()).hexdigest(): actor
+                for role, actor in actors.items()
+            },
+            telegram={
+                "601": actors["admin"],
+                "602": actors["first"],
+                "603": actors["second"],
+            },
+            bot_id=700,
+        )
+        self.addCleanup(
+            lambda: self.db.project_assignments.delete_many(
+                {"principal": {"$in": ["member-one", "member-two"]}}
+            )
+        )
+        self.addCleanup(
+            lambda: self.db.control_projects.delete_many(
+                {"name": {"$in": [name, legacy]}}
+            )
+        )
+        with (
+            TestClient(application(self.db, admin.cfg, admin.policy, access)) as http,
+            platform() as (origin, _, calls),
+        ):
+            gateway = Gateway(
+                self.db, admin.cfg, admin.policy, access, Bot("fixture", origin)
+            )
+
+            def send(chat: int, number: int, command: str) -> str:
+                gateway.message(
+                    {
+                        "message": {
+                            "message_id": number,
+                            "chat": {"id": chat, "type": "private"},
+                            "from": {"id": chat, "is_bot": False},
+                            "text": command,
+                        }
+                    }
+                )
+                return string_field(calls[-1], "text")
+
+            def headers(role: str) -> dict[str, str]:
+                return {"Authorization": "Bearer " + tokens[role]}
+
+            def projects(role: str) -> list[str]:
+                response = http.get("/projects", headers=headers(role))
+                self.assertEqual(response.status_code, 200)
+                return TypeAdapter(list[str]).validate_json(response.content)
+
+            members = "/projects/" + name + "/members"
+            for role in ("first", "second", "service"):
+                self.assertEqual(
+                    http.post(
+                        "/projects", headers=headers(role), json={"name": name}
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    http.get(members, headers=headers(role)).status_code, 403
+                )
+                self.assertEqual(
+                    http.put(
+                        members + "/member-one",
+                        headers=headers(role),
+                        json={"assigned": True},
+                    ).status_code,
+                    403,
+                )
+            self.assertIn("未获受理", send(602, 1, "/new " + name))
+            self.assertFalse((Path.home() / "work/agentWorks" / name).exists())
+            self.assertEqual(
+                http.post(
+                    "/projects", headers=headers("admin"), json={"name": name}
+                ).status_code,
+                200,
+            )
+            self.assertEqual(projects("first"), [])
+            self.assertEqual(projects("second"), ["p"])
+            self.assertIn("未获受理", send(602, 2, "/use " + name))
+            self.assertIn("member-one", send(601, 10, "/unassign " + name + " 602"))
+            self.assertIsNone(
+                self.db.project_assignments.find_one(
+                    {"principal": "member-one", "name": name}
+                )
+            )
+            self.assertIn("member-one", send(601, 3, "/assign " + name + " 602"))
+            self.assertEqual(projects("first"), [name])
+            self.assertEqual(
+                http.get("/projects/" + name, headers=headers("second")).status_code,
+                403,
+            )
+            self.assertIn(name, send(602, 4, "/use " + name))
+            member_cfg = gateway.control(602).config(name)
+            self.assertEqual(
+                member_cfg.projects[name], admin.config(name).projects[name]
+            )
+            self.assertEqual(
+                member_cfg.permission_project(name),
+                admin.config(name).permission_project(name),
+            )
+            self.assertEqual(member_cfg.principal_id, "member-one")
+            task = {
+                "project": name,
+                "request": "assigned-task",
+                "task": {"objective": "整理项目说明", "mode": "single"},
+            }
+            self.assertEqual(
+                http.post("/tasks", headers=headers("first"), json=task).status_code,
+                200,
+            )
+            self.assertIn("未获受理", send(602, 8, "/assign " + name + " 603"))
+            self.assertEqual(
+                http.put(
+                    members + "/member-two",
+                    headers=headers("admin"),
+                    json={"assigned": True},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                gateway.control(603).context(name).project,
+                member_cfg.projects[name].project,
+            )
+            second_tasks = http.get(
+                "/tasks", headers=headers("second"), params={"project": name}
+            )
+            self.assertEqual(second_tasks.status_code, 200)
+            self.assertEqual(
+                TypeAdapter(list[Document]).validate_json(second_tasks.content), []
+            )
+            for target in ("unknown-account", "admin", "assignment-service"):
+                self.assertEqual(
+                    http.put(
+                        members + "/" + target,
+                        headers=headers("admin"),
+                        json={"assigned": True},
+                    ).status_code,
+                    409,
+                )
+            self.assertEqual(
+                http.put(
+                    members + "/member-one",
+                    headers=headers("admin"),
+                    json={"assigned": False},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(projects("first"), [])
+            self.assertEqual(
+                http.get(
+                    "/tasks", params={"project": name}, headers=headers("first")
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                http.post("/tasks", headers=headers("first"), json=task).status_code,
+                403,
+            )
+            self.assertIn("已分配项目", send(602, 5, "/tasks"))
+            self.assertEqual(
+                http.put(
+                    "/projects/p/members/member-one",
+                    headers=headers("admin"),
+                    json={"assigned": True},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(projects("first"), ["p"])
+            self.assertIn("member-two", send(601, 6, "/unassign p 603"))
+            self.assertIn("member-two", send(601, 9, "/unassign " + name + " 603"))
+            self.assertEqual(projects("second"), [])
+            # A legacy private registration alone no longer grants its former creator access.
+            binding = admin.cfg.projects["p"].model_copy(update={"project_id": legacy})
+            _ = self.db.control_projects.insert_one(
+                {
+                    "name": legacy,
+                    "principal_id": "member-two",
+                    "binding": binding.model_dump(mode="json"),
+                }
+            )
+            self.assertEqual(
+                http.get("/projects/" + legacy, headers=headers("second")).status_code,
+                403,
+            )
+            self.assertEqual(
+                http.post(
+                    "/projects", headers=headers("admin"), json={"name": legacy}
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.db.control_projects.count_documents({"name": legacy}), 1
+            )
+            self.assertIn("member-two", send(601, 7, "/assign " + legacy + " 603"))
+            self.assertEqual(
+                http.get("/projects/" + legacy, headers=headers("second")).status_code,
+                200,
+            )
 
     def test_dynamic_project_browser_uses_its_owners_permissions(self):
         ctl = self.control()
@@ -1148,7 +1362,9 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
             send(802, 2, "/help")
             user_help = string_field(calls[-1], "text")
             self.assertIn("/projects", user_help)
-            self.assertIn("/new", user_help)
+            self.assertNotIn("/new", user_help)
+            self.assertNotIn("/assign", user_help)
+            self.assertIn("/assign", admin_help)
             self.assertIn("/fix", user_help)
             self.assertNotIn("/permissions", user_help)
             self.assertNotIn("/stopall", user_help)

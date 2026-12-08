@@ -145,6 +145,8 @@ class BrowserRuntimeTest(WorkspaceTest):
         }
         chrome = chrome_executable()
         output = self.root / "profiles"
+        delivery = self.root / "task-output"
+        delivery.mkdir(mode=0o700)
 
         async def visit(
             worker: str, project: str, persistent: bool, *, editing: bool = False
@@ -162,6 +164,8 @@ class BrowserRuntimeTest(WorkspaceTest):
             flags += ["--resource-root", str(self.root / "resource-locks")]
             if editing:
                 flags += [
+                    "--output-dir",
+                    str(delivery),
                     "--display",
                     str(desktop.policy.display),
                     "--authority",
@@ -299,11 +303,11 @@ class BrowserRuntimeTest(WorkspaceTest):
                 self.assertTrue(
                     any(
                         p.read_bytes() == b"verified fixture\n"
-                        for p in (output / project).glob("artifacts-*/*")
+                        for p in delivery.iterdir()
                         if p.is_file() and p.suffix == ".txt"
                     )
                 )
-                proof = next((output / project).glob("artifacts-*/proof.png"))
+                proof = delivery / "proof.png"
                 self.assertTrue(proof.read_bytes().startswith(b"\x89PNG"))
                 evidence = os.environ.get("AIOS_BROWSER_EVIDENCE")
                 if evidence:

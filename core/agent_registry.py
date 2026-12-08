@@ -17,6 +17,7 @@ from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document, load_document
 from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.project_models import ProjectDataDenied
 from core.project_workers import ProjectWorkers
 from core.team_policy import Agent, DataClass, Management, Role, digest
 from core.tool_receipts import audited, observations
@@ -104,6 +105,7 @@ class Registry:
         expected: str | None = None,
         *,
         url: str | None = None,
+        data_class: DataClass | None = None,
         timeout: float = 120,
     ) -> Document:
         agent = self.policy.agents[name]
@@ -121,6 +123,9 @@ class Registry:
             raise WorkerBlocked(
                 "An operator probe requires a registered GUI resource and an observed verification string"
             )
+        classification: DataClass = data_class or ("internal" if resource else "public")
+        if classification not in agent.data_classes:
+            raise WorkerBlocked("Worker does not accept this probe data class")
         state = "unavailable"
         version = ""
         nonce = secrets.token_hex(12)
@@ -128,7 +133,7 @@ class Registry:
             exe = shutil.which(agent.engine, path=self.path)
             if not exe or not agent.home.is_dir():
                 raise WorkerBlocked("CLI or HOME unavailable")
-            with self.permit(agent), tempfile.TemporaryDirectory() as wd:
+            with self.permit(agent, data=classification), tempfile.TemporaryDirectory() as wd:
                 with native_runtime(agent, Path(wd), self.path, None, 15) as (
                     wrap,
                     _tools,
@@ -201,6 +206,8 @@ class Registry:
                         )
                     if valid:
                         state = "ready"
+        except ProjectDataDenied:
+            raise
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             state = "unavailable"
         attestation = {
@@ -381,13 +388,15 @@ class Registry:
         if not self.eligible(name, role, data, model):
             raise WorkerBlocked(f"Worker unavailable for {role}: {name}")
         agent = self.agent(name)
-        with self.permit(agent, operation=operation):
+        with self.permit(agent, data=data, operation=operation):
             yield agent
 
     @contextmanager
     def permit(
-        self, agent: Agent, *, operation: str | None = None
+        self, agent: Agent, *, data: DataClass, operation: str | None = None
     ) -> Generator[None, None, None]:
+        if self.budget is not None:
+            self.budget.model_policy().check_data(data)
         # Shared across projects, policy revisions and aliases of this native worker HOME.
         key = digest([agent.engine, str(agent.home.resolve())])
         permit = uuid4().hex

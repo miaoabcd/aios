@@ -17,6 +17,7 @@ from typing_extensions import override
 
 from core.emergency import state_dir
 from core.native_login import login_path, private_login
+from core.project_skills import MOUNT, active_skills
 from core.team_policy import Agent
 from core.vault_keys import vault_directory
 from tools.browser.inside import PROXY_URL, origin_socket
@@ -140,6 +141,8 @@ def native_runtime(
         "PATH",
         "/opt/bin:/usr/bin:/bin",
     ]
+    if skills := active_skills.get():
+        args += ["--ro-bind", str(skills.directory), MOUNT]
     with exe.open("rb") as stream:
         header = stream.read(200).split(b"\n", 1)[0]
     entry = "/opt/bin/" + agent.engine

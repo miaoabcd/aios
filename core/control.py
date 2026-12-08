@@ -21,9 +21,11 @@ from core.documents import Document, document, is_document, string_field
 from core.emergency import action_window, private_state_dir, stop_jobs
 from core.identifiers import Name
 from core.locks import locked
-from core.model_manager import PROBE
+from core.model_manager import PROBE, ModelManager
 from core.project_budget import ProjectBudget, ProjectLimits
+from core.project_models import ProjectModels
 from core.project_permissions import PermissionEdit, PermissionView, project_permissions
+from core.project_skills import Package, ProjectSkills
 from core.project_workers import ProjectWorkers
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 from tools.team import Arguments, execute
@@ -61,6 +63,16 @@ class Access(PolicyModel):
     tokens: dict[str, Identity]
     telegram: dict[str, Identity] = Field(default_factory=dict)
     bot_id: int | None = None
+
+    def ordinary_users(self) -> dict[str, list[Identity]]:
+        """Group registered logins by principal; privileged identities are not assignees."""
+        identities = [*self.tokens.values(), *self.telegram.values()]
+        privileged = {i.principal for i in identities if i.admin or i.service}
+        users: dict[str, list[Identity]] = {}
+        for identity in identities:
+            if identity.principal not in privileged:
+                users.setdefault(identity.principal, []).append(identity)
+        return users
 
     def authenticate(self, token: str) -> Identity:
         sha = hashlib.sha256(token.encode()).hexdigest()
@@ -133,26 +145,175 @@ class Control:
             raise PermissionError("Human operator required")
 
     def projects(self) -> list[str]:
-        dynamic = self.db.control_projects.find(
-            {"principal_id": self.actor.principal}, {"name": 1}
-        )
-        return sorted(
-            set(self.actor.projects & self.cfg.projects.keys())
-            | {string_field(row, "name") for row in dynamic}
-        )
+        names = set(self.actor.projects & self.cfg.projects.keys())
+        if self.actor.service:
+            return sorted(names)
+        if self.actor.admin:
+            owners: dict[str, set[str]] = {}
+            managed = {
+                "$or": [
+                    {"principal_id": self.actor.principal},
+                    {"name": {"$in": list(self.actor.projects)}},
+                ]
+            }
+            for row in self.db.control_projects.find(
+                managed, {"name": 1, "principal_id": 1}
+            ):
+                owners.setdefault(string_field(row, "name"), set()).add(
+                    string_field(row, "principal_id")
+                )
+            return sorted(
+                names
+                | {
+                    name
+                    for name, people in owners.items()
+                    if name not in self.cfg.projects
+                    and (len(people) == 1 or self.actor.principal in people)
+                }
+            )
+        for grant in self.db.project_assignments.find(
+            {"principal": self.actor.principal}
+        ):
+            name = string_field(grant, "name")
+            if grant["assigned"] and (grant["owner"] is None) == (
+                name in self.cfg.projects
+            ):
+                names.add(name)
+            else:
+                names.discard(name)
+        return sorted(names)
+
+    def _project_source(self, name: str) -> Document | None:
+        """Resolve an accessible binding. None denotes a project in the deployment configuration."""
+        if self.actor.service:
+            if name in self.cfg.projects and name in self.actor.projects:
+                return None
+            raise PermissionError("Project unavailable")
+        if self.actor.admin:
+            if name in self.cfg.projects:
+                if name in self.actor.projects:
+                    return None
+                raise PermissionError("Project unavailable")
+            own = self.db.control_projects.find_one(
+                {"name": name, "principal_id": self.actor.principal}
+            )
+            if own is not None:
+                return own
+            if name in self.actor.projects:
+                matches = list(self.db.control_projects.find({"name": name}).limit(2))
+                if len(matches) == 1:
+                    return matches[0]
+        else:
+            grant = self.db.project_assignments.find_one(
+                {"_id": digest([self.actor.principal, name])}
+            )
+            if name in self.cfg.projects:
+                if (grant is None and name in self.actor.projects) or (
+                    grant and grant["assigned"] and grant["owner"] is None
+                ):
+                    return None
+            elif grant and grant["assigned"] and grant["owner"] is not None:
+                row = self.db.control_projects.find_one(
+                    {"name": name, "principal_id": grant["owner"]}
+                )
+                if row is not None:
+                    return row
+        raise PermissionError("Project unavailable")
+
+    def members(self, project: str, access: Access) -> list[Document]:
+        self.admin()
+        source = self._project_source(safe_name(project))
+        owner = source["principal_id"] if source else None
+        grants = {
+            string_field(row, "principal"): row
+            for row in self.db.project_assignments.find({"name": project})
+        }
+        members: list[Document] = []
+        for principal, logins in sorted(access.ordinary_users().items()):
+            grant = grants.get(principal)
+            assigned = (
+                (grant["owner"] == owner and grant["assigned"])
+                if grant
+                else (
+                    source is None
+                    and any(project in login.projects for login in logins)
+                )
+            )
+            members.append(
+                {
+                    "principal": principal,
+                    "assigned": assigned,
+                    "telegram_ids": sorted(
+                        chat
+                        for chat, login in access.telegram.items()
+                        if login.principal == principal
+                    ),
+                }
+            )
+        return members
+
+    def assign(
+        self, project: str, principal: str, assigned: bool, access: Access
+    ) -> Document:
+        self.admin()
+        logins = access.ordinary_users().get(principal)
+        if not logins:
+            raise ValueError("Choose a registered ordinary user")
+        name = safe_name(project)
+        receipt: Document = {
+            "project": name,
+            "principal": principal,
+            "assigned": assigned,
+        }
+        with action_window(), locked(private_state_dir() / "create-project.lock"):
+            source = self._project_source(name)
+            owner = source["principal_id"] if source else None
+            key = digest([principal, name])
+            previous = self.db.project_assignments.find_one({"_id": key})
+            if (
+                not assigned
+                and previous is None
+                and (
+                    source is not None
+                    or all(name not in login.projects for login in logins)
+                )
+            ):
+                return receipt
+            # Task history is keyed by principal and project name. Keep that identity bound to one workspace.
+            if (previous and previous["owner"] != owner) or (
+                source
+                and owner != principal
+                and self.db.control_projects.find_one(
+                    {"name": name, "principal_id": principal}, {"_id": 1}
+                )
+            ):
+                raise ValueError("This user has a different project with the same name")
+            _ = self.db.project_assignments.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "principal": principal,
+                        "name": name,
+                        "owner": owner,
+                        "assigned": assigned,
+                    }
+                },
+                upsert=True,
+            )
+        return receipt
 
     def create(self, name: str) -> Document:
-        self.human()
+        self.admin()
         name = safe_name(name)
         if name in self.cfg.projects:
-            if name not in self.actor.projects:
-                raise PermissionError("Project unavailable")
+            _ = self._project_source(name)
             return {"project_id": name}
         key = digest([self.actor.principal, name])
         with action_window(), locked(private_state_dir() / "create-project.lock"):
-            existing = self.db.control_projects.find_one(
-                {"principal_id": self.actor.principal, "name": name}, {"directory": 1}
-            )
+            try:
+                existing = self._project_source(name)
+            except PermissionError:
+                existing = None
             if existing is not None:
                 return (
                     {"project_id": name, "directory": existing["directory"]}
@@ -218,15 +379,9 @@ class Control:
 
     def config(self, project: str) -> Config:
         name = safe_name(project)
-        if name in self.cfg.projects:
-            if name not in self.actor.projects:
-                raise PermissionError("Project unavailable")
+        row = self._project_source(name)
+        if row is None:
             return self.cfg
-        row = self.db.control_projects.find_one(
-            {"principal_id": self.actor.principal, "name": name}
-        )
-        if not row:
-            raise PermissionError("Project unavailable")
         binding = ProjectBinding.model_validate_json(json.dumps(row["binding"]))
         raw_tools = document(row.get("project_tools", {}))
         permission_roots = self.cfg.permission_roots
@@ -258,10 +413,25 @@ class Control:
                 "permission_roots": permission_roots,
                 "permission_scopes": {
                     **self.cfg.permission_scopes,
-                    name: digest([self.actor.principal, name]),
+                    name: digest([string_field(row, "principal_id"), name]),
                 },
             }
         )
+
+    def skill_library(self, project: str) -> ProjectSkills:
+        self.human()
+        ctx = self.context(project)
+        return ProjectSkills(ctx.project_id, ctx.project, ctx.artifact_root)
+
+    def install_skill(self, project: str, package: Package) -> Document:
+        with action_window(), locked(private_state_dir() / "create-project.lock"):
+            return self.skill_library(project).install(package, self.actor.principal)
+
+    def remove_skill(self, project: str, name: str) -> None:
+        with action_window(), locked(private_state_dir() / "create-project.lock"):
+            self.skill_library(project).remove(
+                name, self.actor.principal, self.actor.admin
+            )
 
     def workers(self, project: str, edit: ProjectWorkers | None = None) -> Document:
         self.admin()
@@ -281,6 +451,24 @@ class Control:
                 }
                 for name, agent in self.policy.agents.items()
                 if agent.enabled
+            ],
+        }
+
+    def planning_policy(self, project: str, edit: ProjectModels | None = None) -> Document:
+        self.admin()
+        ctx = self.context(project)
+        key = ProjectWorkers.key(project, ctx.project)
+        if edit is not None:
+            edit.save(self.db, key, self.policy)
+        settings = edit if edit is not None else ProjectModels.load(self.db, key)
+        manager = ModelManager(self.db, self.policy)
+        return {
+            "settings": settings.model_dump(mode="json"),
+            "available": [
+                {"id": name, "model": manager.profile(name).model,
+                 "slot": slot, "classes": sorted(self.policy.profiles[name].classes)}
+                for slot, name in (("primary", self.policy.primary), ("fallback", self.policy.approved_fallback))
+                if name and self.policy.profiles[name].enabled
             ],
         }
 

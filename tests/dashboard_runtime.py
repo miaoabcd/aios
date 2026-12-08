@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import uvicorn
 from fastapi import FastAPI
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 from api.main import application
 from core.approvals import Approval
@@ -52,6 +52,76 @@ def serve(app: FastAPI) -> Generator[str, None, None]:
 
 
 class DashboardTests(CollaborationFixture):
+    def test_superuser_assigns_project_in_console(self):
+        tokens = {role: role * 40 for role in ("admin", "reader")}
+        access = Access.model_validate(
+            {
+                "tokens": {
+                    hashlib.sha256(token.encode()).hexdigest(): {
+                        "principal": role,
+                        "admin": role == "admin",
+                        "projects": ["p"] if role == "admin" else [],
+                    }
+                    for role, token in tokens.items()
+                }
+            }
+        )
+        with (
+            patch.dict(os.environ, {"AIOS_STATE_DIR": str(self.root / "state")}),
+            serve(
+                application(self.db, self.cfg, self.policy("http://127.0.0.1"), access)
+            ) as url,
+            sync_playwright() as pw,
+        ):
+            browser = pw.chromium.launch(
+                executable_path=str(chrome_executable()), headless=True
+            )
+            try:
+                page = browser.new_page()
+
+                def login(client: Page, role: str) -> None:
+                    client.get_by_label("访问令牌").fill(tokens[role])
+                    client.get_by_role("button", name="登录", exact=True).click()
+
+                _ = page.goto(url)
+                login(page, "admin")
+                _ = page.get_by_label("当前项目").select_option("p")
+                page.get_by_role("button", name="项目成员", exact=True).click()
+                page.get_by_role("button", name="分配给 reader", exact=True).click()
+                expect(
+                    page.get_by_role("button", name="收回 reader", exact=True)
+                ).to_be_visible()
+                member = browser.new_page()
+                _ = member.goto(url)
+                login(member, "reader")
+                expect(member.get_by_label("当前项目")).to_have_value("p")
+                expect(
+                    member.get_by_role("button", name="创建项目", exact=True)
+                ).to_have_count(0)
+                expect(
+                    member.get_by_role("button", name="项目成员", exact=True)
+                ).to_have_count(0)
+                member.get_by_role("button", name="项目技能", exact=True).click()
+                member.get_by_label("SKILL.md 或 ZIP 技能包").set_input_files({
+                    "name": "SKILL.md", "mimeType": "text/markdown",
+                    "buffer": b"---\nname: console-style\ndescription: Console upload\n---\nApply the template.\n",
+                })
+                member.get_by_role("button", name="上传并安装", exact=True).click()
+                expect(member.get_by_text("console-style", exact=True)).to_be_visible()
+                page.get_by_role("button", name="收回 reader", exact=True).click()
+                expect(
+                    page.get_by_role("button", name="分配给 reader", exact=True)
+                ).to_be_visible()
+                _ = member.reload()
+                login(member, "reader")
+                expect(member.get_by_text("暂无已分配项目", exact=True)).to_be_visible()
+                expect(member.get_by_label("任务内容")).to_have_count(0)
+            finally:
+                browser.close()
+                _ = self.db.project_assignments.delete_many(
+                    {"principal": "reader", "name": "p"}
+                )
+
     def test_limits_are_unlimited_by_default_and_scoped_to_the_selected_project(self):
         cfg = self.cfg
         other = cfg.projects["p"].model_copy(
@@ -99,6 +169,21 @@ class DashboardTests(CollaborationFixture):
                 expect(inherit).to_be_checked()
                 _ = current.select_option("p")
                 expect(model).to_have_value("project-model")
+                page.get_by_role("button", name="模型与数据权限", exact=True).click()
+                data = page.get_by_role("group", name="允许发送给规划模型和 Worker 的资料", exact=True)
+                inheritance = data.get_by_label("继承部署策略")
+                expect(inheritance).to_be_checked()
+                inheritance.uncheck()
+                data.get_by_label("内部资料").uncheck()
+                data.get_by_label("受限资料").uncheck()
+                page.get_by_role("button", name="保存权限").click()
+                expect(page.get_by_text("项目模型与数据权限已保存", exact=True)).to_be_visible()
+                _ = current.select_option("other")
+                expect(inheritance).to_be_checked()
+                _ = current.select_option("p")
+                expect(inheritance).not_to_be_checked()
+                expect(data.get_by_label("内部资料")).not_to_be_checked()
+                expect(data.get_by_label("公开资料")).to_be_checked()
                 limits = page.get_by_role("button", name="项目限额", exact=True)
                 limits.click()
                 calls = page.get_by_label("每日调用上限")

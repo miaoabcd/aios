@@ -226,6 +226,8 @@ class LocalPlanSubmission:
             if decision in ("cancel_requested", "cancelled"):
                 return {**progress, "status": str(decision)}, {}
             queue = run.get("queue")
+            if is_document(queue) and queue.get("state") == "waiting_policy":
+                return {**progress, "status": "waiting_policy"}, {}
             if is_document(queue) and queue.get("state") == "waiting_budget":
                 return {**progress, "status": "waiting_budget", "limit": string_field(queue, "limit")}, {}
             fields = {"_id": 0, "run_id": 1, "stage": 1, "state": 1, "result" if with_evidence else "result.status": 1}
@@ -251,7 +253,7 @@ class LocalPlanSubmission:
         progress = self.get_task_status(run_id)
         if progress["status"] == "cancelled":
             return progress
-        if progress["status"] not in ("accepted", "prepare_started", "ready_for_review", "review_started", "cancel_requested", "waiting_budget"):
+        if progress["status"] not in ("accepted", "prepare_started", "ready_for_review", "review_started", "cancel_requested", "waiting_budget", "waiting_policy"):
             raise ValueError("Only an admitted, unfinished task can be stopped")
         # Only one of terminal completion and /stop can acquire the open decision.
         updated = self.runs.update_one({**self._run_filter(), "decision": {"$exists": False}},
@@ -293,6 +295,8 @@ class LocalPlanSubmission:
 
         run_id = context.run_id
         saved = self.runs.find_one({"_id": run_id}, {"project_workers": 1, "engineer": 1, "reviewer": 1})
+        if saved is None:
+            self.budget.model_policy().check_data("internal")
         roster = (ProjectWorkers.model_validate({"workers": saved.get("project_workers")}) if saved
                   else ProjectWorkers.load(self.db, context.project_id, context.project))
         workers = {name: worker for name, worker in self.workers.items() if roster.includes(name)}

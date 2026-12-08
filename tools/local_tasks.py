@@ -107,7 +107,7 @@ def execute(db: Database[Document], config: Config, args: Arguments) -> Document
                 _ = db.workflow_runs.update_one(
                     {
                         "_id": args.run_id,
-                        "queue.state": {"$in": ["queued", "paused", "waiting_budget"]},
+                        "queue.state": {"$in": ["queued", "paused", "waiting_budget", "waiting_policy"]},
                     },
                     {"$set": {"queue.state": "done", "queue.outcome": "cancelled"}},
                 )

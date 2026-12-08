@@ -1,5 +1,7 @@
 # 本地验收与真实接入
 
+这份文档供部署者配置主机、验证服务和查询历史验收证据。日常建项目、分配用户、执行任务及交付文档见[用户手册](User_Manual.md)。原排期和升级项集中在[剩余工作](#remaining-work)。
+
 ## 本机入口
 
 本地部署使用本仓库的固定 Python 环境、Dashboard 构建以及一个独立的 MongoDB standalone。数据库只监听项目私有的 Unix socket。系统安装的 mongod 服务可以继续使用自己的数据目录、端口和账号。
@@ -22,8 +24,9 @@ npm --prefix dashboard run build
 | `secrets/local/database.json` | 仅供管理员使用的初始化凭证，另含该库的只读账号 |
 | `secrets/local/admin.token`、`access.json` | 在可信本机打开令牌文件登录控制台。访问表用 SHA-256 摘要匹配令牌，并绑定项目、主体与管理权限 |
 | `secrets/local/controller.json`、`team.json` | 项目、Worker HOME、角色和模型策略。新部署的 Worker 初始禁用，完成对应认证和探测后启用 |
+| `~/work/agentWorks/<实际目录>/` | 受管项目的工作区、产物、项目技能和已配置的 GUI 数据。路径以创建回执为准 |
 | `artifacts/deployment/units` | 与当前仓库绝对路径绑定的 systemd 用户单元 |
-| `data/local/state`、`artifacts/local` | 全局停止标记、动态项目与控制器成果 |
+| `data/local/state`、`artifacts/local` | 本部署的全局停止标记、旧式状态及 local 项目成果。新建受管项目使用下面的独立目录 |
 
 `verify` 独立启动已初始化的数据库，验证控制器权限，启动调度恢复进程和 API，分别检查匿名拒绝及授权成功，随后关闭本轮进程。它适用于启动常驻服务前的离线复验。
 
@@ -60,7 +63,7 @@ systemctl --user list-timers 'aios-*'
 .venv/bin/python -B -m tools.accounts --config secrets/local/controller.json --policy secrets/local/team.json --project local --request REQUEST_ID reconcile ACTION_ID --post-id POST_ID
 ```
 
-Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` 中的 `bot_id` 和 `telegram` 将实际 Bot 和私聊用户绑定到可信主体。固定 `/fix` 流程要求主体为 `telegram-<私聊用户ID>`。普通任务支持 `/mode`、`/agent WorkerID [角色]` 和 `/resource`。先用 `/approval <引用>` 核对详情，再用同一引用批准或拒绝。网站首访、普通任务动作和发布动作的引用分别以 `site:`、`task:` 和 `platform:` 开头。实际 Bot 身份及收发验收使用专用测试账号。[命令与权限](Personal_AI_OS_Technical_Reference.md#ref-8-3)
+Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` 中的 `bot_id` 和 `telegram` 将实际 Bot 和私聊用户绑定到可信主体。固定 `/fix` 流程要求主体为 `telegram-<私聊用户ID>`。协作模式按用户和项目保存，`/mode auto` 恢复自动选择。普通任务支持 `/task <等级> <说明>`、`/mode`、`/agent WorkerID [角色]` 和 `/resource`。先用 `/approval <引用>` 核对详情，再用同一引用批准或拒绝。网站首访、普通任务动作和发布动作的引用分别以 `site:`、`task:` 和 `platform:` 开头。实际 Bot 身份及收发验收使用专用测试账号。[命令与权限](Personal_AI_OS_Technical_Reference.md#ref-8-3)
 
 ### 急停、备份与恢复
 
@@ -126,13 +129,44 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
 
 ### 新项目的文件位置
 
+只有超级用户可以创建项目。在 Web 控制台「项目设置 → 项目成员」选择普通用户，或在 Telegram 发送 `/assign <项目> <用户ID>`。同一项目可以分配给多人。同一人的 Web 令牌和 Telegram ID 在访问配置中使用相同的 `principal`，即可共用一次分配。普通用户在控制台的项目列表选择项目，在 Telegram 用 `/projects` 查看、用 `/use <项目>` 切换。收回分配后，已有选择也会失效。
+
+升级时，访问配置中明确分配给普通用户的静态项目继续有效，也可以在「项目成员」收回。普通用户以前自行创建的项目保留原文件和任务记录；超级用户须重新分配才能恢复该用户的访问。要接管这类项目，将其唯一的项目名列入超级用户访问配置的 `projects`，重新加载配置后即可分配。
+
 Telegram 的 `/new <项目名>` 和 Web 的「创建项目」使用部署用户的 `~/work/agentWorks/<项目名>/`。工作区及 Git 仓库位于 `workspace/`，任务成果、运行日志和导出文件位于 `artifacts/`。配置 GUI 资源后，默认用 `browsers/` 和 `desktops/` 保存运行数据，管理员也可指定同一项目目录内的资源路径；项目权限文件位于 `settings/permissions/`。服务共用的 MongoDB、资源锁和宿主账号凭证由部署统一管理。
 
 重复创建会返回原项目。名称被其他用户或已有文件占用时，新项目使用带 `@<标识>` 后缀的独立目录，以创建回执为准。已有项目继续使用原登记路径。本机备份会根据 MongoDB 登记逐个收录新项目；还原包中的 `agentWorks/<目录名>/` 对应原项目目录。原有项目沿用已配置的备份清单。
 
+项目自己的 Git 仓库从 `workspace/` 开始，创建时不生成 `.gitignore`。同级的 `artifacts/`、`settings/` 和 GUI 数据位于仓库之外；工作区内的私有文件需要项目自行忽略。MongoDB 保存成员分配、项目 Worker、限额、Drive 绑定与任务状态。平台仓库自己的 [.gitignore](../.gitignore) 只对平台工作树生效。[项目文件与检查命令](User_Manual.md#projects)
+
+### 项目技能
+
+先选择项目，在控制台「团队 → 项目技能」上传 `SKILL.md`、ZIP，或粘贴公开 GitHub 仓库、技能目录、`SKILL.md` 链接。仓库内有多个技能时，选择具体目录。Telegram 私聊使用 `/skills`、`/skill_install <GitHub 地址>`，也可以发送附件并在附件说明写 `/skill_install`。每次从 GitHub 安装都会固定到一个提交，可在控制台查看来源。
+
+`SKILL.md` 需要 YAML 文件头中的 `name` 和 `description` 以及正文。ZIP 可直接包含 `SKILL.md`，也可用一个目录包住整个技能。资源、参考资料和脚本可以一同打包。每个包最多 256 个文件，上传及解压后各限 8 MiB，单份说明最大 64 KiB。项目技能包合计上限 32 MiB，说明合计上限 256 KiB。
+
+普通成员可以安装到已分配的项目。安装人或超级用户可在控制台卸载，或使用 `/skill_remove <名称>`。重复安装相同内容会返回已有记录；更新同名技能先卸载旧版。项目技能包持久保存在该项目成果根目录的 `.project-skills/` 子目录，随成果目录备份。新 Worker 回合读取当前版本，已启动的回合使用自己的只读副本。任务的现有工具权限决定能否执行包内脚本。
+
+<a id="membership-rollout"></a>
+
+### 项目成员、项目技能和项目策略的上线检查
+
+本节对应仓库中的成员分配、项目技能、规划模型与资料权限，以及 Telegram 按项目保存协作模式的改动。线上复验须待部署窗口确认后记录。
+
+2026-12-08，7 项本地专项回归通过，随后全仓 156 项在 275.517 秒内全部通过。控制台生产构建和 Ruff 检查通过，BasedPyright 为 0 错误、0 告警。回环主备端点验证了项目禁止的备用模型不会收到请求。已受理的协作和固定修复任务在资料权限收紧后暂停，在恢复权限后以原任务 ID 完成。仅开放公开资料的项目使用 Chromium 读到了测试页校验码。测试还覆盖超级用户权限、两个项目的控制台设置，以及 Telegram 旧偏好迁移、用户隔离和单条任务资料等级。[项目策略](../tests/project_model_policy.py) · [固定修复](../tests/local_scheduler.py) · [控制台](../tests/dashboard_runtime.py)
+
+1. 在可信主机核对队列、活动 GUI 会话和应保留的静态项目名单，确认有一名普通成员可参与双入口验证。记录一个该成员应能访问的项目和一个未分配的项目。
+2. 核对固定环境，构建控制台（`npm --prefix dashboard run build`）。在约定窗口让 `aios-api`、`aios-worker`、`aios-telegram` 加载新代码，检查三个服务状态并用已登记令牌访问 `/health`。
+3. 超级用户在 Web 分配项目，普通成员在 Telegram 用 `/projects`、`/use` 验证，核对未分配项目无法选择或直接请求。测试收回后原会话也应失去访问权，再按原意恢复分配。
+4. 普通成员用[手册示例](User_Manual.md#skills)安装技能，同项目另一成员核对可见性，另一个项目核对隔离。从新 Worker 回合验证指南，在已知公开 GitHub 技能目录复验固定版本安装。复验后由安装人或超级用户清理测试技能。
+5. 在验收项目的「模型与数据权限」只允许公开资料。普通成员用公开样例分别提交普通文本和 `/task public <目标>`，核对前者被拒、后者可受理。用两个项目设置不同的 Telegram 协作模式，切回第一个确认恢复其设置。用另一身份核对偏好独立。将临时验收设置恢复到原值。
+6. 记录时间、项目、运行 ID、线上反馈及测试结果。验证后把本节上线状态与下面清单一起更新。
+
 <a id="remaining-work"></a>
 
 ### 剩余工作
+
+**下一项（新增，无原编号）** 为[项目成员、技能和项目策略上线复验](#membership-rollout)，需部署者确认短暂停顿窗口，并用普通成员和超级用户身份完成核对。
 
 以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级恢复演练与开机自启配置核验。第 14 项已完成隔离、清理、单任务容量及线上 Worker 的四核 CPU 限速验收。原第 11 项的 X 发布（OAuth 授权、真实发帖和回执对账）已改为可选集成，移出项目验收清单。
 
@@ -143,6 +177,8 @@ Telegram 的 `/new <项目名>` 和 Web 的「创建项目」使用部署用户�
 同日在独立项目中清空白名单，脚本化操作员通过与原生 Worker 相同的 MCP 入口申请访问 `https://example.org`。普通任务发起人经 Telegram 回环查看并批准，原任务恢复后在实际 Chromium 中读到 `Example Domain`，第二个任务直接读到同一标题。测试还覆盖其他普通用户不可见、管理员通过 Web API 拒绝、取消前后的授权处理、暂停与恢复，以及权限文件已写入后重复处理仍尊重管理员的撤销。可用 `AIOS_TEST_PUBLIC_BROWSER=1` 运行该测试复验公网导航。部署后 Worker、API、Telegram 三个服务重新加载，鉴权健康检查为 `ready`，审批列表返回 HTTP 200。[首访审批测试](../tests/browser_approval.py)
 
 本次全仓回归 130 项全部通过，耗时 241.937 秒。Ruff 通过，BasedPyright 为 0 错误、0 告警，Dashboard 生产构建通过。日志位于 `artifacts/deployment/acceptance/browser-use/first-visit-xwFOOn7R/unittest.log`。另用部署中的 Codex CLI 和 Chromium 在 `inventory-study-12` 的本地测试页核对标题，操作员状态为 `ready`。此部署对 GUI 操作员的能力验证有效期为一小时；过期后任务可能进入 `waiting_worker`，需复验操作员。网站授权按项目浏览器保留至管理员撤销。
+
+**新增 Google Drive 交付。** 独立项目 `drive-acceptance` 已建在 `~/work/agentWorks/drive-acceptance/`，Telegram 管理员可见。Worker、API 和 Telegram 已加载工作流，鉴权健康检查返回 HTTP 200 和 `ready`。全仓 135 项测试通过；文件改用流式读取和上传后，相关 10 项复验通过。模拟 Drive 覆盖上传成功后丢失回执的重试。2026-12-08，账号所有人完成桌面 OAuth 授权。验收项目现已绑定到个人网盘的 `AIOS 交付/drive-acceptance/`。使用保存的凭证重新访问 Google Drive，确认项目子目录的父目录 ID 对应原有的「AIOS 交付」，且可在子目录中添加文件。分目录交付的 5 项专项测试通过。同日，线上 Worker 完成公开样例《天气观测记录方法》，工作流将 Markdown 上传到该项目子目录，交付状态为 `uploaded`。通过 Drive API 回读文件，确认父目录正确，下载的 222 字节与本地原件逐字节一致，SHA-256 为 `3f4c44b2777298c8517dee4f232c9a57b99d66c866158e6a760f725d8533820f`。验收回执保存在 `~/work/agentWorks/drive-acceptance/artifacts/acceptance/drive-first-report.json`。[连接步骤](#google-drive)
 
 **未来升级（原第 10 项）。** 选定通用网站或 API 测试账号后，由账号所有人完成登录或 MFA，再验证外部身份、按角色只读访问、会话恢复、失效和撤销。
 
@@ -298,6 +334,8 @@ Telegram 管理员在授权私聊中发送 `/use local` 选择项目，再发送
 | 移除该来源 | `/permissions deny browser:local https://example.org` |
 | 打开或关闭已登记的本地站点 | `/permissions allow browser:local local` 或 `/permissions deny browser:local local` |
 
+<a id="desktop-grant"></a>
+
 若另一位管理员或 Web 控制台已修改设置，重新发送 `/permissions` 核对后，再发新的修改命令。会话占用时，结束对应会话后重试。`/resource` 用于为任务选择已登记资源。
 
 ```bash
@@ -309,3 +347,36 @@ systemctl --user start aios-desktop.service
 ```
 
 首份本机备份位于 `backups/initial-20261127T230818Z`，包含数据库归档、配置、项目和成果校验清单。凭证库已初始化版本 1 密钥，目录权限为 `0700`、文件权限为 `0600`。真实账号录入时继续使用已初始化的凭证库，密钥由部署者单独保管。
+
+<a id="google-drive"></a>
+
+### 将项目的最终文档交付到个人 Google Drive
+
+连接按项目名和实际工作目录绑定，适用于绑定后受理的协作任务。Worker 在最终交付中标明文件。控制器从本次任务的桌面、浏览器输出或结构化响应取得原件，核对执行记录中的 SHA-256，再将原件上传到 `AIOS 交付/<项目名>/`。首次连接时，AIOS 在该 Google 账号的「我的云端硬盘」中创建总目录「AIOS 交付」。如需自定义总目录名称，可在首次 `connect` 命令后加 `--folder-name "交付成果"`。每个项目首次启用交付时创建自己的子目录，后续按目录 ID 复用，在 Drive 中改名也能继续交付。纯文字报告以 UTF-8 保存为 `<运行ID>.md`，本地副本在该次运行的 `deliverables/final/` 下。代码修复专用的 `/fix` 流程仍通过原入口交付补丁与测试回执。
+
+1. 在自己的 Google Cloud 项目中启用 Google Drive API，配置 OAuth 同意屏幕，申请 `https://www.googleapis.com/auth/drive.file`。选 **Desktop app** 创建 OAuth 客户端。若应用处于 Testing，先把自己的 Google 账号加入测试用户。将下载的客户端 JSON 放到部署主机的 `secrets/local/drive-desktop.json`，并设置 `chmod 600 secrets/local/drive-desktop.json`。Google 对外部 Testing 应用的此类刷新令牌通常设置七天有效期；长期运行时应按 Google 的要求配置发布状态。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [刷新令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
+2. 如果浏览器和 AIOS 在不同机器上，在浏览器所在机器打开 SSH 转发，保持到部署终端显示目录链接即可。
+
+   ```bash
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 noone@192.168.1.200
+   ```
+
+3. 在部署主机的仓库根目录运行以下命令。将 `PROJECT_ID` 替换为控制台显示的实际项目名。有同名项目时，在 `connect` 前加上 `--workspace /绝对路径/workspace`。程序在终端给出 Google 授权地址。在自己的浏览器打开该地址，登录并同意授权。终端会显示该项目子目录的链接。用同一账号连接其他项目时，AIOS 会在同一个总目录下为它们分别创建子目录。授权码通过回环地址直接返回控制器。刷新令牌存入现有加密凭证库。
+
+   ```bash
+   set -a
+   . secrets/local/services.env
+   set +a
+   .venv/bin/python -m tools.google_drive --project PROJECT_ID connect --client-file secrets/local/drive-desktop.json
+   ```
+
+4. 在同一项目中提交“请写一份三句话的天气观测方法报告，交付纯文字报告”。在 Telegram 用 `/status <任务ID>` 或在控制台查看 `google_drive`。状态为 `uploaded` 后，打开返回的链接核对 Markdown。再提交“交付一份名为观测记录.csv 的表格，含日期和观测值两列及一行示例数据”。下载文件可与本次运行 `deliverables/<阶段>/` 的本地原件比对 SHA-256。配置了虚拟桌面的项目还可用 Writer 生成 Word 文档进行同样的核对。
+
+网络故障时，`retry` 表示后台将重试同一组 Drive 文件 ID。任务执行记录保持原状。没有文档交付时为 `no_documents`，材料无法核验时为 `blocked`，需要重新授权时为 `needs_authorization`。重新执行连接命令，用原 Google 账号授权即可恢复等待授权的上传。查看绑定和断开连接可用以下命令。断开会停用该项目的交付，保留网盘中的目录和文件。用同一账号重新连接时会复用原目录，并从新受理的任务开始交付。
+
+```bash
+.venv/bin/python -m tools.google_drive --project PROJECT_ID status
+.venv/bin/python -m tools.google_drive --project PROJECT_ID disconnect
+```
+
+每个阶段可声明最多 32 个最终文件。桌面或浏览器生成的原件按块读写和上传。通过结构化响应直接交付的小文件，每份内嵌内容最多 1,048,576 个字符。[Google Drive 原件上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads)

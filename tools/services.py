@@ -127,26 +127,45 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
 
     finishing = threading.Event()
 
-    def consume() -> None:
+    from workflows.drive_delivery import deliver_next, due_deliveries
+
+    _ = db.workflow_runs.create_index(
+        [("drive_delivery.state", 1), ("drive_delivery.next", 1)],
+        partialFilterExpression={"drive_delivery.state": {"$exists": True}},
+    )
+
+    def consume(*, delivery: bool = False) -> None:
         actors = {
             a.principal: a for a in [*access.tokens.values(), *access.telegram.values()]
         }
         while not finishing.is_set():
             found = False
+            if delivery and not db.workflow_runs.find_one(due_deliveries(), {"_id": 1}):
+                _ = finishing.wait(2)
+                continue
             if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
                 for actor in actors.values():
                     ctl = Control(db, cfg, policy, actor)
                     for project in ctl.projects():
+                        try:
+                            project_cfg = ctl.config(project)
+                        except PermissionError:
+                            # A superuser may withdraw the assignment after this iteration's listing.
+                            continue
+                        if delivery:
+                            found = deliver_next(db, project_cfg, project) or found
+                            continue
                         result = execute(
                             db,
-                            ctl.config(project),
+                            project_cfg,
                             Arguments(action="work", project=project, once=True),
                         )
                         found = found or result.get("status") != "idle"
             _ = finishing.wait(0.2 if found else 1)
 
-    with ThreadPoolExecutor(max_workers=cfg.capacity) as pool:
+    with ThreadPoolExecutor(max_workers=cfg.capacity + 1) as pool:
         jobs = [pool.submit(consume) for _ in range(cfg.capacity)]
+        jobs.append(pool.submit(consume, delivery=True))
         try:
             for job in wait(jobs, return_when=FIRST_EXCEPTION).done:
                 job.result()

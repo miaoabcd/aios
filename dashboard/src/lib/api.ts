@@ -31,7 +31,7 @@ export function limitLabel(limit: unknown): string {
   return own(LIMITS, String(limit)) ?? String(limit ?? "项目限额");
 }
 
-type Refusal = { limit?: unknown; code?: unknown };
+type Refusal = { limit?: unknown; code?: unknown; detail?: unknown };
 
 function failure(path: string, method: string, status: number, body: Refusal) {
   const quota = /^\/projects\/[^/]+\/limits$/.test(path);
@@ -45,6 +45,8 @@ function failure(path: string, method: string, status: number, body: Refusal) {
     return "请填写有效的公网 HTTPS 来源，每行一个，仅包含主机和可选端口";
   if (status === 429)
     return `已达项目限额（${limitLabel(body.limit)}），额度恢复或调整限额后可继续`;
+  if ((body.code === "invalid_skill" || body.code === "project_data_denied") && typeof body.detail === "string")
+    return body.detail;
   const fixed: Record<number, string> = {
     401: "身份令牌无效",
     403: "当前身份无权执行此操作",
@@ -73,14 +75,18 @@ export function createApi(token: string, expired: () => void): Api {
         signal,
         headers: {
           Authorization: "Bearer " + token,
-          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(body === undefined || body instanceof Blob
+            ? {}
+            : { "Content-Type": "application/json" }),
         },
         body:
-          body === undefined
-            ? undefined
-            : quota
-              ? stringify(body)
-              : JSON.stringify(body),
+          body instanceof Blob
+            ? body
+            : body === undefined
+              ? undefined
+              : quota
+                ? stringify(body)
+                : JSON.stringify(body),
       });
     } catch (e) {
       if (signal?.aborted) throw e;

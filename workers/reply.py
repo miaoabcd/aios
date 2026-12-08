@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from core.project_skills import worker_instruction
+
 from ._process import CommandOutput
 
 
@@ -29,4 +31,4 @@ _REVIEW_INSTRUCTIONS = (
 def review_prompt(materials: str) -> str:
     if not materials.strip():
         raise ValueError("Review materials must contain evidence")
-    return "".join(_REVIEW_INSTRUCTIONS) + "\n\n" + materials
+    return "".join(_REVIEW_INSTRUCTIONS) + worker_instruction() + "\n\n" + materials

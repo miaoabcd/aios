@@ -11,6 +11,8 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, is_string_list, string_field
+from core.project_models import ProjectModels
+from core.project_workers import ProjectWorkers
 from core.team_policy import PolicyModel, digest
 
 Limit = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
@@ -82,9 +84,13 @@ class ProjectBudget:
         artifacts: Path | None,
     ):
         self.db: Database[Document] = db
+        self.project: str = project
         self.workspace: Path = workspace
         self.artifacts: Path | None = artifacts
         self.key: str = digest([project, str(self.workspace)])
+
+    def model_policy(self) -> ProjectModels:
+        return ProjectModels.load(self.db, ProjectWorkers.key(self.project, self.workspace))
 
     def configure(
         self, policy: ProjectLimits, extra_paths: tuple[Path, ...] = ()

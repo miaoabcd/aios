@@ -1,6 +1,16 @@
 # Personal AI OS 实施手册 v1.4
 
-本项目交付技术参考中列出的全部功能。第 43 步的本地基线是提交 `379939e`，已具备双 CLI 修复与审核、按任务分工、MongoDB checkpoint、受限 MCP 及模拟 Telegram 收发与取消。第 44 步起先完成全功能的本地实现，最后统一接入真实服务。
+本文保留 v1.4 的实施顺序、当时的基线和可复验的开发示例。第 43 步的本地基线是提交 `379939e`，已具备双 CLI 修复与审核、按任务分工、MongoDB checkpoint、受限 MCP 及模拟 Telegram 收发与取消。第 44 步起先完成全功能的本地实现，最后统一接入真实服务。
+
+日常操作见[完整用户手册](User_Manual.md)。本机服务、发布窗口及原 16 项清单见[本地验收与真实接入](Local_Acceptance_and_Deployment.md#remaining-work)。下文的阶段编号、软件版本和测试数量对应各自的历史复验。
+
+| 后续功能 | 实现与验收入口 |
+|---|---|
+| 超级用户建项目、成员分配、工作区与 Git | [项目管理与文件位置](User_Manual.md#projects) · [线上复验](Local_Acceptance_and_Deployment.md#membership-rollout) |
+| 受管项目 Worker 池、模型和限额 | [配置和用量](User_Manual.md#workers) |
+| 全局技能和成员安装的项目技能 | [包格式与安装过程](User_Manual.md#skills) · [技能存储](../core/project_skills.py) |
+| 浏览器首访和虚拟桌面接管 | [网站申请与复用](User_Manual.md#browser) · [桌面操作和重新授权](User_Manual.md#desktop) |
+| 综合研究和文档交付 | [Study 流程](User_Manual.md#tasks) · [Google Drive 配置与首次真实交付](Local_Acceptance_and_Deployment.md#google-drive) |
 
 <a id="delivery-plan"></a>
 
@@ -116,7 +126,7 @@ AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" AIOS_BROWSER_EVIDENCE="$PWD/art
 
 ## 第 47–48 步 · 模型、委派与协作
 
-`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后填写本机参数。当前用户的全局 Node 目录已安装 Gemini CLI 0.71.1。新主机可用 `npm install -g @google/gemini-cli@0.71.1` 安装同一版本。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
+`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后填写本机参数。此阶段的兼容性复验使用 Gemini CLI 0.71.1。仅启用 Codex 和 Claude 的部署可以使用自己的两个引擎；复现 Gemini 用例时才需安装相应 CLI。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
 
 ```bash
 .venv/bin/python -B -m tools.team_skills --policy secrets/team.json \
@@ -128,9 +138,9 @@ team=(.venv/bin/python -B -m tools.team --config secrets/controller.json \
 "${team[@]}" model-status
 ```
 
-每个 Worker 使用独立 HOME。需要模型连接时，在 Worker 的 `model_origin` 登记一个 HTTPS 来源或明确的 IPv4 回环服务端口。原生账号材料由该 CLI 的私有 HOME 提供。Gemini API key 也可放在对应 HOME 的 `.gemini/api-key`，文件权限设为 `0600`。Master profile 通过兼容 Chat Completions 的接口调用模型，`auth` 可选 `local`、`api_key` 或 `oauth`。后两种使用各自的 `credential_file`。管理员以 `approved_fallback` 指定允许的备用模型，并在启用前使用 `probe-model PROFILE` 分别验证主备。
+每个 Worker 使用独立 HOME。需要模型连接时，在 Worker 的 `model_origin` 登记一个 HTTPS 来源或明确的 IPv4 回环服务端口。原生账号材料由该 CLI 的私有 HOME 提供。Gemini API key 也可放在对应 HOME 的 `.gemini/api-key`，文件权限设为 `0600`。规划 profile 可配置本机 Claude CLI、Codex CLI，或兼容 Chat Completions 的端点。以下端点型 profile 的`auth` 可选 `local`、`api_key` 或 `oauth`。后两种使用各自的 `credential_file`。管理员以 `approved_fallback` 指定允许的备用模型，并在启用前使用 `probe-model PROFILE` 分别验证主备。每个项目可在控制台「项目设置 → 模型与数据权限」收紧主备规划配置和任务资料等级。有效范围取项目与部署许可的交集。任务的 `data_class` 默认为 `internal`。[配置和恢复步骤](User_Manual.md#workers)
 
-`refresh-health` 检查到期的规划模型和使用独立模型端点的文本角色。本机订阅 CLI 的文本角色直接按项目配置接单，手动角色探测可用于诊断。检查结果的有效期由 `health_seconds` 决定。操作员须在指定资源上完成观察探针。使用本地测试站点时可运行 `probe claude operator --resource browser:demo --expect 页面上的校验文字`。使用公开 HTTPS 文档时可指定页面并核对标题，例如 `probe codex operator --resource browser:eth-btc --url https://doc.rust-lang.org/cargo/commands/cargo-test.html --expect "cargo test - The Cargo Book"`。探测和正式任务遵循同一份项目网站权限。桌面探针使用 `desktop:编号`，以实际截图上的文字作为期望值。资源探测记录 CLI 版本，操作员须持有该资源有效的验证记录。模型探针和实际决策共用额度，按 UTC 日期和 `quota_group` 记录调用次数。令牌数缺失记为 unknown；启用令牌预算时，未知用量会暂停该额度组后续调用。
+`refresh-health` 检查到期的规划模型和使用独立模型端点的文本角色。本机订阅 CLI 的文本角色直接按项目配置接单，手动角色探测可用于诊断。检查结果的有效期由 `health_seconds` 决定。操作员须在指定资源上完成观察探针。使用本地测试站点时可运行 `probe claude operator --resource browser:demo --expect 页面上的校验文字`。使用公开 HTTPS 文档时可指定页面并核对标题，例如 `probe codex operator --resource browser:eth-btc --url https://doc.rust-lang.org/cargo/commands/cargo-test.html --expect "cargo test - The Cargo Book"`。GUI 探测默认按内部资料处理。仅当测试页面、会话及可能看到的内容均为公开资料时，可加 `--data-class public` 验证只允许公开资料的项目。探测和正式任务遵循同一份项目网站权限。桌面探针使用 `desktop:编号`，以实际截图上的文字作为期望值。资源探测记录 CLI 版本，操作员须持有该资源有效的验证记录。模型探针和实际决策共用额度，按 UTC 日期和 `quota_group` 记录调用次数。令牌数缺失记为 unknown；启用令牌预算时，未知用量会暂停该额度组后续调用。
 
 以下任务示例保存到 `secrets/task.json`。纯文本项目可省略项目配置中的 `source_files` 和 `test_file`。工程师任务需要授权源码和原始回归测试。任务可只填 `objective`，由控制器匹配模式，或让 Hermes 建议计划。指定的角色、Worker、模型允许列表、数据分类及 GUI 资源均由控制器校验。
 

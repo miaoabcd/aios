@@ -144,6 +144,7 @@ function Composer({
   const [objective, setObjective] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const [mode, setMode] = useState("");
+  const [dataClass, setDataClass] = useState("internal");
   const [resource, setResource] = useState("");
   const [role, setRole] = useState("");
   const [agent, setAgent] = useState("");
@@ -177,7 +178,7 @@ function Composer({
   const single = mode === "single";
   // A worker is named for a role, so it counts only once a role is chosen.
   const worker = role ? agent.trim() : "";
-  const chosen = [mode, resource, (single || worker) && role, worker].filter(
+  const chosen = [mode, dataClass !== "internal", resource, (single || worker) && role, worker].filter(
     Boolean,
   ).length;
 
@@ -188,6 +189,7 @@ function Composer({
     if (!text || busy || stopped) return;
     const task = {
       objective: text,
+      ...(dataClass !== "internal" ? { data_class: dataClass } : {}),
       ...(resource ? { resources: [resource] } : {}),
       ...(mode ? { mode } : {}),
       ...(single && role ? { single_role: role } : {}),
@@ -210,6 +212,7 @@ function Composer({
       attempt.current = { payload: "", id: "" };
       // Planning takes a while, and the next task may already be half written.
       setObjective((now) => (now === sent ? "" : now));
+      setDataClass((now) => (now === dataClass ? "internal" : now));
       if (result.status === "conversation") setReply(result.text ?? "");
       else {
         toast(
@@ -263,6 +266,14 @@ function Composer({
             </label>
             <p className="hint">{MODES.find(([key]) => key === mode)?.[2]}</p>
           </div>
+          <label className="field content-start">
+            资料等级
+            <select value={dataClass} onChange={(e) => setDataClass(e.target.value)}>
+              <option value="internal">内部资料（internal）</option>
+              <option value="public">公开资料（public）</option>
+              <option value="restricted">受限资料（restricted）</option>
+            </select>
+          </label>
           {resources.length > 0 && (
             <label className="field content-start">
               浏览器或桌面
@@ -674,6 +685,7 @@ function TaskDetail({
   const resumable = [
     "paused",
     "waiting_master",
+    "waiting_policy",
     "waiting_worker",
     "waiting_budget",
     "worker_unavailable",
@@ -717,6 +729,9 @@ function TaskDetail({
         </strong>
         ，批准后会从该网站继续；拒绝会结束任务。
       </Notice>
+    ),
+    waiting_policy: (
+      <Notice tone="warning">项目当前的数据策略不允许本任务继续调用模型。请联系项目管理员核对资料等级，策略调整后可恢复。</Notice>
     ),
     waiting_budget: (
       <Notice
