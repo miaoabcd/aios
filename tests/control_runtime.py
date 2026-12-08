@@ -7,7 +7,7 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from email import policy as mail_policy
@@ -18,16 +18,26 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, TypeAdapter
+from pymongo.collection import Collection
+from pymongo.cursor import Cursor
+from pymongo.errors import PyMongoError
 
 from api.main import application
 from core.accounts import AccountSpec
 from core.control import Access, Control, Identity
 from core.controller_config import Config
-from core.documents import Document, document, load_document, string_field
+from core.documents import (
+    Document,
+    document,
+    is_document,
+    load_document,
+    string_field,
+)
 from core.emergency import resume, stopped
 from core.locks import ResourceBusy
-from core.model_manager import ModelManager, WaitingMaster
+from core.model_manager import ModelManager, WaitingMaster, claim_probes
 from core.platform_handlers import send_post
+from core.project_budget import ProjectLimits
 from core.project_permissions import (
     BrowserSites,
     PermissionEdit,
@@ -39,8 +49,12 @@ from tests.mongo_recovery import DB, AuthenticatedMongoTestCase, client
 from tests.team_runtime import provider
 from tests.workspace import override
 from tools.hermes_team import ManagementCall
+from tools.team import Arguments as TeamArguments
+from tools.team import execute as team_command
 from tools.telegram_bot import Bot, Gateway
+from workflows.plans import ResultVerificationError, StoreUnavailable
 from workflows.publishing import Publishing
+from workflows.verification import RecoveryError
 
 
 @contextmanager
@@ -504,6 +518,9 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
         access = Access(tokens={hashlib.sha256(token.encode()).hexdigest(): ctl.actor})
         headers = {"Authorization": "Bearer " + token}
         path = "/admin/models/master/claude-model?project=p"
+        # With a limit set, every call the project pays for leaves a charge.
+        _ = ctl.limits("p", ProjectLimits(daily_calls=50))
+        before, spent = ctl.usage("p"), ctl.limits("p")["calls"]
         with TestClient(application(self.db, ctl.cfg, policy, access)) as http:
             self.assertEqual(
                 http.put(
@@ -511,6 +528,142 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
                 ).status_code,
                 200,
             )
+            # The check serves no task, yet it spent the project's quota and is part of its usage.
+            checked = ctl.usage("p")
+            self.assertEqual(
+                {key: int(str(checked[key])) - int(str(before[key])) for key in checked},
+                {"calls": 1, "tokens": 6, "unreported": 0, "stages": 0},
+            )
+            self.assertEqual(
+                int(str(ctl.limits("p")["calls"])) - int(str(spent)), 1
+            )
+            self.assertEqual(
+                load_document(
+                    http.get("/usage/summary?project=p", headers=headers).content
+                ),
+                checked,
+            )
+            latest = TypeAdapter(list[Document]).validate_json(
+                http.get("/usage?project=p", headers=headers).content
+            )[0]
+            self.assertEqual(
+                (latest["source"], latest["selection_reason"], latest["tokens"]),
+                ("master", "health probe", 6),
+            )
+            self.assertIsNone(
+                self.db.workflow_runs.find_one({"_id": latest["run_id"]})
+                or self.db.team_requests.find_one({"_id": latest["run_id"]})
+            )
+            probe = {"run_id": latest["run_id"]}
+
+            def listed(view: Control, call: Document) -> bool:
+                found = self.db.model_usage.find({**view.model_calls("p"), **call})
+                return bool(list(found))
+
+            # The project paid, so every identity that can open the project sees the check.
+            # A project with a budget of its own does not.
+            raw = load_document(ctl.cfg.model_dump_json().encode())
+            (self.root / "elsewhere").mkdir()
+            raw["projects"] = {
+                "p": {
+                    **document(document(raw["projects"])["p"]),
+                    "project": str(self.root / "elsewhere"),
+                }
+            }
+            elsewhere = Config.model_validate_json(json.dumps(raw))
+            reader = Identity(principal="another", projects=frozenset({"p"}))
+            moved = Control(self.db, elsewhere, policy, ctl.actor)
+            self.assertTrue(listed(Control(self.db, ctl.cfg, policy, reader), probe))
+            self.assertFalse(listed(moved, probe))
+            # Records left by earlier versions. The first is as it was before checks named
+            # their budget: only the charge it left says which project paid.
+            _ = self.db.model_usage.update_one(probe, {"$unset": {"budget": ""}})
+            # For a short time a check named its principal and project instead. This one was
+            # made with the limit set, so it left a charge as well.
+            self.assertEqual(
+                http.put(
+                    path, headers=headers, json={"model": "claude-second"}
+                ).status_code,
+                200,
+            )
+            charged = {
+                "run_id": TypeAdapter(list[Document]).validate_json(
+                    http.get("/usage?project=p", headers=headers).content
+                )[0]["run_id"]
+            }
+            self.assertNotEqual(charged, probe)
+            _ = self.db.model_usage.update_one(
+                charged, {"$unset": {"budget": ""}, "$set": ctl.scope("p")}
+            )
+            named, stray = self.root.name + "-named", self.root.name + "-uncharged"
+            self.addCleanup(
+                lambda: self.db.model_usage.delete_many(
+                    {"_id": {"$in": [named, stray]}}
+                )
+            )
+            old: Document = {
+                "selection_reason": "health probe",
+                "tokens": 6,
+                "status": "ok",
+            }
+            _ = self.db.model_usage.insert_many(
+                [
+                    # This one named its principal and project before the project had a
+                    # limit, so it left no charge.
+                    {**old, **ctl.scope("p"), "_id": named, "run_id": named},
+                    # One that names nothing and left no charge belongs to no project.
+                    {**old, "_id": stray, "run_id": stray},
+                ]
+            )
+            claims: list[object] = []
+
+            def claim(db: object) -> None:
+                claims.append(db)
+                claim_probes(self.db)
+
+            upgraded: Document = {}
+            with (
+                patch("api.main.claim_probes", claim),
+                TestClient(application(self.db, ctl.cfg, policy, access)) as started,
+            ):
+                for _ in range(2):
+                    upgraded = load_document(
+                        started.get("/usage/summary?project=p", headers=headers).content
+                    )
+                    listing = started.get("/usage?project=p", headers=headers)
+                    self.assertEqual(listing.status_code, 200)
+            # All three of the project's earlier checks count: two through their charges, the
+            # third under the project it named.
+            self.assertEqual(
+                {
+                    key: int(str(upgraded[key])) - int(str(checked[key]))
+                    for key in upgraded
+                },
+                {"calls": 2, "tokens": 12, "unreported": 0, "stages": 0},
+            )
+            self.assertEqual(upgraded, ctl.usage("p"))
+            for paid in (probe, charged):
+                self.assertIsInstance(
+                    document(self.db.model_usage.find_one(paid))["budget"], str
+                )
+            # Bound to another directory, the project has a budget of its own. What the old
+            # budget paid stays with it, whatever else the record names. Only a check with no
+            # budget falls back to the project it named.
+            earlier: list[Document] = [probe, charged, {"_id": named}]
+            self.assertEqual(
+                [listed(moved, call) for call in earlier], [False, False, True]
+            )
+            self.assertEqual(
+                {
+                    row["_id"]: row["budget"]
+                    for row in self.db.model_usage.find(
+                        {"_id": {"$in": [named, stray]}}
+                    )
+                },
+                {named: None, stray: None},
+            )
+            # The records are read through once per controller start, not with every poll.
+            self.assertEqual(len(claims), 1)
             self.assertEqual(
                 http.put(
                     path, headers=headers, json={"model": "claude-mismatch"}
@@ -521,6 +674,42 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
                 http.get("/models?project=p", headers=headers).content
             )
             self.assertIn("claude-second", str(models["profiles"]))
+        # A health check from the command line is charged to its project in the same way.
+        settled = ctl.usage("p")
+        health = team_command(
+            self.db,
+            ctl.cfg,
+            policy,
+            TeamArguments(
+                project="p",
+                request=self.root.name + "-health",
+                command="probe-model",
+                profile="master",
+            ),
+        )
+        checks = TypeAdapter(list[Document]).validate_python(health["checks"])
+        self.assertEqual([check["health"] for check in checks], ["ready"])
+        probed = ctl.usage("p")
+        self.assertEqual(
+            {key: int(str(probed[key])) - int(str(settled[key])) for key in probed},
+            {"calls": 1, "tokens": 6, "unreported": 0, "stages": 0},
+        )
+        # A run is named after its request, so a task filed later under the same request
+        # shares the check's run. The check still belongs to the budget that paid for it.
+        shared = ctl.context("p", self.root.name + "-health").run_id
+        self.addCleanup(lambda: self.db.team_requests.delete_one({"_id": shared}))
+        _ = self.db.team_requests.insert_one(
+            {
+                **ctl.scope("p"),
+                "_id": shared,
+                "request_id": self.root.name + "-health",
+                "status": "waiting_worker",
+            }
+        )
+        self.assertEqual(ctl.usage("p"), probed)
+        self.assertEqual(
+            [listed(view, {"run_id": shared}) for view in (ctl, moved)], [True, False]
+        )
         manager = ModelManager(self.db, policy)
         self.assertEqual(manager.profile("master").model, "claude-second")
         decision = manager.decide(
@@ -984,6 +1173,507 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
         self.assertEqual(ctl.task("p", run, "run")["status"], "cancelled")
         self.assertIsNone(self.db.workflow_runs.find_one({"_id": run}))
 
+    def test_console_task_summaries_and_stage_progress(self):
+        ctl = self.control()
+        scope = ctl.scope("p")
+        prefix = self.root.name
+        old, new, pending, foreign = (
+            prefix + "-" + name for name in ("old", "new", "pending", "foreign")
+        )
+        _ = self.db.workflow_runs.insert_many(
+            [
+                {
+                    **scope,
+                    "_id": old,
+                    "request_id": "r1",
+                    "kind": "team",
+                    "mode": "single",
+                    "queue": {"state": "done", "outcome": "completed", "created": 10.0},
+                    "team_request": {"objective": "Summarize " + "x" * 400},
+                },
+                {
+                    **scope,
+                    "_id": new,
+                    "request_id": "r2",
+                    "queue": {"state": "queued", "created": 20.0},
+                    "task": "Fix the failing test",
+                },
+                {"_id": foreign, "principal_id": "someone-else", "project_id": "p"},
+            ]
+        )
+        _ = self.db.team_requests.insert_one(
+            {
+                **scope,
+                "_id": pending,
+                "request_id": "r3",
+                "status": "waiting_master",
+                "input": {"objective": "Draft the weekly note"},
+            }
+        )
+        _ = self.db.executions.insert_many(
+            [
+                {
+                    "_id": run + "/engineer-1",
+                    "run_id": run,
+                    "stage": "engineer-1",
+                    "state": "finished",
+                    "result": {"status": "completed", "text": "private output"},
+                    "evidence": {
+                        "role": "engineer",
+                        "worker_id": "codex",
+                        "verdict": "pass",
+                        "text": "private output",
+                    },
+                }
+                for run in (old, foreign)
+            ]
+        )
+        # Chat clients print the plain listing, so it keeps its compact shape.
+        self.assertTrue(all("objective" not in row for row in ctl.tasks("p")))
+        # Other tests leave their own requests in the same project.
+        rows = [
+            row
+            for row in ctl.tasks("p", summary=True)
+            if str(row["_id"]).startswith(prefix)
+        ]
+        self.assertEqual([row["_id"] for row in rows], [new, old, pending])
+        self.assertEqual(
+            [row["objective"] for row in rows],
+            ["Fix the failing test", "Summarize " + "x" * 230, "Draft the weekly note"],
+        )
+        self.assertEqual(document(rows[0]["queue"])["created"], 20.0)
+        self.assertTrue(all("team_request" not in row and "input" not in row for row in rows))
+        self.assertEqual(
+            ctl.stages("p", old),
+            [
+                {
+                    "stage": "engineer-1",
+                    "state": "finished",
+                    "role": "engineer",
+                    "worker_id": "codex",
+                    "verdict": "pass",
+                    "outcome": "completed",
+                }
+            ],
+        )
+        self.assertEqual(ctl.stages("p", foreign), [])
+
+    def test_every_open_task_is_listed_beside_a_long_history(self):
+        ctl = self.control()
+        scope = ctl.scope("p")
+        prefix = self.root.name
+        # One more of each than the history a listing keeps.
+        finished, stalled, waiting = (
+            [f"{prefix}-{name}-{n:03}" for n in range(251)]
+            for name in ("done", "stalled", "waiting")
+        )
+        dropped = prefix + "-dropped"
+        admitted = [*stalled, *finished]
+
+        def forget() -> None:
+            owned = {"_id": {"$in": [*admitted, *waiting, dropped]}}
+            _ = self.db.workflow_runs.delete_many(owned)
+            _ = self.db.team_requests.delete_many(owned)
+
+        self.addCleanup(forget)
+        # The finished runs are dated ahead of every other test's, so they fill the history.
+        _ = self.db.workflow_runs.insert_many(
+            [
+                {
+                    **scope,
+                    "_id": run,
+                    "request_id": run,
+                    "queue": {"state": "paused", "created": 1.0 + n},
+                }
+                for n, run in enumerate(stalled)
+            ]
+            + [
+                {
+                    **scope,
+                    "_id": run,
+                    "request_id": run,
+                    "queue": {
+                        "state": "done",
+                        "outcome": "completed",
+                        "created": 4e9 + n,
+                    },
+                }
+                for n, run in enumerate(finished)
+            ]
+        )
+        # Admission keeps the intake record of every run.
+        _ = self.db.team_requests.insert_many(
+            [
+                {**scope, "_id": run, "request_id": run, "status": "received"}
+                for run in admitted
+            ]
+            + [{**scope, "_id": dropped, "request_id": dropped, "status": "cancelled"}]
+            + [
+                {**scope, "_id": run, "request_id": run, "status": "waiting_worker"}
+                for run in waiting
+            ]
+        )
+        for summary in (False, True):
+            rows = ctl.tasks("p", summary=summary)
+            listed = {str(row["_id"]): row for row in rows}
+            self.assertEqual(len(listed), len(rows))
+            # Open work is never cut: neither the oldest paused run nor the oldest request.
+            self.assertEqual(
+                [run for run in (*stalled, *waiting) if run not in listed], []
+            )
+            self.assertEqual(document(listed[stalled[0]]["queue"])["state"], "paused")
+            requests = [row for row in rows if "status" in row]
+            self.assertEqual([row["_id"] for row in requests[:251]], waiting[::-1])
+            cancelled = [row for row in requests if row["status"] == "cancelled"]
+            self.assertEqual(cancelled[0]["_id"], dropped)
+            # History keeps its newest runs, and none of the others returns as a new request.
+            over = [
+                row
+                for row in rows
+                if "status" not in row and document(row["queue"])["state"] == "done"
+            ]
+            self.assertEqual([row["_id"] for row in over], finished[:0:-1])
+            self.assertFalse({str(row["_id"]) for row in requests} & set(admitted))
+
+    def test_a_task_that_moves_during_a_listing_is_listed_once(self):
+        ctl = self.control()
+        scope = ctl.scope("p")
+        prefix = self.root.name
+        finishing, planned = prefix + "-finishing", prefix + "-planned"
+
+        def forget() -> None:
+            owned = {"_id": {"$in": [finishing, planned]}}
+            _ = self.db.workflow_runs.delete_many(owned)
+            _ = self.db.team_requests.delete_many(owned)
+
+        self.addCleanup(forget)
+        _ = self.db.workflow_runs.insert_one(
+            {
+                **scope,
+                "_id": finishing,
+                "request_id": finishing,
+                "queue": {"state": "running", "created": 5.0},
+            }
+        )
+        _ = self.db.team_requests.insert_many(
+            [
+                {**scope, "_id": run, "request_id": run, "status": "received"}
+                for run in (finishing, planned)
+            ]
+        )
+        read: Callable[..., Cursor[Document]] = Collection[Document].find
+
+        def find(
+            rows: Collection[Document], *args: object, **options: object
+        ) -> Cursor[Document]:
+            spec = args[0] if args else None
+            state = spec.get("queue.state") if is_document(spec) else None
+            if rows.name == "workflow_runs" and state == {"$nin": ["done", None]}:
+                # The planner admits the request once the intake records have been read.
+                _ = self.db.workflow_runs.insert_one(
+                    {
+                        **scope,
+                        "_id": planned,
+                        "request_id": planned,
+                        "queue": {"state": "queued", "created": 6.0},
+                    }
+                )
+            if rows.name == "workflow_runs" and state == {"$in": ["done", None]}:
+                # The run ends once the open runs have been read.
+                _ = self.db.workflow_runs.update_one(
+                    {"_id": finishing},
+                    {"$set": {"queue.state": "done", "queue.outcome": "completed"}},
+                )
+            return read(rows, *args, **options)
+
+        with patch.object(Collection, "find", find):
+            rows = [
+                row
+                for row in ctl.tasks("p", summary=True)
+                if row["_id"] in (finishing, planned)
+            ]
+        # Each appears once, in the newer of the two states the listing read.
+        self.assertEqual([row["_id"] for row in rows], [planned, finishing])
+        self.assertEqual(document(rows[0]["queue"])["state"], "queued")
+        self.assertNotIn("status", rows[0])
+        self.assertEqual(document(rows[1]["queue"])["outcome"], "completed")
+
+    def test_usage_totals_cover_calls_beyond_the_listed_detail(self):
+        ctl = self.control()
+        scope = ctl.scope("p")
+        prefix = self.root.name
+        run, old = prefix + "-metered", prefix + "-archived"
+        calls = [f"{prefix}-call-{n:03}" for n in range(502)]
+
+        def forget() -> None:
+            _ = self.db.model_usage.delete_many({"_id": {"$in": calls}})
+            _ = self.db.team_requests.delete_many({"_id": {"$in": [run, old]}})
+            _ = self.db.workflow_runs.delete_many({"_id": old})
+
+        self.addCleanup(forget)
+        before = ctl.usage("p")
+        _ = self.db.team_requests.insert_one(
+            {**scope, "_id": run, "request_id": run, "status": "waiting_master"}
+        )
+        # A run too old for the task list still counts towards its project.
+        _ = self.db.workflow_runs.insert_one(
+            {
+                **scope,
+                "_id": old,
+                "request_id": old,
+                "queue": {"state": "done", "outcome": "completed", "created": 0.0},
+            }
+        )
+        _ = self.db.model_usage.insert_many(
+            [
+                {
+                    "_id": call,
+                    "run_id": old if n == 0 else run,
+                    "profile": "primary",
+                    "status": "ok",
+                    # One call reported nothing, which is not the same as zero.
+                    "tokens": None if n == 1 else 1,
+                }
+                for n, call in enumerate(calls)
+            ]
+        )
+        after = ctl.usage("p")
+        self.assertEqual(
+            {key: int(str(after[key])) - int(str(before[key])) for key in after},
+            {"calls": 502, "tokens": 501, "unreported": 1, "stages": 0},
+        )
+        token = "usage-fixture-token" * 3
+        access = Access.model_validate(
+            {
+                "tokens": {
+                    hashlib.sha256(token.encode()).hexdigest(): ctl.actor.model_dump()
+                }
+            }
+        )
+        with TestClient(application(self.db, ctl.cfg, ctl.policy, access)) as http:
+            headers = {"Authorization": "Bearer " + token}
+            self.assertEqual(
+                load_document(
+                    http.get("/usage/summary?project=p", headers=headers).content
+                ),
+                after,
+            )
+            detail = TypeAdapter(list[Document]).validate_json(
+                http.get("/usage?project=p", headers=headers).content
+            )
+            # The detail is the latest 500 calls, newest first, and no longer the total.
+            master = [row for row in detail if row["source"] == "master"]
+            self.assertEqual(len(master), 500)
+            self.assertEqual(master[0]["run_id"], run)
+            self.assertTrue(all(row["tokens"] == 1 for row in master))
+            self.assertEqual(
+                http.get("/usage/summary?project=foreign", headers=headers).status_code,
+                403,
+            )
+
+    def test_a_result_refusal_says_whether_the_evidence_failed(self):
+        ctl = self.control()
+        token = "result-fixture-token" * 3
+        access = Access.model_validate(
+            {
+                "tokens": {
+                    hashlib.sha256(token.encode()).hexdigest(): ctl.actor.model_dump()
+                }
+            }
+        )
+        unverified = {
+            "detail": "Task result could not be verified",
+            "code": "result_unverified",
+        }
+        with TestClient(application(self.db, ctl.cfg, ctl.policy, access)) as http:
+            headers = {"Authorization": "Bearer " + token}
+
+            def refusal(fault: Exception, path: str = "/tasks/r/result") -> tuple[int, Document]:
+                with patch.object(Control, "task", side_effect=fault):
+                    reply = (
+                        http.post(path + "?project=p", headers=headers)
+                        if path.endswith("/run")
+                        else http.get(path + "?project=p", headers=headers)
+                    )
+                return reply.status_code, load_document(reply.content)
+
+            # Evidence that does not hold, from either workflow.
+            for fault in (RecoveryError("x"), ResultVerificationError("x")):
+                self.assertEqual(refusal(fault), (409, unverified))
+            # A lost database is an outage, and any other refusal stays unspecific.
+            for fault in (StoreUnavailable("x"), PyMongoError("x")):
+                self.assertEqual(refusal(fault)[0], 503)
+            self.assertNotIn("code", refusal(ValueError("x"))[1])
+            self.assertEqual(refusal(ValueError("x"))[0], 409)
+            # Outside a result, a recovery error is not a statement about evidence.
+            self.assertNotIn("code", refusal(RecoveryError("x"), "/tasks/r/run")[1])
+
+    def test_a_listing_says_which_history_it_cuts_short(self):
+        admin = self.control()
+        # No other test files tasks under this identity, so the counts here are exact.
+        actor = Identity(
+            principal=self.root.name + "-history", projects=frozenset({"p"})
+        )
+        ctl = Control(self.db, admin.cfg, admin.policy, actor)
+        scope = ctl.scope("p")
+
+        def forget() -> None:
+            _ = self.db.workflow_runs.delete_many(scope)
+            _ = self.db.team_requests.delete_many(scope)
+
+        self.addCleanup(forget)
+
+        def finish(*numbers: int) -> None:
+            _ = self.db.workflow_runs.insert_many(
+                [
+                    {
+                        **scope,
+                        "_id": f"{actor.principal}-run-{n:03}",
+                        "request_id": f"run-{n:03}",
+                        "queue": {
+                            "state": "done",
+                            "outcome": "completed",
+                            "created": float(n),
+                        },
+                    }
+                    for n in numbers
+                ]
+            )
+
+        def drop(*numbers: int) -> None:
+            _ = self.db.team_requests.insert_many(
+                [
+                    {
+                        **scope,
+                        "_id": f"{actor.principal}-request-{n:03}",
+                        "request_id": f"request-{n:03}",
+                        "status": "cancelled",
+                    }
+                    for n in numbers
+                ]
+            )
+
+        def listed() -> tuple[list[object], list[object], dict[str, int]]:
+            rows, older = ctl.task_list("p", summary=True)
+            return (
+                [row["request_id"] for row in rows if "queue" in row],
+                [row["request_id"] for row in rows if "queue" not in row],
+                older,
+            )
+
+        # A history that fits is whole, and is not called cut short.
+        finish(*range(250))
+        drop(*range(250))
+        runs, requests, older = listed()
+        self.assertEqual((len(runs), len(requests), older), (250, 250, {}))
+        # One more of either kind cuts that kind only, and drops its oldest.
+        finish(250)
+        runs, requests, older = listed()
+        self.assertEqual((len(runs), len(requests), older), (250, 250, {"runs": 250}))
+        self.assertEqual((runs[0], runs[-1]), ("run-250", "run-001"))
+        drop(250)
+        runs, requests, older = listed()
+        self.assertEqual(older, {"runs": 250, "requests": 250})
+        self.assertEqual((requests[0], requests[-1]), ("request-250", "request-001"))
+        self.assertEqual(len(ctl.tasks("p")), 500)
+        # The console is told the same with the list, and nothing when the list is whole.
+        token = "history-fixture-token" * 3
+        access = Access.model_validate(
+            {"tokens": {hashlib.sha256(token.encode()).hexdigest(): actor.model_dump()}}
+        )
+        with TestClient(application(self.db, ctl.cfg, ctl.policy, access)) as http:
+            headers = {"Authorization": "Bearer " + token}
+            reply = http.get("/tasks?project=p", headers=headers)
+            self.assertEqual(
+                reply.headers["X-Tasks-Truncated"], "runs=250, requests=250"
+            )
+            self.assertEqual(
+                len(TypeAdapter(list[Document]).validate_json(reply.content)), 500
+            )
+            _ = self.db.workflow_runs.delete_one(
+                {"_id": f"{actor.principal}-run-000"}
+            )
+            _ = self.db.team_requests.delete_many(
+                {
+                    "_id": {
+                        "$in": [
+                            f"{actor.principal}-request-{n:03}" for n in (0, 1)
+                        ]
+                    }
+                }
+            )
+            reply = http.get("/tasks?project=p", headers=headers)
+            self.assertNotIn("X-Tasks-Truncated", reply.headers)
+            self.assertEqual(
+                len(TypeAdapter(list[Document]).validate_json(reply.content)), 499
+            )
+
+    def test_a_fixed_task_reports_its_cancel_request_like_a_team_task(self):
+        admin = self.control()
+        # A fixed repair needs a project with admitted sources and a regression test.
+        raw = load_document(admin.cfg.model_dump_json().encode())
+        raw["projects"] = {
+            "p": {
+                **document(document(raw["projects"])["p"]),
+                "source_files": ["calc.py"],
+                "test_file": "test_calc.py",
+            }
+        }
+        for name in ("calc.py", "test_calc.py"):
+            _ = (self.root / name).write_text("")
+        ctl = Control(
+            self.db,
+            Config.model_validate_json(json.dumps(raw)),
+            admin.policy,
+            admin.actor,
+        )
+        request = self.root.name + "-fixed"
+        ctx = ctl.context("p", request)
+        run = ctx.run_id
+        self.addCleanup(lambda: self.db.workflow_runs.delete_one({"_id": run}))
+        # A fixed repair that a worker is running, and that was then asked to stop.
+        _ = self.db.workflow_runs.insert_one(
+            {
+                **ctl.scope("p"),
+                "_id": run,
+                "request_id": request,
+                "submission": {"status": "accepted"},
+                "project": str(ctx.project.resolve()),
+                "sources": [str(path) for path in ctx.source_files],
+                "test": str(ctx.test_file),
+                "queue_spec": {},
+                "queue": {"state": "running", "created": 7.0},
+                "decision": "cancel_requested",
+            }
+        )
+
+        def listed() -> Document:
+            return next(
+                row for row in ctl.tasks("p", summary=True) if row["_id"] == run
+            )
+
+        status = ctl.task("p", run, "status")
+        # Its own status says so, and the scheduler still counts it as running.
+        self.assertEqual(
+            (status["status"], status["scheduler"]), ("cancel_requested", "running")
+        )
+        self.assertIs(status.get("cancel_requested"), True)
+        self.assertIs(listed().get("cancel_requested"), True)
+        _ = self.db.workflow_runs.update_one(
+            {"_id": run},
+            {
+                "$set": {
+                    "decision": "cancelled",
+                    "queue.state": "done",
+                    "queue.outcome": "cancelled",
+                }
+            },
+        )
+        stopped = ctl.task("p", run, "status")
+        self.assertEqual(stopped["status"], "cancelled")
+        self.assertNotIn("cancel_requested", stopped)
+        self.assertNotIn("cancel_requested", listed())
+
     def test_crash_after_external_acceptance_never_resends(self):
         with platform() as (origin, posts, _):
             _ = (self.root / "cover.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
@@ -1066,6 +1756,19 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
             self.assertEqual(http.get("/projects").status_code, 401)
             headers = {"Authorization": "Bearer " + token}
             self.assertEqual(http.get("/projects", headers=headers).status_code, 200)
+            # The console links to a task only when it belongs to the signed-in identity.
+            self.assertEqual(
+                load_document(http.get("/health", headers=headers).content),
+                {"status": "ready", "admin": True, "principal": "admin"},
+            )
+            self.assertEqual(
+                load_document(
+                    http.get(
+                        "/health", headers={"Authorization": "Bearer " + service}
+                    ).content
+                ),
+                {"status": "ready", "admin": False, "principal": "svc"},
+            )
             self.assertEqual(
                 http.post(
                     "/projects", headers=headers, json={"name": "console"}

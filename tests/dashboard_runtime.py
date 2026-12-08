@@ -20,7 +20,7 @@ from api.main import application
 from core.approvals import Approval
 from core.control import Access
 from core.controller_config import Config
-from core.documents import string_field
+from core.documents import document, string_field
 from tests.gui import chrome_executable, private_desktop
 from tests.team_runtime import CollaborationFixture
 from tools.computer_use.xfce_browser import SOCKET_NAME
@@ -271,7 +271,9 @@ class DashboardTests(CollaborationFixture):
                     expect(page.get_by_label("当前项目")).to_have_value(
                         "console-created"
                     )
-                    expect(page.locator("details code")).to_have_text(str(self.root / "agentWorks/console-created"))
+                    expect(
+                        page.get_by_role("group", name="项目已创建").locator("code")
+                    ).to_have_text(str(self.root / "agentWorks/console-created"))
                     expect(
                         page.get_by_text("此项目尚未登记浏览器或桌面资源。")
                     ).to_be_visible()
@@ -281,16 +283,24 @@ class DashboardTests(CollaborationFixture):
                     page.get_by_placeholder("希望智能体完成什么任务？").fill(
                         "summarize the admitted material"
                     )
+                    # A single worker takes the chosen role even when no worker is named.
+                    page.get_by_role("button", name="高级选项").click()
+                    _ = page.get_by_label("协作模式").select_option("single")
+                    _ = page.get_by_label("指定角色").select_option("researcher")
+                    expect(page.get_by_label("Worker ID")).to_have_value("")
                     page.get_by_role("button", name="提交任务").click()
+                    # A submitted task opens its own detail panel and stays open while it runs.
+                    detail = page.get_by_role("region", name="任务详情")
                     first = page.locator("button.row").first
-                    first.click()
-                    page.get_by_role("button", name="运行", exact=True).click()
-                    expect(first).to_contain_text("completed", timeout=25000)
-                    first.click()
-                    page.get_by_role("button", name="查看成果").click()
-                    expect(page.locator("article pre")).to_contain_text(
-                        "worker_results", timeout=25000
-                    )
+                    expect(first).to_contain_text("summarize the admitted material")
+                    expect(first).to_have_attribute("aria-current", "true")
+                    page.get_by_role("button", name="立即运行", exact=True).click()
+                    expect(first).to_contain_text("已完成", timeout=25000)
+                    expect(detail).to_contain_text("执行进度")
+                    page.get_by_text("原始成果数据").click()
+                    expect(
+                        page.get_by_role("region", name="任务成果").locator("pre")
+                    ).to_contain_text("worker_results", timeout=25000)
                     row = self.db.workflow_runs.find_one(
                         {
                             "principal_id": cfg.principal_id,
@@ -299,6 +309,10 @@ class DashboardTests(CollaborationFixture):
                         }
                     )
                     assert row
+                    self.assertEqual(
+                        document(row["team_request"]).get("single_role"), "researcher"
+                    )
+                    self.assertEqual(list(document(row["team_roles"])), ["researcher"])
                     action = Approval(
                         self.db,
                         cfg.context("p", string_field(row, "request_id")),
@@ -317,12 +331,14 @@ class DashboardTests(CollaborationFixture):
                     )
                     page.get_by_role("button", name="审批", exact=True).click()
                     page.get_by_role("button", name="task:visible", exact=False).click()
-                    expect(page.locator("article pre")).to_contain_text("csv")
+                    expect(
+                        page.get_by_role("region", name="审批详情")
+                    ).to_contain_text("csv")
                     page.get_by_role("button", name="批准此版本").click()
                     expect(page.locator("button.row")).to_have_count(0)
                     self.assertEqual(action.show()["status"], "APPROVED")
                     page.get_by_role("button", name="桌面", exact=True).click()
-                    page.get_by_role("button", name=resource, exact=False).click()
+                    expect(page.get_by_role("region", name=resource)).to_be_visible()
                     with page.expect_response(
                         lambda r: "/screenshot?" in r.url
                     ) as missing_grant:
@@ -383,6 +399,8 @@ class DashboardTests(CollaborationFixture):
                             self.fail("Browser outlived human takeover")
                         time.sleep(0.1)
                     page.get_by_role("button", name="事件", exact=True).click()
-                    expect(page.locator("button.row").first).to_be_visible()
+                    expect(
+                        page.get_by_role("table", name="事件").locator("tbody tr").first
+                    ).to_be_visible()
                 finally:
                     browser.close()

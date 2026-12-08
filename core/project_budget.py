@@ -68,6 +68,11 @@ def disk_usage(root: Path, paths: tuple[Path, ...], limit: int) -> Document:
     }
 
 
+def charge_id(key: str, operation: str) -> str:
+    """Name the record of one operation charged to a project budget."""
+    return digest([key, operation])
+
+
 class ProjectBudget:
     def __init__(
         self,
@@ -166,7 +171,7 @@ class ProjectBudget:
         )
 
     def reserve(self, operation: str, *, call: bool = False) -> None:
-        ident = digest([self.key, operation])
+        ident = charge_id(self.key, operation)
         charges = self.db.project_charges
         while row := self.db.project_limits.find_one({"_id": self.key}):
             policy = ProjectLimits.model_validate(row["limits"])

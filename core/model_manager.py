@@ -15,10 +15,47 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document, is_document, load_document, string_field
-from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.project_budget import ProjectBudget, ProjectLimitReached, charge_id
 from core.team_policy import DataClass, Management, ModelCallLimit, Profile, digest
 
 T = TypeVar("T", bound=BaseModel)
+PROBE = "health probe"
+
+
+def _charge(call_id: object) -> str:
+    """The operation a planning-model call is charged as."""
+    return f"master/{call_id}"
+
+
+def claim_probes(db: Database[Document]) -> None:
+    """Name the budget of every probe recorded before probes named it themselves.
+
+    A probe serves no task, so nothing else says which project it belongs to. The charge it left
+    names the project that paid. A probe that left none is marked as belonging to no budget.
+    This reads every usage record, so it is run once when a controller starts serving usage,
+    not with each query.
+    """
+    unclaimed = {"selection_reason": PROBE, "budget": {"$exists": False}}
+    calls = [row["_id"] for row in db.model_usage.find(unclaimed, {"_id": 1})]
+    if not calls:
+        return
+    payers: dict[object, str] = {}
+    for budget in db.project_charges.aggregate([{"$group": {"_id": "$project"}}]):
+        key = str(budget["_id"])
+        charges = {charge_id(key, _charge(call)): call for call in calls}
+        names = list(charges)
+        for start in range(0, len(names), 1000):
+            for charge in db.project_charges.find(
+                {"_id": {"$in": names[start : start + 1000]}}, {"_id": 1}
+            ):
+                payers[charges[str(charge["_id"])]] = key
+    for payer in {*payers.values(), None}:
+        paid = [call for call in calls if payers.get(call) == payer]
+        for start in range(0, len(paid), 1000):
+            _ = db.model_usage.update_many(
+                {**unclaimed, "_id": {"$in": paid[start : start + 1000]}},
+                {"$set": {"budget": payer}},
+            )
 
 
 class WaitingMaster(RuntimeError):
@@ -235,12 +272,15 @@ class ModelManager:
                     "model": p.model,
                     "policy_version": plan.version,
                     "fallback": name != first,
-                    "selection_reason": "health probe"
+                    "selection_reason": PROBE
                     if probe
                     else ("approved fallback" if name != first else "primary"),
                     "attempt": attempt + 1,
                     "started": time.time(),
                 }
+                if probe and self.budget is not None:
+                    # A probe serves no task, so its record names the project budget it spends.
+                    meta["budget"] = self.budget.key
                 answer: T | None = None
                 fault = ModelFault("INVALID_OUTPUT")
                 group = None
@@ -250,7 +290,7 @@ class ModelManager:
                     group = self._reserve(p)
                     if self.budget is not None:
                         try:
-                            self.budget.reserve("master/" + call_id, call=True)
+                            self.budget.reserve(_charge(call_id), call=True)
                         except ProjectLimitReached:
                             _ = self.db.model_budgets.update_one(
                                 {"_id": group}, {"$inc": {"pending": -1, "calls": -1}}

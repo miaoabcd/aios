@@ -1794,7 +1794,10 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | GET | /projects | 项目列表 |
 | GET | /projects/{id} | 项目详情 |
 | POST | /tasks | 创建任务 |
-| GET | /tasks/{id} | 状态 |
+| GET | /tasks | 任务列表。未结束的任务全部列出；已结束的运行和规划前取消的请求各列出最近 250 条。每个任务只出现一次，取读取时较新的状态。某一类还有更早的记录时，响应头 `X-Tasks-Truncated` 给出该类和已列出的条数，如 `runs=250, requests=250`；列表完整时不带这个响应头 |
+| GET | /tasks/{id} | 状态。任务被请求取消后带 `cancel_requested: true`，直到任务停止；固定修复任务的 `status` 此时也是 `cancel_requested` |
+| GET | /tasks/{id}/result | 成果。证据未通过校验时返回 409 和 `code: result_unverified`，数据库不可用时返回 503 |
+| GET | /tasks/{id}/stages | 各阶段的进度、执行者和结论，不含 Worker 正文 |
 | POST | /tasks/{id}/cancel | 取消 |
 | GET | /agents | Agent 列表 |
 | GET | /sessions | 会话 |
@@ -1803,9 +1806,10 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | POST | /approvals/{id}/approve | 批准 |
 | POST | /approvals/{id}/reject | 拒绝 |
 | GET | /events | 事件 |
-| GET | /health | 健康检查 |
+| GET | /health | 健康检查，并返回当前身份及其是否为管理员 |
 | GET | /models | 规划模型配置、当前选择及健康状态。管理员还可查看各额度组的每日调用上限和当日计数 |
-| GET | /usage | 分 Master/Worker 及 quota_group 用量 |
+| GET | /usage | 分 Master/Worker 及 quota_group 的用量明细：最近 500 次规划模型调用和最近 500 个 Worker 阶段，从新到旧。模型验证和健康检查不属于任何任务，`selection_reason` 为 `health probe` |
+| GET | /usage/summary | 整个项目的规划模型调用次数、已上报 Token 合计、未上报次数和 Worker 阶段数。调用包含各任务的调用，以及由本项目预算支付的模型验证和健康检查。这类调用的记录带 `budget`（项目预算键）。早期记录没有这个字段：控制器每次启动后，在第一次用量请求时按扣费记录补上一次；没有扣费记录的，若记录自带 `principal_id` 和 `project_id` 则仍归入该身份的该项目，否则不归入任何项目 |
 | POST | /plans | 提交结构化计划（Master 服务身份） |
 | POST | /admin/models/{id}/select | 管理员选择已验证 profile（如支持） |
 | PUT | /admin/models/{id}/claude-model | 管理员验证并启用 Claude CLI 主模型 ID |

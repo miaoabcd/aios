@@ -150,6 +150,10 @@ class SubmissionReceipt(TypedDict):
     reviewer: str
 
 
+class StoreUnavailable(ValueError):
+    """MongoDB could not be read or written; the request itself may be sound."""
+
+
 class TaskNotFound(ValueError):
     """No admitted task is visible to this request."""
 
@@ -236,7 +240,7 @@ class LocalPlanSubmission:
                 if cancelled is not None:
                     return {**progress, "status": string_field(cancelled, "decision")}, {}
         except PyMongoError:
-            raise ValueError("Cannot read task status from MongoDB") from None
+            raise StoreUnavailable("Cannot read task status from MongoDB") from None
         return {**progress, "status": status}, records
 
     def get_task_status(self, run_id: str | None = None) -> dict[str, str]:
@@ -356,5 +360,5 @@ class LocalPlanSubmission:
                     raise ValueError("Could not confirm the existing submission") from None
                 return previous
         except PyMongoError:
-            raise ValueError("Cannot confirm submission in MongoDB. Retry the same bound request.") from None
+            raise StoreUnavailable("Cannot confirm submission in MongoDB. Retry the same bound request.") from None
         return receipt

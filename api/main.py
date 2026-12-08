@@ -5,13 +5,14 @@ import base64
 import hashlib
 import json
 import os
+import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
@@ -28,7 +29,7 @@ from core.documents import Document, string_field
 from core.emergency import mark_stopped, resume, stopped
 from core.identifiers import Name
 from core.locks import ResourceBusy
-from core.model_manager import ModelManager, WaitingMaster
+from core.model_manager import ModelManager, WaitingMaster, claim_probes
 from core.project_budget import ProjectLimitReached, ProjectLimits
 from core.project_permissions import PermissionEdit, PermissionView, RevisionChanged
 from core.project_workers import ProjectWorkers
@@ -41,6 +42,7 @@ from core.team_policy import (
 )
 from tools.desktop_control import Viewers, screenshot
 from tools.web_login import WebLogins
+from workflows.plans import ResultVerificationError, StoreUnavailable
 from workflows.verification import RecoveryError
 
 
@@ -93,6 +95,21 @@ def application(
 ) -> FastAPI:
     viewers = Viewers()
     logins = WebLogins()
+    claimed = threading.Event()
+    claiming = threading.Lock()
+
+    def upgrade_usage() -> None:
+        """Give probes recorded by earlier versions their budget, once per controller start.
+
+        It waits for the first usage request so that a database outage at start delays nothing,
+        and is tried again until it has succeeded once.
+        """
+        if claimed.is_set():
+            return
+        with claiming:
+            if not claimed.is_set():
+                claim_probes(db)
+                claimed.set()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
@@ -133,8 +150,17 @@ def application(
             {"detail": "Action unavailable or state changed"}, status_code=409
         )
 
+    @app.exception_handler(ResultVerificationError)
+    async def unverified(_: Request, _exc: ResultVerificationError) -> JSONResponse:
+        # Its own code, so a client never mistakes another refusal for failed evidence.
+        return JSONResponse(
+            {"detail": "Task result could not be verified", "code": "result_unverified"},
+            status_code=409,
+        )
+
     @app.exception_handler(PyMongoError)
-    async def database_error(_: Request, _exc: PyMongoError) -> JSONResponse:
+    @app.exception_handler(StoreUnavailable)
+    async def database_error(_: Request, _exc: Exception) -> JSONResponse:
         return JSONResponse({"detail": "Control database unavailable"}, status_code=503)
 
     @app.exception_handler(ProjectLimitReached)
@@ -149,6 +175,7 @@ def application(
         return {
             "status": "stopped" if stopped() else "ready",
             "admin": control.actor.admin and not control.actor.service,
+            "principal": control.actor.principal,
         }
 
     @app.get("/projects")
@@ -228,9 +255,23 @@ def application(
 
     @app.get("/tasks")
     def tasks(
-        project: str, control: Annotated[Control, Depends(session)]
+        project: str,
+        control: Annotated[Control, Depends(session)],
+        response: Response,
     ) -> list[Document]:
-        return control.tasks(project)
+        rows, older = control.task_list(project, summary=True)
+        if older:
+            # Each kind of history that holds more than the number listed.
+            response.headers["X-Tasks-Truncated"] = ", ".join(
+                f"{kind}={listed}" for kind, listed in older.items()
+            )
+        return rows
+
+    @app.get("/tasks/{run}/stages")
+    def stages(
+        project: str, run: str, control: Annotated[Control, Depends(session)]
+    ) -> list[Document]:
+        return control.stages(project, run)
 
     @app.get("/tasks/{run}")
     def status(
@@ -242,7 +283,11 @@ def application(
     def result(
         project: str, run: str, control: Annotated[Control, Depends(session)]
     ) -> Document:
-        return control.task(project, run, "result")
+        try:
+            return control.task(project, run, "result")
+        except RecoveryError:
+            # Reading a result raises this only when its stored evidence does not hold.
+            raise ResultVerificationError("Task result evidence failed") from None
 
     @app.post("/tasks/{run}/{command}")
     def operate(
@@ -499,17 +544,26 @@ def application(
         )
         return {"selected": name}
 
+    @app.get("/usage/summary")
+    def usage_summary(
+        project: str, control: Annotated[Control, Depends(session)]
+    ) -> Document:
+        upgrade_usage()
+        return control.usage(project)
+
     @app.get("/usage")
     def usage(
         project: str, control: Annotated[Control, Depends(session)]
     ) -> list[Document]:
-        ids = [r["_id"] for r in control.tasks(project)]
+        # The most recent calls and stages. Totals come from /usage/summary.
+        upgrade_usage()
         master = list(
             db.model_usage.find(
-                {"run_id": {"$in": ids}},
+                control.model_calls(project),
                 {
                     "_id": 0,
                     "run_id": 1,
+                    "selection_reason": 1,
                     "profile": 1,
                     "tokens": 1,
                     "usage_source": 1,
@@ -517,7 +571,9 @@ def application(
                     "status": 1,
                     "duration": 1,
                 },
-            ).limit(500)
+            )
+            .sort("$natural", -1)
+            .limit(500)
         )
         workers = list(
             db.executions.find(
@@ -533,7 +589,9 @@ def application(
                     "evidence.engine": 1,
                     "evidence.role": 1,
                 },
-            ).limit(500)
+            )
+            .sort("$natural", -1)
+            .limit(500)
         )
         return [{"source": "master", **item} for item in master] + [
             {"source": "worker", "usage_source": "unknown", "tokens": None, **item}

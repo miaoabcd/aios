@@ -17,10 +17,11 @@ from core.agent_registry import Registry
 from core.approvals import Approval
 from core.browser_access import SiteApproval
 from core.controller_config import Config, ProjectTools, managed_projects_root
-from core.documents import Document, document, string_field
+from core.documents import Document, document, is_document, string_field
 from core.emergency import action_window, private_state_dir, stop_jobs
 from core.identifiers import Name
 from core.locks import locked
+from core.model_manager import PROBE
 from core.project_budget import ProjectBudget, ProjectLimits
 from core.project_permissions import PermissionEdit, PermissionView, project_permissions
 from core.project_workers import ProjectWorkers
@@ -31,6 +32,22 @@ from workflows.plans import ProjectBinding, RequestContext
 from workflows.publishing import Publishing
 
 _PROJECT_TOOLS = TypeAdapter(ProjectTools)
+_STAGE_EVIDENCE = ("role", "worker_id", "engine", "model", "verdict")
+_TASK_HISTORY = 250
+
+
+def _task_summary(row: Document) -> Document:
+    """Replace a run's stored request with the one line the console lists."""
+    source = row.pop("team_request", None) or row.pop("input", None)
+    legacy = row.pop("task", None)
+    text = source.get("objective") if is_document(source) else legacy
+    if isinstance(text, str):
+        row["objective"] = text[:240]
+    queue = row.get("queue")
+    over = is_document(queue) and queue.get("state") == "done"
+    if row.pop("decision", None) == "cancel_requested" and not over:
+        row["cancel_requested"] = True
+    return row
 
 
 class Identity(PolicyModel):
@@ -345,29 +362,193 @@ class Control:
                 )
         return team.submit(task, config.tool_servers().get(project, {}))
 
-    def tasks(self, project: str) -> list[Document]:
+    def tasks(self, project: str, *, summary: bool = False) -> list[Document]:
+        """Every task still open and the latest that are over, each in its newest state."""
+        return self.task_list(project, summary=summary)[0]
+
+    def task_list(
+        self, project: str, *, summary: bool = False
+    ) -> tuple[list[Document], dict[str, int]]:
+        """The tasks, and the number listed of each kind of history that holds more.
+
+        History is finished `runs` and `requests` cancelled before planning.
+        """
         scope = self.scope(project)
-        runs = list(
-            self.db.workflow_runs.find(
-                scope,
+        fields: Document = {
+            "_id": 1,
+            "request_id": 1,
+            "queue.state": 1,
+            "queue.outcome": 1,
+            "mode": 1,
+            "kind": 1,
+        }
+        pending: Document = {"_id": 1, "request_id": 1, "status": 1}
+        if summary:
+            # The console shows what each task is for. Chat replies stay compact.
+            fields.update(
                 {
-                    "_id": 1,
-                    "request_id": 1,
-                    "queue.state": 1,
-                    "queue.outcome": 1,
-                    "mode": 1,
-                    "kind": 1,
-                },
-            ).limit(250)
-        )
-        present = {row["_id"] for row in runs}
-        return runs + [
+                    "team_request.objective": 1,
+                    "task": 1,
+                    "queue.created": 1,
+                    "decision": 1,
+                }
+            )
+            pending["input.objective"] = 1
+
+        def requests(status: object, limit: int) -> list[Document]:
+            return list(
+                self.db.team_requests.aggregate(
+                    [
+                        {"$match": {**scope, "status": status}},
+                        # After admission the run is the task; its intake record is history.
+                        {
+                            "$lookup": {
+                                "from": "workflow_runs",
+                                "localField": "_id",
+                                "foreignField": "_id",
+                                "pipeline": [{"$project": {"_id": 1}}],
+                                "as": "run",
+                            }
+                        },
+                        {"$match": {"run.0": {"$exists": False}}},
+                        *([{"$limit": limit}] if limit else []),
+                        {"$project": pending},
+                    ],
+                    # Intake records carry no time, so insertion order stands in for it.
+                    hint={"$natural": -1},
+                )
+            )
+
+        def runs(state: Document, limit: int) -> list[Document]:
+            found = self.db.workflow_runs.find({**scope, "queue.state": state}, fields)
+            # MongoDB reads a limit of zero as no limit.
+            return list(found.sort("queue.created", -1).limit(limit))
+
+        # A task only moves forward: request, run, finished. Read in that order, one that moves
+        # between two reads turns up again in its newer state and is never missed.
+        waiting = requests({"$ne": "cancelled"}, 0)
+        dropped = requests("cancelled", _TASK_HISTORY + 1)
+        active = runs({"$nin": ["done", None]}, 0)
+        finished = runs({"$in": ["done", None]}, _TASK_HISTORY + 1)
+        # One row past the history shows that older ones exist. It is not listed itself.
+        older = {
+            kind: _TASK_HISTORY
+            for kind, found in (("runs", finished), ("requests", dropped))
+            if len(found) > _TASK_HISTORY
+        }
+        del dropped[_TASK_HISTORY:], finished[_TASK_HISTORY:]
+        newest = {
+            row["_id"]: row for row in (*waiting, *dropped, *active, *finished)
+        }
+        rows = [
             row
-            for row in self.db.team_requests.find(
-                scope, {"_id": 1, "request_id": 1, "status": 1}
-            ).limit(250)
-            if row["_id"] not in present
+            for row in (*active, *finished, *waiting, *dropped)
+            if newest[row["_id"]] is row
         ]
+        return [_task_summary(row) for row in rows] if summary else rows, older
+
+    def task_ids(self, project: str) -> list[object]:
+        """Every request and run of the project, however old."""
+        scope = self.scope(project)
+        return list(
+            {
+                row["_id"]
+                for rows in (self.db.workflow_runs, self.db.team_requests)
+                for row in rows.find(scope, {"_id": 1})
+            }
+        )
+
+    def model_calls(self, project: str) -> Document:
+        """Match the project's planning-model calls.
+
+        A call for a task is found through its run. A probe serves no task: its record names the
+        project budget it spent. `claim_probes` gives older records theirs.
+        """
+        ctx = self.context(project)
+        budget = ProjectBudget(self.db, project, ctx.project, ctx.artifact_root)
+        return {
+            "$or": [
+                {"budget": budget.key},
+                # For a short time a probe named its principal and project instead. One that
+                # left no charge has no budget to be claimed for, and keeps that attribution.
+                # One that a budget paid for belongs to that budget alone.
+                {**self.scope(project), "budget": None},
+                # A run is named after its request alone, so a later task can share the run of
+                # an earlier probe. The probe is not that task's call.
+                {
+                    "run_id": {"$in": self.task_ids(project)},
+                    "selection_reason": {"$ne": PROBE},
+                },
+            ]
+        }
+
+    def usage(self, project: str) -> Document:
+        """Planning-model calls and worker stages across the whole project."""
+        none: Document = {}
+        totals = next(
+            self.db.model_usage.aggregate(
+                [
+                    {"$match": self.model_calls(project)},
+                    {
+                        "$group": {
+                            "_id": None,
+                            "calls": {"$sum": 1},
+                            "tokens": {"$sum": "$tokens"},
+                            # A call that reported no count is unknown usage, not zero.
+                            "unreported": {
+                                "$sum": {
+                                    "$cond": [
+                                        {"$eq": [{"$ifNull": ["$tokens", None]}, None]},
+                                        1,
+                                        0,
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                ]
+            ),
+            none,
+        )
+        return {
+            **{key: totals.get(key, 0) for key in ("calls", "tokens", "unreported")},
+            "stages": self.db.executions.count_documents(self.scope(project)),
+        }
+
+    def stages(self, project: str, run: str) -> list[Document]:
+        """Stage progress of one task. Worker output is served only as a verified result."""
+        owned = self.db.workflow_runs.find_one(
+            {**self.scope(project), "_id": run}, {"_id": 1}
+        )
+        if owned is None:
+            return []
+        items: list[Document] = []
+        for row in (
+            self.db.executions.find(
+                {"run_id": run},
+                {
+                    "_id": 0,
+                    "stage": 1,
+                    "state": 1,
+                    "attempt": 1,
+                    "result.status": 1,
+                    **{"evidence." + key: 1 for key in _STAGE_EVIDENCE},
+                },
+            )
+            .sort("$natural", 1)
+            .limit(200)
+        ):
+            item: Document = {
+                key: row[key] for key in ("stage", "state", "attempt") if key in row
+            }
+            evidence = row.get("evidence")
+            if is_document(evidence):
+                item.update({k: evidence[k] for k in _STAGE_EVIDENCE if k in evidence})
+            result = row.get("result")
+            if is_document(result) and "status" in result:
+                item["outcome"] = result["status"]
+            items.append(item)
+        return items
 
     def task(self, project: str, run: str, command: str) -> Document:
         scope = self.scope(project)
@@ -393,13 +574,29 @@ class Control:
         cfg = self.config(project)
         if row.get("kind") == "team":
             args = Arguments(project=project, request=request, command=command)
-            return execute(self.db, cfg, self.policy, args)
-        from tools.local_tasks import Arguments as LocalArguments
-        from tools.local_tasks import execute as local
+            status = execute(self.db, cfg, self.policy, args)
+        else:
+            from tools.local_tasks import Arguments as LocalArguments
+            from tools.local_tasks import execute as local
 
-        return local(
-            self.db, cfg, LocalArguments(project=project, run_id=run, action=command)
-        )
+            status = local(
+                self.db,
+                cfg,
+                LocalArguments(project=project, run_id=run, action=command),
+            )
+        # A running stage is only asked to stop. Say so until it has, for either kind of task
+        # and on every device.
+        if self.db.workflow_runs.find_one(
+            {
+                **scope,
+                "_id": run,
+                "decision": "cancel_requested",
+                "queue.state": {"$ne": "done"},
+            },
+            {"_id": 1},
+        ):
+            status["cancel_requested"] = True
+        return status
 
     def _site_approval_scope(self, project: str) -> Document:
         self.human()

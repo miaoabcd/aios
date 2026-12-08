@@ -19,7 +19,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from typing_extensions import override
 
 from core.control import Control, Identity
-from core.documents import Document, document, load_document
+from core.documents import Document, document, load_document, string_field
 from core.model_manager import ModelManager, WaitingMaster
 from core.project_budget import ProjectLimitReached, ProjectLimits
 from core.project_workers import ProjectWorkers
@@ -389,6 +389,50 @@ class CollaborationTests(CollaborationFixture):
         self.assertEqual(self.dispatch(recovered), "completed")
         self.assertEqual(recovered.proof("researcher-1")["model"], "project-model")
         self.assertFalse(Collaboration(self.db, self.cfg.context("p", "next-task"), policy).registry.inventory("internal"))
+
+    def test_cancel_request_is_reported_until_the_run_stops(self):
+        policy = self.policy()
+        team = self.setup_team(policy, "cancel-visible")
+        cfg = self.cfg
+        actor = Identity(principal=cfg.principal_id, projects=frozenset({"p"}))
+        ctl = Control(self.db, cfg, policy, actor)
+        req = TeamRequest(
+            objective="Summarize the evidence", mode="single", single_role="researcher"
+        )
+        run = string_field(team.submit(req, {}), "run_id")
+
+        def listed() -> Document:
+            return next(
+                row for row in ctl.tasks("p", summary=True) if row["_id"] == run
+            )
+
+        self.assertNotIn("cancel_requested", ctl.task("p", run, "status"))
+        # A worker has the run, so cancelling can only ask it to stop.
+        _ = self.db.workflow_runs.update_one(
+            {"_id": run}, {"$set": {"queue.state": "running"}}
+        )
+        asked = ctl.task("p", run, "cancel")
+        self.assertEqual(
+            (asked["status"], asked.get("cancel_requested")), ("running", True)
+        )
+        # Every later read says so too: a reopened panel, another device, the task list.
+        self.assertIs(ctl.task("p", run, "status").get("cancel_requested"), True)
+        self.assertIs(listed().get("cancel_requested"), True)
+        # The scheduler closes the run when its stage stops, and the request is over.
+        _ = self.db.workflow_runs.update_one(
+            {"_id": run},
+            {
+                "$set": {
+                    "queue.state": "done",
+                    "queue.outcome": "cancelled",
+                    "decision": "cancelled",
+                }
+            },
+        )
+        stopped = ctl.task("p", run, "status")
+        self.assertEqual(stopped["status"], "cancelled")
+        self.assertNotIn("cancel_requested", stopped)
+        self.assertNotIn("cancel_requested", listed())
 
     def test_modes_and_independent_proofs(self):
         with provider() as (url, calls):
