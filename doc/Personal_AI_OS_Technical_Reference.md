@@ -925,7 +925,7 @@ hermes model
 
 | 分类 | 示例 | 路由 |
 |---|---|---|
-| conversation | 问候、澄清需求 | Master 可直接回复 |
+| conversation | 有限模板覆盖的问候 | 可信 CLI 的 submit/hermes 入口可直接回复。Telegram 的普通文本按协作任务受理，帮助使用 `/help` |
 | management | 查看状态、计划、协调、汇总已验证结果 | Master 经管理接口完成 |
 | execution | 编程、调研、专业问答、文档、浏览器、桌面、测试 | 必须通过 Orchestrator 委派 |
 | ambiguous / mixed | 需求不清晰或混合管理和执行 | 澄清或拆分；默认执行部分必须委派 |
@@ -1183,7 +1183,7 @@ journalctl --user -u aios-worker.service -n 100 --no-pager
 
 单机部署通过 `tools.services` 的定时备份协调应用写入者。备份包包含该 MongoDB 数据库、清单列出的配置、项目和成果，以及按数据库登记的受管项目。在维护窗口内复制文件并记录摘要，再归档数据库。退出维护后从磁盘复核定时快照，保留最近的已验证恢复点。凭证库密钥由部署者另行加密保管。
 
-可信主机上的 `tools.operations restore` 会检查归档、持久实例标识、异名空目标库和落地的文件。目标部署保持急停。将暂存文件放回隔离环境的原登记路径，再用 `activate-restore` 核验控制器绑定。恢复过程会撤销历史审批及租约，阻止备份中的待定 Drive 交付自动运行。操作员核对远端状态，并用 `reconcile-drive` 明确选择重试或跳过，再恢复调度。原实例无法核验的旧版包可用 `extract-files` 离线取回文件。单机磁盘损毁时可恢复的数据与停机时长取决于可用备份和恢复介质。异机演练列入未来升级。[单机备份与恢复命令](Local_Acceptance_and_Deployment.md#急停备份与恢复)
+可信主机上的 `tools.operations restore` 会检查归档、持久实例标识、异名空目标库和落地的文件。目标部署保持急停。将暂存文件放回隔离环境的原登记路径，再用 `activate-restore` 核验控制器绑定。若恢复中断或暂存文件丢失，可按[中断恢复步骤](Local_Acceptance_and_Deployment.md#restore-interrupted)保留先前目标，用同一清单向全新的数据库和文件目录重新暂存。恢复过程会撤销历史审批及租约，阻止备份中的待定 Drive 交付自动运行。操作员核对远端状态，并用 `reconcile-drive` 明确选择重试或跳过，再恢复调度。原实例无法核验的旧版包可用 `extract-files` 离线取回文件。单机磁盘损毁时可恢复的数据与停机时长取决于可用备份和恢复介质。异机演练列入未来升级。[单机备份与恢复命令](Local_Acceptance_and_Deployment.md#急停备份与恢复)
 
 <a id="ref-9-7"></a>
 
@@ -1624,7 +1624,8 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | GET | /sessions | 会话 |
 | GET | /desktops | 桌面 |
 | POST | /desktops/{key}/{command} | `takeover`、`release` 或 `screenshot` |
-| GET | /approvals | 审批列表 |
+| GET | /approvals | 有效审批列表。默认返回完整快照，`summary=true` 只返回列表展示字段。`limit` 为 1–100，默认 100。有后页时将响应头 `X-Next-Cursor` 原样作为下一次查询参数 `after` |
+| GET | /approvals/count | 当前身份在该项目可见的有效待办数量。`count` 最多为 100，超过时 `has_more` 为 true |
 | GET | /approvals/{ref}、/approvals/{ref}/attachments/{index} | 查看冻结快照及对应附件 |
 | POST | /approvals/{id}/approve | 批准 |
 | POST | /approvals/{id}/reject | 拒绝 |
@@ -1679,9 +1680,9 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | 交办与跟进 | 普通私聊消息、`/fix`、`/status [任务ID]`、`/tasks`、`/logs`、`/result`。结果证据暂缺时通知程序退避复核；若投递后失联，保留未知回执，可用原 ID 手动取回 |
 | 干预执行 | `/pause`、`/resume`、`/stop`，全局急停为 `/stopall`（超级用户） |
 | 会话和 GUI | `/sessions`、`/desktop`、`/screenshot`、`/permissions`（超级用户） |
-| 审批及账号 | `/approvals`、`/approval`、`/approve`、`/reject`、`/accounts`、`/account_status`、`/drafts`、`/publications` |
+| 审批及账号 | `/approvals` 每页最多 20 项，较大快照接近 8 MiB 时提前分页。使用回复中的 `/approvals next <游标>` 继续。`/approval`、`/approve`、`/reject`、`/accounts`、`/account_status`、`/drafts`、`/publications` |
 
-网关校验发送人、私聊、项目和当前动作状态。普通成员可安装项目技能，可批准自己任务的首次网站申请。涉及具体动作的决定绑定已展示的快照。
+网关校验发送人、私聊、项目和当前动作状态。轮询线程将命令及回执状态持久化后推进 Telegram 更新游标。后台按每个私聊的消息序号发送命令回执，发送前复核权限，遇到明确限流时按 Telegram 指定时间重试。普通成员可安装项目技能，可批准自己任务的首次网站申请。涉及具体动作的决定绑定已展示的快照。
 
 <a id="ref-8-4"></a>
 
@@ -1971,7 +1972,7 @@ personas:
 | GET /accounts | 脱敏账号列表 |
 | POST /accounts | 人工登记账号 |
 | POST /accounts/{id}/authorize | 人工启动授权 |
-| POST /accounts/{id}/finish-login 或 /revoke | 完成人工登录或撤销 |
+| POST /accounts/{id}/finish-login 或 /revoke | 提交一次人工登录确认，同一 API 进程中按主体、项目和账号保留成功回执，重复确认可读取当前账号状态。重新发起同一账号登录或撤销时清除旧回执。`POST /admin/stop` 和 API 关闭时清空当前登录会话。仍在核验时返回 `VERIFYING_LOGIN`。撤销会关闭该网站账号的登录进程并收回访问权 |
 | GET /oauth/callback | 已登记账号 OAuth 的回调。Drive 使用自己的本机授权回调 |
 | GET /accounts/{id}/status | 登录及健康状态 |
 | GET /drafts | 草稿列表 |

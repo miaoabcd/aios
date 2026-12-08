@@ -21,7 +21,7 @@ from tools.dispatch import (
     scopes,
 )
 from tools.team import Arguments, execute
-from tools.telegram_bot import Bot, Gateway
+from tools.telegram_bot import Bot, BotRateLimited, Gateway
 
 
 def message(chat: int, number: int, command: str) -> Document:
@@ -30,6 +30,111 @@ def message(chat: int, number: int, command: str) -> Document:
 
 
 class DispatchTests(ManagementFixture):
+    def test_poll_advances_and_assigns_while_the_first_reply_is_still_sending(self):
+        ctl = self.control()
+        member = Identity(principal="poll-member", projects=frozenset({"p"}))
+        access = Access(tokens={}, bot_id=776, telegram={"771": member, "772": ctl.actor})
+        _ = ctl.create("poll-project")
+        bot = Bot("fixture", "http://127.0.0.1")
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+        entered, release, queued = Event(), Event(), Event()
+        updates = [message(771, 1, "/resource"), message(772, 2, "/assign poll-project 771")]
+        real_message = gateway.message
+
+        def handoff(update: Document, *, defer_reply: bool = False) -> None:
+            real_message(update, defer_reply=defer_reply)
+            if update["update_id"] == 1:
+                queued.set()
+                self.assertTrue(entered.wait(5))
+
+        def call(method: str, fields: Document) -> object:
+            if method == "getUpdates":
+                return updates
+            if fields["chat_id"] == 771:
+                entered.set()
+                self.assertTrue(release.wait(8))
+            return {"message_id": 99}
+
+        with (
+            patch.object(bot, "call", side_effect=call),
+            patch.object(gateway, "message", side_effect=handoff),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            intake = pool.submit(gateway.poll)
+            try:
+                self.assertTrue(queued.wait(4))
+                sender = pool.submit(gateway.refresh)
+                intake.result(timeout=5)
+                self.assertEqual((self.db.bot_offsets.find_one({"_id": "776"}) or {})["next"], 3)
+                self.assertIn("poll-project", gateway.control(771).projects())
+                self.assertFalse(sender.done())
+            finally:
+                release.set()
+            sender.result(timeout=5)
+
+    def test_deferred_replies_keep_chat_order_past_rate_limit_and_restart(self):
+        ctl = self.control()
+        member = Identity(principal="queued-member", projects=frozenset({"p"}))
+        access = Access(tokens={}, bot_id=777, telegram={"771": member, "772": ctl.actor})
+        bot = Bot("fixture", "http://127.0.0.1")
+        first = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+        accepted: list[tuple[int, int]] = []
+        attempts: list[tuple[int, int]] = []
+        updates = [message(771, n, "/help") for n in range(1, 37)] + [message(772, 37, "/projects")]
+
+        def call(method: str, fields: Document) -> object:
+            if method == "getUpdates":
+                return updates
+            address = (int(str(fields["chat_id"])), int(str(document(fields["reply_parameters"])["message_id"])))
+            attempts.append(address)
+            if address == (771, 1) and len(attempts) == 1:
+                raise BotRateLimited(60)
+            accepted.append(address)
+            return {"message_id": 91}
+
+        with patch.object(bot, "call", side_effect=call):
+            first.poll()
+            first.poll()
+            self.assertEqual(attempts, [])
+            worker = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+            worker.send_replies()
+            worker.send_replies()
+            self.assertEqual(attempts, [(771, 1), (772, 37)])
+            key = "777/771/1"
+            _ = self.db.bot_commands.update_one({"_id": key}, {"$set": {"send_after": 0}})
+            _ = self.db.bot_deliveries.update_one({"_id": worker.delivery_id(key)}, {"$set": {"retry_at": 0}})
+            # A crash after claiming message 2 leaves its Telegram outcome unknowable.
+            ambiguous = worker.delivery_id("777/771/2")
+            _ = self.db.bot_deliveries.insert_one({"_id": ambiguous, "status": "SENDING"})
+            worker.recover_sends()
+            for _ in range(3):
+                worker.send_replies()
+            expected = [(772, 37), (771, 1), *((771, n) for n in range(3, 37))]
+            self.assertEqual(accepted, expected)
+            self.assertEqual((self.db.bot_deliveries.find_one({"_id": ambiguous}) or {})["status"], "UNKNOWN")
+            self.assertEqual(self.db.bot_commands.count_documents({"bot_id": 777, "send_after": {"$exists": True}}), 0)
+
+    def test_changed_chat_identity_withholds_queued_task_and_releases_the_next_reply(self):
+        ctl = self.control()
+        member = Identity(principal="former-member", projects=frozenset({"p"}))
+        bot = Bot("fixture", "http://127.0.0.1")
+        original = Gateway(self.db, ctl.cfg, ctl.policy, Access(tokens={}, bot_id=778, telegram={"771": member}), bot)
+        run = original.control(771).context("p", "tg-778-771-1").run_id
+        self.addCleanup(self.db.team_requests.delete_one, {"_id": run})
+        with patch.object(bot, "call", return_value=[message(771, 1, "/task public Confirm the receipt")]):
+            original.poll()
+        updated = Gateway(self.db, ctl.cfg, ctl.policy, Access(tokens={}, bot_id=778, telegram={"771": ctl.actor}), bot)
+        with patch.object(bot, "call", return_value=[message(771, 2, "/help")]):
+            updated.poll()
+        with patch.object(bot, "call", return_value={"message_id": 99}) as send:
+            updated.refresh()
+            updated.refresh()
+        send.assert_called_once()
+        self.assertEqual((self.db.bot_commands.find_one({"_id": "778/771/1"}) or {})["status"], "WITHDRAWN")
+        job = self.db.bot_jobs.find_one({"_id": "tg-778-771-1"}) or {}
+        self.assertIs(job["done"], True)
+        self.assertEqual(job["delivery_status"], "MEMBERSHIP_REVOKED")
+
     def test_timeout_does_not_hold_cursor_or_duplicate_planning_and_terminal_notification(self):
         ctl = self.control()
         access = Access(tokens={}, bot_id=713, telegram={"711": ctl.actor, "712": ctl.actor})
@@ -49,6 +154,8 @@ class DispatchTests(ManagementFixture):
         with patch.object(bot, "call", side_effect=call):
             gateway.poll()
             self.assertEqual((self.db.bot_offsets.find_one({"_id": "713"}) or {}).get("next"), 3)
+            self.assertEqual(calls, [])
+            gateway.send_replies()
             self.assertEqual(calls.count("sendMessage"), 2)
             row = self.db.team_requests.find_one({"_id": run}) or {}
             self.assertEqual(document(row["planning"])["attempts"], 0)

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import secrets
+from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
@@ -16,12 +17,109 @@ from core.attachments import attachment_bytes
 from core.documents import Document, document, string_field
 from core.emergency import action_window
 from core.identifiers import Name
-from core.team_policy import Management, PolicyModel, digest
+from core.team_policy import Management, PolicyModel, digest, safe_name
 from workflows.plans import RequestContext
 
 # Leave room in MongoDB's single-document limit for the snapshot and decision.
 MEDIA_BYTES = 8 * 1024 * 1024
 ACTION_BYTES = 1024 * 1024
+_PRIVATE_FIELDS = {"media_bytes": 0, "nonce": 0, "active": 0}
+ApprovalView = Literal["full", "summary", "count"]
+# Checking the stored request binding also applies to count-only reads.
+_BINDING_FIELDS = {
+    "reference": 1,
+    "expires_at": 1,
+    "request_id": 1,
+    "run_id": 1,
+    "binding_hash": 1,
+}
+_ACTION_PROJECTIONS: dict[ApprovalView, dict[str, int]] = {
+    "full": _PRIVATE_FIELDS,
+    "summary": {
+        **_BINDING_FIELDS,
+        "status": 1,
+        "action_hash": 1,
+        "snapshot.operation": 1,
+        "snapshot.account_id": 1,
+    },
+    "count": _BINDING_FIELDS,
+}
+
+
+def approval_clock(db: Database[Document]) -> datetime:
+    return TypeAdapter(datetime).validate_python(
+        document(db.command("hello"))["localTime"], strict=True
+    )
+
+
+def approval_position(cursor: str) -> tuple[str, str, datetime | None]:
+    """Decode the last (category, deadline, reference) without rereading a resolved row."""
+    reference, separator, stamp = cursor.partition("@")
+    kind, _, key = reference.partition(":")
+    _ = safe_name(key)
+    if kind == "site" and not separator:
+        return kind, reference, None
+    if kind in ("task", "platform") and len(stamp) == 23:
+        expiry = datetime.fromisoformat(stamp)
+        if expiry.isoformat(timespec="milliseconds") == stamp:
+            return kind, reference, expiry
+    raise ValueError("Invalid approval cursor")
+
+
+def waiting_actions(
+    db: Database[Document],
+    ctx: RequestContext,
+    kind: str,
+    now: datetime,
+    reference: str,
+    expiry: datetime | None,
+    view: ApprovalView,
+) -> Generator[tuple[Document, str], None, None]:
+    query: Document = {
+        "principal_id": ctx.principal_id,
+        "project_id": ctx.project_id,
+        "status": "WAITING_APPROVAL",
+        "expires_at": {"$gt": now},
+    }
+    if expiry is not None:
+        query["$or"] = [
+            {"expires_at": {"$gt": expiry}},
+            {"expires_at": expiry, "reference": {"$gt": reference}},
+        ]
+    rows = db.platform_actions if kind == "platform" else db.approvals
+    with (
+        rows.find(query, _ACTION_PROJECTIONS[view])
+        .sort([("expires_at", 1), ("reference", 1)])
+        .batch_size(16) as cursor
+    ):
+        for row in cursor:
+            ref = string_field(row, "reference")
+            key = row.pop("_id")
+            binding_hash = row.pop("binding_hash", None)
+            request = ctx.model_copy(
+                update={"request_id": safe_name(string_field(row, "request_id"))}
+            )
+            # Match the same request and workspace as Approval.show(), using this single read.
+            if (
+                ref != f"{kind}:{key}"
+                or request.run_id != row["run_id"]
+                or binding_hash != digest(request.model_dump(mode="json"))
+            ):
+                continue
+            deadline = row["expires_at"]
+            if not isinstance(deadline, datetime):
+                continue
+            if view != "full":
+                del row["request_id"], row["run_id"]
+            stamp = deadline.replace(tzinfo=None).isoformat(timespec="milliseconds")
+            yield approval_view(row), f"{ref}@{stamp}"
+
+
+def approval_view(row: Document) -> Document:
+    return {
+        k: v.replace(tzinfo=timezone.utc).isoformat() if isinstance(v, datetime) else v
+        for k, v in row.items()
+    }
 
 
 class PublishDraft(PolicyModel):
@@ -154,9 +252,7 @@ class Approval:
             )
             self._expire(lineage)
         # Evaluate both the deadline and subsequent transitions on the database clock.
-        now = TypeAdapter(datetime).validate_python(
-            document(self.db.command("hello"))["localTime"], strict=True
-        )
+        now = approval_clock(self.db)
         row: Document = {
             **self.scope,
             **self.policy,
@@ -189,16 +285,11 @@ class Approval:
         self._expire(self.scope)
         row = self.rows.find_one(
             self.scope,
-            {"media_bytes": 0, "nonce": 0, "binding_hash": 0, "_id": 0, "active": 0},
+            {**_PRIVATE_FIELDS, "binding_hash": 0, "_id": 0},
         )
         if row is None:
             raise ValueError("Approval unavailable for this request")
-        return {
-            k: v.replace(tzinfo=timezone.utc).isoformat()
-            if isinstance(v, datetime)
-            else v
-            for k, v in row.items()
-        }
+        return approval_view(row)
 
     def attachment(self, index: int) -> Document:
         if not self.platform or index < 0:

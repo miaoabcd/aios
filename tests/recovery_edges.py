@@ -6,10 +6,17 @@ import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from typing import ClassVar
 from unittest.mock import patch
 
 from core.documents import document, load_document
-from core.emergency import mark_stopped, private_state_dir, resume, stop_jobs
+from core.emergency import (
+    check_restore_files,
+    mark_stopped,
+    private_state_dir,
+    resume,
+    stop_jobs,
+)
 from core.locks import ResourceBusy, locked
 from tests.control_runtime import ManagementFixture
 from tests.management_acceptance import RestoreTarget, uri
@@ -136,6 +143,8 @@ class RecoveryEdgeTests(ManagementFixture):
             archive / "data/projects", archive / "data/additional_alias"
         )
         record = load_document((archive / "manifest.json").read_bytes())
+        record["format"] = 2
+        del record["modes"]
         document(record["sources"])["additional_alias"] = str(source)
         record["sha256"] = manifest(archive / "data")
         _ = (archive / "manifest.json").write_text(json.dumps(record))
@@ -150,6 +159,191 @@ class RecoveryEdgeTests(ManagementFixture):
         _ = (files / "projects").rename(source)
         activate_restore(target.db)
         self.assertEqual((source / "sample").read_text(), "verified report")
+
+    def test_restore_checks_file_and_directory_modes_before_import_and_activation(self):
+        mark_stopped()
+        source = self.root / "scripts"
+        source.mkdir(mode=0o700)
+        source.chmod(0o750)
+        script = source / "launch"
+        _ = script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        (source / "entry").symlink_to("launch")
+        archive = self.root / "snapshot"
+        backup(uri(self), archive, {"projects": source})
+        manifest_file = archive / "manifest.json"
+        record = load_document(manifest_file.read_bytes())
+        self.assertEqual(record["format"], 3)
+        modes = document(record["modes"])
+        self.assertEqual(modes["projects"], "0750")
+        self.assertEqual(modes["projects/launch"], "0755")
+        self.assertNotIn("projects/entry", modes)
+        RestoreTarget.setUpClass()
+        self.addCleanup(RestoreTarget.doClassCleanups)
+        target = RestoreTarget()
+        files = self.root / "staged"
+        snapshot_script = archive / "data/projects/launch"
+        snapshot_script.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "projects/launch: expected 0755, got 0644"):
+            restore(uri(target), archive, files)
+        self.assertFalse(target.db.list_collection_names())
+        self.assertFalse((private_state_dir() / "RESTORING").exists())
+        snapshot_script.chmod(0o755)
+        restore(uri(target), archive, files)
+        _ = source.rename(self.root / "original")
+        _ = (files / "projects").rename(source)
+        source.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "projects: expected 0750, got 0600"):
+            activate_restore(target.db)
+        source.chmod(0o750)
+        script.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "projects/launch: expected 0755, got 0644"):
+            activate_restore(target.db)
+        with self.assertRaises(ValueError):
+            resume(target.db)
+        script.chmod(0o755)
+        activate_restore(target.db)
+        resume(target.db)
+
+    def test_interrupted_restore_preserves_earlier_targets_and_retries_through_cli(self):
+        class RetryTarget(RestoreTarget):
+            database_name: ClassVar[str] = "aios_retry"
+
+        mark_stopped()
+        source = self.root / "original-report"
+        _ = source.write_text("completed")
+        archive = self.root / "snapshot"
+        backup(uri(self), archive, {"additional_report": source})
+        for fixture in (RestoreTarget, RetryTarget):
+            fixture.setUpClass()
+            self.addCleanup(fixture.doClassCleanups)
+        failed = RestoreTarget()
+        retry = RetryTarget()
+        marker = private_state_dir() / "RESTORING"
+        held_files = self.root / "failed-files"
+        fresh_files = self.root / "retry-files"
+
+        def interrupt(*_args: object) -> None:
+            self.assertEqual(load_document(marker.read_bytes())["phase"], "importing")
+            _ = failed.db.evidence.insert_one({"_id": "partial"})
+            raise OSError("interrupted import")
+
+        with (
+            patch("tools.operations._database_tool", side_effect=interrupt),
+            self.assertRaisesRegex(OSError, "interrupted import"),
+        ):
+            restore(uri(failed), archive, held_files)
+        original = marker.read_bytes()
+        with self.assertRaisesRegex(ValueError, "during importing"):
+            activate_restore(failed.db)
+        with self.assertRaisesRegex(ValueError, "fresh database"):
+            restore(uri(failed), archive, fresh_files, retry_interrupted=True)
+        with self.assertRaisesRegex(ValueError, "use --retry-interrupted"):
+            restore(uri(retry), archive, fresh_files)
+        with self.assertRaisesRegex(ValueError, "outside each held"):
+            restore(uri(retry), archive, held_files / "nested" / "retry", retry_interrupted=True)
+        self.assertFalse(held_files.exists())
+        held_files.mkdir(mode=0o700)
+        _ = (held_files / "evidence").write_text("retained")
+        second_archive = self.root / "another-snapshot"
+        _ = shutil.copytree(archive, second_archive)
+        with self.assertRaisesRegex(ValueError, "same verified backup"):
+            restore(uri(retry), second_archive, fresh_files, retry_interrupted=True)
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertFalse(retry.db.list_collection_names())
+        with (
+            patch.object(sys, "argv", ["operations", "restore", str(archive), str(fresh_files), "--retry-interrupted"]),
+            patch.dict(os.environ, {"AIOS_MONGO_URI": uri(retry)}),
+        ):
+            operations_main()
+        self.assertEqual(load_document(marker.read_bytes())["phase"], "ready")
+        held = list(private_state_dir().glob("restore-held-*.json"))
+        self.assertEqual([p.read_bytes() for p in held], [original])
+        _ = source.rename(self.root / "before")
+        _ = (fresh_files / "additional_report").rename(source)
+        activate_restore(retry.db)
+        resume(retry.db)
+        with self.assertRaises(ValueError):
+            check_restore_files(failed.db)
+        self.assertEqual((held_files / "evidence").read_text(), "retained")
+        self.assertIsNotNone(failed.db.evidence.find_one({"_id": "partial"}))
+        self.assertEqual((archive / "data/additional_report").read_text(), "completed")
+
+    def test_ready_restore_can_be_restaged_after_files_become_unavailable(self):
+        class FreshTarget(RestoreTarget):
+            database_name: ClassVar[str] = "aios_restage"
+
+        mark_stopped()
+        source = self.root / "original"
+        _ = source.write_text("verified")
+        archive = self.root / "backup"
+        backup(uri(self), archive, {"additional_report": source})
+        for fixture in (RestoreTarget, FreshTarget):
+            fixture.setUpClass()
+            self.addCleanup(fixture.doClassCleanups)
+        previous, fresh = RestoreTarget(), FreshTarget()
+        files = self.root / "files"
+        restore(uri(previous), archive, files)
+        _ = files.rename(self.root / "unavailable")
+        marker = private_state_dir() / "RESTORING"
+        ready = marker.read_bytes()
+        with self.assertRaisesRegex(ValueError, "staged copy"):
+            activate_restore(previous.db)
+        new_files = self.root / "new-files"
+        with self.assertRaisesRegex(ValueError, "awaits activate-restore"):
+            restore(uri(fresh), archive, new_files)
+        with self.assertRaisesRegex(ValueError, "outside each held"):
+            restore(uri(fresh), archive, files, retry_interrupted=True)
+        legacy = load_document(ready)
+        del legacy["destination"]
+        _ = marker.write_text(json.dumps(legacy))
+        with self.assertRaisesRegex(ValueError, "fresh private AIOS_STATE_DIR"):
+            restore(uri(fresh), archive, new_files, retry_interrupted=True)
+        self.assertFalse(fresh.db.list_collection_names())
+        _ = marker.write_bytes(ready)
+        with (
+            patch.object(sys, "argv", ["operations", "restore", str(archive), str(new_files), "--retry-interrupted"]),
+            patch.dict(os.environ, {"AIOS_MONGO_URI": uri(fresh)}),
+        ):
+            operations_main()
+        self.assertEqual([p.read_bytes() for p in marker.parent.glob("restore-held-*.json")], [ready])
+        _ = (new_files / "additional_report").replace(source)
+        activate_restore(fresh.db)
+        resume(fresh.db)
+        with self.assertRaises(ValueError):
+            check_restore_files(previous.db)
+        self.assertEqual((self.root / "unavailable/additional_report").read_text(), "verified")
+        self.assertEqual(source.read_text(), "verified")
+
+    def test_legacy_empty_ticket_stays_held_during_a_separate_cli_restore(self):
+        mark_stopped()
+        archive = self.root / "snapshot"
+        backup(uri(self), archive, {})
+        RestoreTarget.setUpClass()
+        self.addCleanup(RestoreTarget.doClassCleanups)
+        target = RestoreTarget()
+        marker = private_state_dir() / "RESTORING"
+        marker.touch(mode=0o600)
+        files = self.root / "retry-files"
+        with self.assertRaisesRegex(ValueError, "fresh private AIOS_STATE_DIR"):
+            restore(uri(target), archive, files, retry_interrupted=True)
+        self.assertFalse(target.db.list_collection_names())
+        with patch.dict(
+            os.environ,
+            {"AIOS_MONGO_URI": uri(target), "AIOS_STATE_DIR": str(self.root / "fresh-state")},
+        ):
+            for args in (["stop"], ["restore", str(archive), str(files)]):
+                with patch.object(sys, "argv", ["operations", *args]):
+                    operations_main()
+            # The previous release's complete activation tickets lacked the phase field.
+            ready = private_state_dir() / "RESTORING"
+            previous_ticket = load_document(ready.read_bytes())
+            del previous_ticket["phase"]
+            _ = ready.write_text(json.dumps(previous_ticket))
+            activate_restore(target.db)
+            resume(target.db)
+        self.assertEqual(marker.read_bytes(), b"")
+        self.assertTrue((marker.parent / "STOPPED").exists())
 
     def test_restore_distinguishes_unused_drive_bindings_and_delivery_evidence(self):
         for name, outcome, attempted in (

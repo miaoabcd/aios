@@ -7,7 +7,8 @@ import os
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import closing
 from heapq import nlargest
 from itertools import islice
 from pathlib import Path
@@ -18,7 +19,13 @@ from pymongo.database import Database
 
 from core.accounts import Accounts
 from core.agent_registry import Registry
-from core.approvals import Approval
+from core.approvals import (
+    Approval,
+    ApprovalView,
+    approval_clock,
+    approval_position,
+    waiting_actions,
+)
 from core.browser_access import SiteApproval
 from core.controller_config import Config, ProjectTools, managed_projects_root
 from core.documents import Document, document, is_document, string_field
@@ -45,6 +52,16 @@ from workflows.plans import ProjectBinding, RequestContext
 from workflows.publishing import Publishing
 
 _PROJECT_TOOLS = TypeAdapter(ProjectTools)
+_SITE_PROJECTIONS: dict[ApprovalView, dict[str, int]] = {
+    "full": {"queue.site": 1},
+    "count": {"queue.site.reference": 1},
+    "summary": {
+        "queue.site." + field: 1 for field in (
+            "reference", "status", "action_hash", "capacity_full",
+            "snapshot.origin", "snapshot.project", "snapshot.principal",
+        )
+    },
+}
 _STAGE_EVIDENCE = ("role", "worker_id", "engine", "model", "verdict")
 _TASK_HISTORY = 250
 
@@ -138,6 +155,11 @@ def _new_project_directory(
     raise ValueError("The project directory names are already in use")
 
 
+def membership_access(principal: str, project: str, *, shared: bool = False, wait: bool = True):
+    """Coordinate a membership, or the principal's complete project list (empty project)."""
+    return locked(private_state_dir() / f"membership-{digest([principal, project])}.lock", shared=shared, wait=wait)
+
+
 def _withdraw_work(
     db: Database[Document], principal: str, project: str, access: Access, *, wait: bool = True
 ) -> None:
@@ -188,8 +210,15 @@ def _withdraw_work(
         {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}},
     )
     _ = db.bot_commands.update_many(
-        {"bot_id": access.bot_id, "principal": principal, "project": project, "command": "/skill_install",
-         "$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]}}, {"send_after": {"$exists": True}}]},
+        {"bot_id": access.bot_id, "principal": principal,
+         "$and": [
+             {"$or": [{"reply_project": project},
+                      {"reply_project": {"$exists": False}, "project": project,
+                       "command": {"$nin": ["/help", "/start", "/skills", "/projects", "/use"]}},
+                      {"command": "/use", "target": project}]},
+             {"$or": [{"status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+                      {"send_after": {"$exists": True}}]},
+         ]},
         {"$set": {"status": "WITHDRAWN"}, "$unset": {"send_after": ""}},
     )
 
@@ -200,7 +229,7 @@ def finish_withdrawal(db: Database[Document], access: Access) -> None:
     for row in db.project_assignments.find(pending):
         key = string_field(row, "_id")
         try:
-            with locked(private_state_dir() / f"membership-{key}.lock", wait=False):
+            with membership_access(string_field(row, "principal"), string_field(row, "name"), wait=False):
                 if db.project_assignments.find_one({**pending, "_id": key}, {"_id": 1}):
                     _withdraw_work(db, string_field(row, "principal"), string_field(row, "name"), access, wait=False)
                     _ = db.project_assignments.update_one({**pending, "_id": key}, {"$set": {"work_closed": True}})
@@ -356,7 +385,7 @@ class Control:
         key = digest([principal, name])
         # Serialize grant changes for this membership throughout withdrawal. Other
         # projects need the global lock only for the authorization change itself.
-        with locked(private_state_dir() / f"membership-{key}.lock", wait=wait):
+        with membership_access(principal, name, wait=wait):
             unfinished = (
                 self.db.project_assignments.find_one(
                     {"_id": key, "assigned": False, "work_closed": {"$ne": True}}, {"owner": 1}
@@ -369,7 +398,9 @@ class Control:
                     if unfinished["owner"] != (source["principal_id"] if source else None):
                         raise ValueError("This user has a different project with the same name")
                 _withdraw_work(self.db, principal, name, access, wait=wait)
-            with action_window(), locked(private_state_dir() / "create-project.lock"):
+            # A list reply includes every currently visible project. Changes in
+            # different projects can still proceed concurrently while no list is sent.
+            with membership_access(principal, "", shared=True, wait=wait), action_window(), locked(private_state_dir() / "create-project.lock"):
                 source = self._project_source(name)
                 owner = source["principal_id"] if source else None
                 previous = self.db.project_assignments.find_one({"_id": key})
@@ -1099,35 +1130,74 @@ class Control:
             ref,
         )
 
-    def pending(self, project: str) -> list[Document]:
-        items: list[Document] = []
+    def pending_page(
+        self,
+        project: str,
+        *,
+        after: str | None = None,
+        limit: int = 100,
+        summary: bool = False,
+    ) -> tuple[list[Document], str | None]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Approval page size must be between 1 and 100")
+        with closing(
+            self.pending_entries(project, after, "summary" if summary else "full")
+        ) as entries:
+            page = list(islice(entries, limit + 1))
+        next_cursor = page[limit - 1][1] if len(page) > limit else None
+        return [item for item, _ in page[:limit]], next_cursor
+
+    def pending_count(self, project: str) -> Document:
+        with closing(self.pending_entries(project, None, "count")) as entries:
+            count = sum(1 for _ in islice(entries, 101))
+        return {"count": min(count, 100), "has_more": count > 100}
+
+    def pending_entries(
+        self,
+        project: str,
+        after: str | None,
+        view: ApprovalView = "full",
+    ) -> Generator[tuple[Document, str], None, None]:
         ctx = self.context(project)
-        scope = {"principal_id": ctx.principal_id, "project_id": ctx.project_id}
-        for rows in (self.db.approvals, self.db.platform_actions):
-            for row in rows.find(
-                {**scope, "status": "WAITING_APPROVAL"},
-                {"reference": 1, "request_id": 1},
-            ).limit(100):
-                request = ctx.model_copy(
-                    update={"request_id": safe_name(string_field(row, "request_id"))}
+        ctx.validate_paths()
+        first, reference, expiry = (
+            approval_position(after) if after is not None else ("task", "", None)
+        )
+        now = approval_clock(self.db)
+        kinds = ("task", "platform", "site")
+        for kind in kinds[kinds.index(first) :]:
+            if kind == "site":
+                if self.actor.service:
+                    break
+                query: Document = {
+                    **self._site_approval_scope(project),
+                    "queue.state": "waiting_site",
+                    "queue.site.status": "WAITING_APPROVAL",
+                    "decision": {"$exists": False},
+                }
+                if first == kind and after is not None:
+                    query["queue.site.reference"] = {"$gt": reference}
+                with (
+                    self.db.workflow_runs.find(query, _SITE_PROJECTIONS[view])
+                    .sort("queue.site.reference", 1)
+                    .batch_size(16) as rows
+                ):
+                    for row in rows:
+                        site = SiteApproval(self.db, row, self.actor.principal).show()
+                        yield site, string_field(site, "reference")
+            else:
+                yield from waiting_actions(
+                    self.db,
+                    ctx,
+                    kind,
+                    now,
+                    reference,
+                    expiry if first == kind else None,
+                    view,
                 )
-                detail = Approval(
-                    self.db, request, self.policy, string_field(row, "reference")
-                ).show()
-                if detail["status"] == "WAITING_APPROVAL":
-                    items.append(detail)
-        if self.actor.service:
-            return items
-        for site in self.db.workflow_runs.find(
-            {
-                **self._site_approval_scope(project),
-                "queue.state": "waiting_site",
-                "queue.site.status": "WAITING_APPROVAL",
-            },
-            {"queue.site": 1},
-        ).limit(100):
-            items.append(SiteApproval(self.db, site, self.actor.principal).show())
-        return items
+
+    def pending(self, project: str) -> list[Document]:
+        return self.pending_page(project)[0]
 
     def publishing(self, project: str, request: str = "control") -> Publishing:
         return Publishing(

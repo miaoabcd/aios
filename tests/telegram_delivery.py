@@ -2,20 +2,25 @@
 
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from typing import cast
 from unittest.mock import patch
 
 import httpx
+from bson import BSON
 
 from core.control import Access, Identity
-from core.documents import Document, string_field
+from core.documents import Document, document, load_document, string_field
 from core.emergency import stopped
+from core.locks import ResourceBusy
 from core.project_skills import Package
+from core.team_policy import TeamRequest, digest
 from tests.control_runtime import ManagementFixture
 from tests.dispatch_runtime import message
 from tests.project_skills import GUIDE
+from tests.team_runtime import CollaborationFixture
 from tools.telegram_bot import Bot, BotRateLimited, Gateway
 from workflows.collaboration import Collaboration
 from workflows.verification import RecoveryError
@@ -129,10 +134,214 @@ class TelegramDeliveryTests(ManagementFixture):
             return {"message_id": 9}
         with patch("core.control.Control.task", side_effect=RecoveryError("Missing proof")), patch.object(gateway.bot, "call", side_effect=call):
             gateway.poll()
+            gateway.refresh()
         self.assertIn(run, replies[0])
         self.assertIn("未通过核验", replies[0])
         self.assertIn("/help", replies[1])
         self.assertEqual((self.db.bot_offsets.find_one({"_id": "815"}) or {})["next"], 3)
+
+    def test_withdrawal_after_command_read_suppresses_first_and_replayed_reply(self):
+        member = Identity(principal="ordinary", projects=frozenset({"p"}))
+        gateway = self.gateway(821, member)
+        admin = self.control()
+        update = message(711, 1, "/resource")
+
+        _ = admin.assign("p", member.principal, True, gateway.access)
+
+        def read_then_revoke(*_args: object) -> str:
+            _ = admin.assign("p", member.principal, False, gateway.access)
+            _ = admin.assign("p", member.principal, True, gateway.access)
+            return "private project response"
+
+        with patch.object(gateway, "command", side_effect=read_then_revoke) as read, patch.object(gateway.bot, "call") as send:
+            gateway.message(update)
+            gateway.message(update)
+            gateway.refresh()
+            read.assert_called_once()
+            send.assert_not_called()
+        self.assertEqual((self.db.bot_commands.find_one({"_id": "821/711/1"}) or {})["status"], "WITHDRAWN")
+
+    def test_slow_sends_hold_only_the_recipients_project_membership(self):
+        admin = self.control()
+        member = Identity(principal="ordinary", projects=frozenset({"p"}))
+        other = "second-project"
+        _ = admin.create(other)
+        for background in (False, True):
+            with self.subTest(background=background):
+                gateway = self.gateway(822 + int(background), member)
+                _ = admin.assign("p", member.principal, True, gateway.access)
+                _ = admin.assign(other, member.principal, True, gateway.access)
+                started, release = Event(), Event()
+
+                def send(_method: str, _fields: Document, entered: Event = started, resume: Event = release) -> Document:
+                    entered.set()
+                    self.assertTrue(resume.wait(5))
+                    return {"message_id": 17}
+
+                with (
+                    patch.object(gateway.bot, "call", side_effect=send),
+                    patch.object(Collaboration, "result", return_value={"status": "completed"}),
+                    ThreadPoolExecutor(max_workers=2) as pool,
+                ):
+                    if background:
+                        _ = self.job(gateway)
+                        work = pool.submit(gateway.refresh)
+                    else:
+                        with patch.object(gateway, "replay"):
+                            gateway.message(message(711, 2, "/resource"))
+                        work = pool.submit(gateway.refresh)
+                    try:
+                        self.assertTrue(started.wait(5))
+                        with self.assertRaises(ResourceBusy):
+                            _ = admin.assign("p", member.principal, False, gateway.access, wait=False)
+                        other_change = pool.submit(admin.assign, other, member.principal, False, gateway.access, wait=False)
+                        self.assertIs(other_change.result(timeout=2)["assigned"], False)
+                    finally:
+                        release.set()
+                    work.result(timeout=5)
+                _ = admin.assign("p", member.principal, False, gateway.access, wait=False)
+
+    def test_background_reply_rechecks_chat_identity_after_read(self):
+        gateway = self.gateway(824)
+        req = self.job(gateway)
+
+        def remap() -> Document:
+            gateway.access.telegram["711"] = Identity(principal="replacement", projects=frozenset({"p"}))
+            return {"status": "completed"}
+
+        with patch.object(Collaboration, "result", side_effect=remap), patch.object(gateway.bot, "call") as send:
+            gateway.refresh()
+            send.assert_not_called()
+        self.assertEqual((self.db.bot_jobs.find_one({"_id": req}) or {})["delivery_status"], "MEMBERSHIP_REVOKED")
+
+    def test_project_list_is_refreshed_before_delivery_and_protects_only_its_recipient(self):
+        admin = self.control()
+        member = Identity(principal="list-member")
+        other = Identity(principal="list-other")
+        gateway = self.gateway(827, member)
+        gateway.access.telegram["713"] = other
+        _ = admin.assign("p", member.principal, True, gateway.access)
+        _ = admin.assign("p", other.principal, True, gateway.access)
+        with patch.object(gateway, "replay"):
+            gateway.message(message(711, 1, "/projects"))
+        _ = admin.assign("p", member.principal, False, gateway.access)
+
+        def send(_method: str, fields: Document) -> Document:
+            self.assertIn("暂无已分配项目", string_field(fields, "text"))
+            with self.assertRaises(ResourceBusy):
+                _ = admin.assign("p", member.principal, True, gateway.access, wait=False)
+            _ = admin.assign("p", other.principal, False, gateway.access, wait=False)
+            return {"message_id": 12}
+
+        with patch.object(gateway.bot, "call", side_effect=send) as transport:
+            gateway.refresh()
+            transport.assert_called_once()
+
+    def test_large_manual_result_retries_from_verified_reference_after_restart(self):
+        gateway = self.gateway(825)
+        source = "825/711/7"
+        run = "local-" + "a" * 64
+        report = {"review": "证" * (6 * 1024 * 1024), "status": "review_received"}
+        update = message(711, 7, "/result " + run)
+        with patch("core.control.Control.task", return_value=report) as read, patch.object(gateway.bot, "call", side_effect=BotRateLimited(15)):
+            gateway.message(update)
+            gateway.message(update)
+            read.assert_called_once()
+        row = self.db.bot_commands.find_one({"_id": source}) or {}
+        self.assertLess(len(BSON.encode(row)), 4096)
+        self.assertEqual(document(row["result_ref"])["run"], run)
+        self.assertEqual(document(document(row["reply"])["document"]), {"filename": "details.json"})
+        _ = self.db.bot_commands.update_one({"_id": source}, {"$set": {"send_after": 0}})
+        _ = self.db.bot_deliveries.update_one({"_id": gateway.delivery_id(source)}, {"$set": {"retry_at": 0}})
+        restarted = self.gateway(825)
+        with patch("core.control.Control.task", return_value=report) as reread, patch.object(restarted.bot, "call", return_value={"message_id": 14}) as send:
+            restarted.refresh()
+            restarted.refresh()
+            restarted.message(update)
+            reread.assert_called_once_with("p", run, "result", telegram_chat=711)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], "sendDocument")
+            data = document(cast(Document, send.call_args.args[1])["document"])
+            self.assertEqual(load_document(string_field(data, "content")), report)
+            self.assertEqual(digest(report), document(row["result_ref"])["evidence_sha256"])
+
+    def test_project_assignment_executes_and_confirms_the_same_target_across_whitespace(self):
+        member = Identity(principal="assignment-member")
+        gateway = self.gateway(829, member)
+        selected = "other-selected-project"
+        _ = self.control().create(selected)
+        _ = self.db.bot_preferences.update_one({"_id": "829/712"}, {"$set": {"project": selected}}, upsert=True)
+        with patch.object(gateway.bot, "call", return_value={"message_id": 31}) as send:
+            for index, separator in enumerate((" ", "\n", "　", "\t")):
+                for offset, cmd in enumerate(("/assign", "/unassign")):
+                    with self.subTest(separator=separator, cmd=cmd):
+                        number = 1 + index * 2 + offset
+                        gateway.message(message(712, number, cmd + " p" + separator + "711"))
+                        assigned = cmd == "/assign"
+                        grant = self.db.project_assignments.find_one({"name": "p", "principal": member.principal}) or {}
+                        self.assertIs(grant["assigned"], assigned)
+                        self.assertEqual(send.call_count, number)
+                        payload = cast(Document, send.call_args.args[1])
+                        self.assertIn("分配给" if assigned else "已收回", string_field(payload, "text"))
+                        self.assertEqual(document(payload["reply_parameters"])["message_id"], number)
+                        row = self.db.bot_commands.find_one({"_id": f"829/712/{number}"}) or {}
+                        self.assertEqual((row["project"], row["reply_project"]), (selected, "p"))
+            gateway.message(message(712, 9, "/assign unknown 711 extra"))
+            self.assertIn("用法", string_field(cast(Document, send.call_args.args[1]), "text"))
+
+    def test_pending_legacy_membership_replies_never_repeat_the_change(self):
+        member = Identity(principal="legacy-member")
+        gateway = self.gateway(831, member)
+        with patch.object(gateway, "replay"):
+            gateway.message(message(712, 1, "/assign p\n711"))
+            gateway.message(message(712, 2, "/unassign p　711"))
+        _ = self.db.bot_commands.update_one({"_id": "831/712/1"}, {"$set": {"reply_project": "p\n711"},
+                                                                  "$unset": {"workspace_key": ""}})
+        _ = self.db.bot_commands.update_one({"_id": "831/712/2"}, {"$unset": {"reply_project": "", "workspace_key": ""}})
+        with patch("core.control.Control.assign", side_effect=AssertionError("executed twice")), patch.object(gateway.bot, "call", return_value={"message_id": 19}) as send:
+            gateway.refresh()
+            gateway.refresh()
+        replies = {document(cast(Document, c.args[1])["reply_parameters"])["message_id"]: string_field(cast(Document, c.args[1]), "text")
+                   for c in send.call_args_list}
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("分配给", replies[1])
+        self.assertIn("/members <项目>", replies[2])
+        self.assertIs((self.db.project_assignments.find_one({"principal": member.principal, "name": "p"}) or {})["assigned"], False)
+
+    def test_short_result_retries_the_prepared_text_receipt(self):
+        gateway = self.gateway(832)
+        source = "832/711/1"
+        report = {"status": "completed", "google_drive": {"state": "pending"}}
+        with patch("core.control.Control.task", return_value=report), patch.object(gateway.bot, "call", side_effect=BotRateLimited(15)):
+            gateway.message(message(711, 1, "/result local-short"))
+        row = self.db.bot_commands.find_one({"_id": source}) or {}
+        self.assertNotIn("result_ref", row)
+        _ = self.db.bot_commands.update_one({"_id": source}, {"$set": {"send_after": 0}})
+        _ = self.db.bot_deliveries.update_one({"_id": gateway.delivery_id(source)}, {"$set": {"retry_at": 0}})
+        with patch("core.control.Control.task", side_effect=AssertionError("read again")), patch.object(gateway.bot, "call", return_value={"message_id": 22}) as send:
+            gateway.refresh()
+            gateway.refresh()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], "sendMessage")
+        self.assertEqual(load_document(string_field(cast(Document, send.call_args.args[1]), "text")), report)
+
+    def test_changed_result_is_withheld_and_legacy_inline_receipt_still_delivers_once(self):
+        gateway = self.gateway(826)
+        run = "local-" + "a" * 64
+        with patch("core.control.Control.task", return_value={"report": "a" * 5000}), patch.object(gateway, "replay"):
+            gateway.message(message(711, 2, "/result " + run))
+        old: Document = {"_id": "826/711/3", "bot_id": 826, "chat": 711, "number": 3, "project": "p", "command": "/result",
+                         "target": "", "status": "PREPARED", "send_after": 0,
+                         "reply": {"chat_id": 711, "method": "sendDocument", "reply_parameters": {"message_id": 3},
+                                   "document": {"filename": "details.json", "content": "legacy"}}}
+        _ = self.db.bot_commands.insert_one(old)
+        with patch("core.control.Control.task", return_value={"report": "b" * 5000}), patch.object(gateway.bot, "call", return_value={"message_id": 17}) as send:
+            gateway.refresh()
+            gateway.refresh()
+        calls = {document(cast(Document, c.args[1])["reply_parameters"])["message_id"]: c for c in send.call_args_list}
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("重新发送 /result", string_field(cast(Document, calls[2].args[1]), "text"))
+        self.assertEqual(document(cast(Document, calls[3].args[1])["document"])["content"], "legacy")
 
     def test_background_skill_download_allows_other_chat_to_stop(self):
         gateway = self.gateway(816)
@@ -215,3 +424,55 @@ class TelegramDeliveryTests(ManagementFixture):
                 _ = self.db.bot_deliveries.insert_one({"_id": gateway.delivery_id(req + "/another"), "message_id": 103, "status": "SENT"})
             gateway.recover_notifications()
             self.assertIs((self.db.bot_jobs.find_one({"_id": req}) or {})["done"], later)
+
+
+class TelegramResultWorkflowTests(CollaborationFixture):
+    def test_retry_uses_verified_worker_material_and_the_latest_drive_receipt(self):
+        policy = self.policy()
+        actor = Identity(principal=self.cfg.principal_id, projects=frozenset({"p"}))
+        gateway = Gateway(self.db, self.cfg, policy, Access(tokens={}, telegram={str(chat): actor for chat in (711, 712, 713)}, bot_id=830),
+                          Bot("fixture", "http://127.0.0.1"))
+        with patch.dict(os.environ, {"AIOS_STATE_DIR": str(self.root / "state")}):
+            team = self.setup_team(policy, "telegram-drive-result")
+            _ = team.submit(TeamRequest(objective="Explain the supplied report", mode="single", single_role="researcher"), {})
+            self.assertEqual(self.dispatch(team), "completed")
+            _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"report.summary": "研究记录" * 1000,
+                                                                       "drive_delivery": {"state": "pending"}}})
+            command = "/result " + team.ctx.run_id
+            with patch.object(gateway.bot, "call", side_effect=BotRateLimited(60)) as limited:
+                for chat in (711, 712, 713):
+                    gateway.message(message(chat, 1, command))
+                self.assertEqual(limited.call_count, 3)
+                first = document(cast(Document, limited.call_args.args[1])["document"])
+                previous = string_field(first, "content")
+            # Simulate an already queued receipt created before the evidence-only digest.
+            legacy = {"run": team.ctx.run_id, "sha256": hashlib.sha256(previous.encode()).hexdigest()}
+            _ = self.db.bot_commands.update_one({"_id": "830/712/1"}, {"$set": {"result_ref": legacy}})
+            latest: Document = {"state": "uploaded", "files": [{"name": "report.md", "id": "drive-file"}]}
+            _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"drive_delivery": latest}})
+
+            def due(chat: int) -> None:
+                source = f"830/{chat}/1"
+                _ = self.db.bot_commands.update_one({"_id": source}, {"$set": {"send_after": 0}})
+                _ = self.db.bot_deliveries.update_one({"_id": gateway.delivery_id(source)}, {"$set": {"retry_at": 0}})
+
+            due(711)
+            due(712)
+            with patch.object(gateway.bot, "call", return_value={"message_id": 42}) as send:
+                gateway.refresh()
+                gateway.refresh()
+                self.assertEqual(send.call_count, 2)
+                before = load_document(previous)
+                self.assertEqual(before.pop("google_drive"), {"state": "pending"})
+                for attempt in send.call_args_list:
+                    self.assertEqual(attempt.args[0], "sendDocument")
+                    attachment = document(cast(Document, attempt.args[1])["document"])
+                    report = load_document(string_field(attachment, "content"))
+                    self.assertEqual(report.pop("google_drive"), latest)
+                    self.assertEqual(report, before)
+                _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"report.summary": "changed material"}})
+                due(713)
+                gateway.refresh()
+                self.assertEqual(send.call_count, 3)
+                self.assertEqual(send.call_args.args[0], "sendMessage")
+                self.assertIn("原成果内容已变更", string_field(cast(Document, send.call_args.args[1]), "text"))

@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { message, scoped } from "../lib/api";
-import { here, useNow } from "../lib/hooks";
+import { ApiError, message, scoped, type Api } from "../lib/api";
+import { here, useNow, usePoll } from "../lib/hooks";
 import { bytes, clock, relative, stageLabel, toDate } from "../lib/text";
 import {
   Button,
@@ -22,22 +22,40 @@ import {
 } from "../ui";
 
 type Doc = Record<string, unknown>;
-export type Approval = {
+type ApprovalSummary = {
   reference: string;
   status: string;
   action_hash: string;
   capacity_full?: boolean;
-  request_id?: string;
   expires_at?: string;
   snapshot?: Doc;
 };
-type Feed = {
-  data?: Approval[];
-  error: string;
-  loading: boolean;
-  reload: () => void;
+type Approval = ApprovalSummary & {
+  request_id?: string;
 };
 type Media = { path?: string; size?: number; sha256?: string };
+
+async function approvalPage(
+  api: Api,
+  project: string,
+  after: string,
+  signal: AbortSignal,
+) {
+  let next = "";
+  const path =
+    "/approvals?summary=true" +
+    (after ? "&after=" + encodeURIComponent(after) : "");
+  const items = await api<ApprovalSummary[]>(
+    scoped(path, project),
+    "GET",
+    undefined,
+    signal,
+    (headers) => {
+      next = headers.get("X-Next-Cursor") ?? "";
+    },
+  );
+  return { items, next };
+}
 
 const text = (value: unknown) =>
   typeof value === "string"
@@ -46,7 +64,7 @@ const text = (value: unknown) =>
       ? ""
       : JSON.stringify(value);
 
-function describe(item: Approval): {
+function describe(item: ApprovalSummary): {
   icon: IconName;
   title: string;
   kind: string;
@@ -348,11 +366,48 @@ function ApprovalDetail({
   );
 }
 
-export function Approvals({ feed }: { feed: Feed }) {
-  const { project, principal, route, navigate } = useApp();
+export function Approvals({ refreshCount }: { refreshCount: () => void }) {
+  const { api, project, principal, route, navigate } = useApp();
+  const [cursors, setCursors] = useState<string[]>([]);
+  const after = cursors.at(-1) ?? "";
+  const feed = usePoll(project && project + "/" + after, (signal) =>
+    approvalPage(api, project, after, signal),
+  );
   const now = useNow();
-  const items = feed.data ?? [];
-  const selected = items.find((item) => item.reference === route.id);
+  const items = feed.data?.items ?? [];
+  const listed = feed.error
+    ? undefined
+    : items.find((item) => item.reference === route.id);
+  const lookup = usePoll(
+    route.id && !feed.loading
+      ? JSON.stringify([
+          project,
+          route.id,
+          listed?.action_hash,
+          listed?.capacity_full,
+        ])
+      : "",
+    async (signal) => {
+      try {
+        return await api<Approval>(
+          scoped("/approvals/" + encodeURIComponent(route.id), project),
+          "GET",
+          undefined,
+          signal,
+        );
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) return null;
+        throw e;
+      }
+    },
+    // The list polls the current snapshot fingerprint. A deep link outside this page
+    // needs its own refresh to notice when someone else decides the request.
+    listed ? 0 : 5000,
+  );
+  const selected =
+    !lookup.error && lookup.data?.status === "WAITING_APPROVAL"
+      ? lookup.data
+      : undefined;
   const close = () => navigate({ page: "approvals", id: "" });
   return (
     <Split
@@ -364,6 +419,8 @@ export function Approvals({ feed }: { feed: Feed }) {
             onClose={close}
             onDone={(stayed) => {
               feed.reload();
+              refreshCount();
+              lookup.reload();
               // The reader may have opened something else while the decision was being saved.
               if (stayed) close();
             }}
@@ -373,14 +430,24 @@ export function Approvals({ feed }: { feed: Feed }) {
     >
       <Card>
         <Loaded loading={feed.loading} error={feed.error} reload={feed.reload}>
-          {route.id && !selected && !feed.loading && (
+          {route.id && !selected && !lookup.loading && (
             <div className="p-3">
-              <Notice>这项审批已经处理完毕或已过期。</Notice>
+              <Notice
+                action={
+                  lookup.error && (
+                    <Button small onClick={lookup.reload}>
+                      重试
+                    </Button>
+                  )
+                }
+              >
+                {lookup.error || "这项审批已经处理完毕、已过期或无法访问。"}
+              </Notice>
             </div>
           )}
           {items.length === 0 && !feed.error && (
             <Empty
-              title="没有待审批的动作"
+              title={after ? "本页没有待审批的动作" : "没有待审批的动作"}
               hint="任务需要访问新网站、对外发布或执行受控动作时，会在这里等待你的决定。"
             />
           )}
@@ -421,6 +488,32 @@ export function Approvals({ feed }: { feed: Feed }) {
             );
           })}
         </Loaded>
+        {(after || feed.data?.next) && (
+          <div className="flex items-center justify-between gap-2 p-3">
+            <Button
+              small
+              disabled={!after}
+              onClick={() => {
+                setCursors((pages) => pages.slice(0, -1));
+                close();
+              }}
+            >
+              上一页
+            </Button>
+            <span className="hint">第 {cursors.length + 1} 页</span>
+            <Button
+              small
+              disabled={!feed.data?.next}
+              onClick={() => {
+                const next = feed.data?.next;
+                if (next) setCursors((pages) => [...pages, next]);
+                close();
+              }}
+            >
+              下一页
+            </Button>
+          </div>
+        )}
       </Card>
     </Split>
   );

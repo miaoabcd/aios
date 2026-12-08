@@ -153,7 +153,7 @@ export function Accounts() {
     setBusy(account.account_id + ":" + command);
     setError("");
     try {
-      const result = await api<{ authorization_url?: string }>(
+      const result = await api<{ authorization_url?: string; status?: string }>(
         scoped(
           `/accounts/${encodeURIComponent(account.account_id)}/${command}`,
           project,
@@ -162,6 +162,10 @@ export function Accounts() {
       );
       if (result.authorization_url)
         window.location.assign(result.authorization_url);
+      else if (result.status === "WAITING_HUMAN_LOGIN")
+        toast("请在专用浏览器完成登录，然后点击「完成登录」。");
+      else if (result.status === "VERIFYING_LOGIN")
+        toast("网站仍在核验身份，稍后再点「完成登录」查看结果。");
       else toast(command === "revoke" ? "账号已撤销" : "操作已完成");
       list.reload();
     } catch (e) {

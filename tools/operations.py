@@ -31,7 +31,7 @@ from core.emergency import (
     stopped,
 )
 from core.locks import locked
-from tools.backup_files import inventory
+from tools.backup_files import ModeObserver, inventory
 from workflows.plans import ProjectBinding
 
 ARCHIVE = "database.mongoarchive.gz"
@@ -47,15 +47,54 @@ FILE_GROUPS = {
 }
 
 
-def manifest(root: Path) -> dict[str, str]:
+def manifest(root: Path, *, on_mode: ModeObserver | None = None) -> dict[str, str]:
     result: dict[str, str] = {}
     for path in root.iterdir():
         if path.name == "agentWorks" and path.is_dir() and not path.is_symlink():
             for project in path.iterdir():
-                result.update(inventory(project, "agentWorks/" + project.name))
+                result.update(inventory(project, "agentWorks/" + project.name, on_mode=on_mode))
         else:
-            result.update(inventory(path, path.name))
+            result.update(inventory(path, path.name, on_mode=on_mode))
     return result
+
+
+@contextmanager
+def _check_modes(record: Document, *, include_archive: bool) -> Generator[ModeObserver | None, None, None]:
+    version = record.get("format")
+    if version not in (None, 2, 3):
+        raise ValueError("Unsupported backup format")
+    if version != 3:
+        yield None
+        return
+    expected = document(record.get("modes")).copy()
+    if not include_archive:
+        _ = expected.pop(ARCHIVE, None)
+
+    def check(key: str, mode: str) -> None:
+        archived = expected.pop(key, "missing")
+        if archived != mode:
+            raise ValueError(f"Permission mode mismatch for {key}: expected {archived}, got {mode}")
+
+    yield check
+    if expected:
+        key = next(iter(expected))
+        raise ValueError(f"Permission mode mismatch for {key}: expected {expected[key]}, got missing")
+
+
+def _check_hashes(record: Document, hashes: dict[str, str], *, include_archive: bool) -> None:
+    expected = document(record["sha256"])
+    if not include_archive:
+        expected = {key: value for key, value in expected.items() if key != ARCHIVE}
+    if record.get("format") is None:
+        hashes = {key: value for key, value in hashes.items() if value != "directory"}
+    if hashes != expected:
+        raise ValueError("Backup verification failed: file inventory differs from the backup")
+
+
+def verify_tree(path: Path, record: Document, *, include_archive: bool = True) -> None:
+    with _check_modes(record, include_archive=include_archive) as check:
+        hashes = manifest(path, on_mode=check)
+    _check_hashes(record, hashes, include_archive=include_archive)
 
 
 def _database_tool(uri: str, program: str, args: list[str]) -> None:
@@ -205,24 +244,26 @@ def backup(
             data.mkdir(mode=0o700)
             sources = backup_sources(db, dest, files)
             hashes: dict[str, str] = {}
+            modes: dict[str, str] = {}
             for name, source in sources.items():
                 target = data / name
                 target.parent.mkdir(mode=0o700, exist_ok=True)
-                hashes.update(inventory(source, name, destination=target))
+                hashes.update(inventory(source, name, destination=target, on_mode=modes.__setitem__))
             archive = data / ARCHIVE
             _database_tool(
                 uri,
                 "mongodump",
                 ["--db", db.name, "--archive=" + str(archive), "--gzip"],
             )
-            hashes[ARCHIVE] = file_sha256(archive)
+            hashes.update(inventory(archive, ARCHIVE, on_mode=modes.__setitem__))
             record = {
-                "format": 2,
+                "format": 3,
                 "scheduled": scheduled,
                 "database": db.name,
                 "instance": instance(db),
                 "sources": {name: str(path) for name, path in sources.items()},
                 "sha256": hashes,
+                "modes": modes,
             }
             _ = (stage / "manifest.json").write_text(json.dumps(record, sort_keys=True))
             _ = stage.rename(dest)
@@ -232,7 +273,7 @@ def verify_instance(
     db: Database[Document], record: Document, legacy_source: str | None
 ) -> str:
     target = instance(db)
-    if record.get("format") == 2:
+    if record.get("format") in (2, 3):
         origin = str(UUID(string_field(record, "instance")))
         if origin == target:
             raise ValueError("Source and target share the same standalone storage")
@@ -429,7 +470,7 @@ def staged_paths(
 
 @contextmanager
 def staged_files(
-    source: Path, dest: Path
+    source: Path, dest: Path, *, raw_manifest: bytes | None = None
 ) -> Generator[tuple[Path, bytes, Document], None, None]:
     if (
         not dest.is_absolute()
@@ -438,12 +479,9 @@ def staged_files(
         or dest.is_relative_to(source)
     ):
         raise ValueError("Choose a new absolute files directory outside the backup")
-    raw_manifest = (source / "manifest.json").read_bytes()
+    if raw_manifest is None:
+        raw_manifest = (source / "manifest.json").read_bytes()
     record = load_document(raw_manifest)
-    expected = document(record["sha256"])
-    legacy = record.get("format") is None
-    if not legacy and record.get("format") != 2:
-        raise ValueError("Unsupported backup format")
     data = source / "data"
     if (
         data.resolve() != data
@@ -452,14 +490,7 @@ def staged_files(
     ):
         raise ValueError("Invalid backup directory or archive")
 
-    def verify_tree(path: Path, hashes: Document) -> None:
-        actual = manifest(path)
-        if legacy:
-            actual = {k: v for k, v in actual.items() if v != "directory"}
-        if actual != hashes:
-            raise ValueError("Backup verification failed")
-
-    verify_tree(data, expected)
+    verify_tree(data, record)
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp) / "files"
@@ -475,11 +506,75 @@ def staged_files(
                 _ = shutil.copytree(entry, stage / entry.name, symlinks=True)
             else:
                 _ = shutil.copy2(entry, stage / entry.name)
-        verify_tree(
-            stage,
-            {name: value for name, value in expected.items() if name != ARCHIVE},
-        )
+        verify_tree(stage, record, include_archive=False)
         yield stage, raw_manifest, record
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_phase(marker: Path, ticket: Document, phase: str) -> None:
+    ticket["phase"] = phase
+    with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as pending:
+        path = Path(pending.name)
+        try:
+            _ = pending.write(json.dumps(ticket).encode())
+            pending.flush()
+            os.fsync(pending.fileno())
+            _ = path.replace(marker)
+            _sync_directory(marker.parent)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def _read_restore_ticket(path: Path) -> Document:
+    try:
+        return load_document(path.read_bytes())
+    except ValueError as exc:
+        raise ValueError(
+            "Unreadable restore ticket. Preserve this state and target. Retry with a fresh private AIOS_STATE_DIR, emergency stop, empty database and new files directory"
+        ) from exc
+
+
+def _check_restore_attempt(marker: Path, ticket: Document, retry: bool) -> Path | None:
+    def check_held(held: Document) -> None:
+        if (held["instance"], held["database"]) == (ticket["instance"], ticket["database"]):
+            raise ValueError("Choose a fresh database distinct from each held restore target")
+        old = Path(string_field(held, "destination"))
+        new = Path(string_field(ticket, "destination"))
+        if new.is_relative_to(old) or old.is_relative_to(new):
+            raise ValueError("Choose a new files directory outside each held restore target")
+
+    for earlier in marker.parent.glob("restore-held-*.json"):
+        check_held(_read_restore_ticket(earlier))
+    if not marker.exists():
+        if retry:
+            raise ValueError("No interrupted restore to retry in this state directory")
+        return None
+    prior = _read_restore_ticket(marker)
+    phase = prior.get("phase", "ready")
+    if phase not in ("ready", "importing", "quarantining", "staging_files"):
+        raise ValueError(f"Unrecognized restore phase {phase!r}; preserve this state and target")
+    if not retry:
+        if phase == "ready":
+            raise ValueError(
+                "A staged restore already awaits activate-restore. To re-stage it, use --retry-interrupted with fresh targets"
+            )
+        raise ValueError("Restore interrupted; use --retry-interrupted with fresh targets")
+    if not prior.get("destination"):
+        raise ValueError(
+            "Missing restore destination. Keep this target and use a fresh private AIOS_STATE_DIR, stopped state, empty database and new files directory"
+        )
+    if (prior["manifest"], prior["manifest_sha256"]) != (ticket["manifest"], ticket["manifest_sha256"]):
+        raise ValueError("Interrupted restore requires the same verified backup manifest")
+    check_held(prior)
+    receipt = UUID(string_field(prior, "receipt")).hex
+    return marker.parent / f"restore-held-{receipt}.json"
 
 
 def restore(
@@ -489,53 +584,69 @@ def restore(
     *,
     legacy_source: str | None = None,
     legacy_files: dict[str, Path] | None = None,
+    retry_interrupted: bool = False,
 ) -> None:
     source = source.absolute()
-    if not stopped():
-        raise ValueError("Restore requires stopped state")
     with (
-        staged_files(source, dest) as (stage, raw_manifest, record),
         locked(private_state_dir() / "writers.lock", wait=False),
-        MongoClient[Document](uri, serverSelectionTimeoutMS=5000) as client,
+        MongoClient[Document](uri, w=1, journal=True, serverSelectionTimeoutMS=5000) as client,
     ):
+        if not stopped():
+            raise ValueError("Restore requires stopped state")
+        raw_manifest = (source / "manifest.json").read_bytes()
+        record = load_document(raw_manifest)
         if record.get("format") is None and legacy_files is None:
             raise ValueError("Legacy backup requires its original named source mapping")
         db = client.get_default_database()
         old = string_field(record, "database")
         target_instance = verify_instance(db, record, legacy_source)
         incomplete = private_state_dir() / "RESTORING"
-        _ = incomplete.write_bytes(b"")
         receipt = uuid4().hex
-        _ = db.restore_control.insert_one(
-            {"_id": "activation", "state": "staged", "receipt": receipt}
-        )
-        _database_tool(
-            uri,
-            "mongorestore",
-            [
-                "--archive=" + str(source / "data" / ARCHIVE),
-                "--gzip",
-                "--stopOnError",
-                "--nsInclude=" + old + ".*",
-                "--nsExclude=" + old + ".restore_control",
-                "--nsFrom=" + old + ".*",
-                "--nsTo=" + db.name + ".*",
-            ],
-        )
-        quarantine_restored_work(db)
-        paths = staged_paths(db, stage, record, legacy_files)
-        _ = stage.rename(dest)
         ticket: Document = {
             "receipt": receipt,
             "database": db.name,
             "instance": target_instance,
             "manifest": str(source / "manifest.json"),
             "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
-            "paths": paths,
+            "destination": str(dest),
         }
-        pending = incomplete.with_suffix(".new")
-        _ = pending.write_text(json.dumps(ticket))
-        _ = pending.replace(incomplete)
+        prior = _check_restore_attempt(incomplete, ticket, retry_interrupted)
+        with staged_files(source, dest, raw_manifest=raw_manifest) as (stage, _, _):
+            if db.list_collection_names():
+                raise ValueError("Restore target became nonempty while verifying and copying files")
+            if prior is not None:
+                # Retrying after a crash between linking and replacing is idempotent.
+                try:
+                    os.link(incomplete, prior)
+                except FileExistsError:
+                    if not prior.samefile(incomplete):
+                        raise ValueError("A different held receipt already exists") from None
+                _sync_directory(incomplete.parent)
+            _write_phase(incomplete, ticket, "importing")
+            _ = db.restore_control.insert_one(
+                {"_id": "activation", "state": "staged", "receipt": receipt}
+            )
+            _database_tool(
+                uri,
+                "mongorestore",
+                [
+                    "--archive=" + str(source / "data" / ARCHIVE),
+                    "--gzip",
+                    "--stopOnError",
+                    "--nsInclude=" + old + ".*",
+                    "--nsExclude=" + old + ".restore_control",
+                    "--nsFrom=" + old + ".*",
+                    "--nsTo=" + db.name + ".*",
+                ],
+            )
+            _write_phase(incomplete, ticket, "quarantining")
+            quarantine_restored_work(db)
+            _write_phase(incomplete, ticket, "staging_files")
+            ticket["paths"] = staged_paths(db, stage, record, legacy_files)
+            dest.mkdir(mode=0o700)
+            for entry in stage.iterdir():
+                _ = entry.rename(dest / entry.name)
+            _write_phase(incomplete, ticket, "ready")
 
 
 def activate_restore(db: Database[Document]) -> None:
@@ -544,14 +655,17 @@ def activate_restore(db: Database[Document]) -> None:
         raise ValueError("Restore activation requires stopped state")
     with locked(private_state_dir() / "writers.lock", wait=False):
         marker = private_state_dir() / "RESTORING"
-        ticket = load_document(marker.read_bytes())
+        ticket = _read_restore_ticket(marker)
+        if ticket.get("phase", "ready") != "ready":
+            raise ValueError(
+                f"Restore interrupted during {ticket.get('phase')}. Run restore --retry-interrupted with a new empty database and files directory"
+            )
         if ticket["database"] != db.name or ticket["instance"] != instance(db):
             raise ValueError("Restore activation belongs to another database")
         raw = Path(string_field(ticket, "manifest")).read_bytes()
         if hashlib.sha256(raw).hexdigest() != ticket["manifest_sha256"]:
             raise ValueError("Restore manifest changed")
         record = load_document(raw)
-        expected = {k: v for k, v in document(record["sha256"]).items() if k != ARCHIVE}
         hashes: dict[str, str] = {}
         groups: dict[str, Path] = {}
         staged = document(ticket["paths"])
@@ -562,24 +676,22 @@ def activate_restore(db: Database[Document]) -> None:
             proof = document(item)
             path = Path(string_field(proof, "path"))
             identities.setdefault(path, set()).add((proof["device"], proof["inode"]))
-        for name, item in staged.items():
-            proof = document(item)
-            path = Path(string_field(proof, "path"))
-            if path.resolve() != path or not path.exists():
-                raise ValueError(
-                    f"Place the staged copy at its recorded absolute path: {path}"
-                )
-            info = path.lstat()
-            if (info.st_dev, info.st_ino) not in identities[path]:
-                raise ValueError(
-                    f"Original binding does not identify the staged copy: {path}"
-                )
-            groups[name] = path
-            hashes.update(inventory(path, name))
-        if record.get("format") is None:
-            hashes = {k: v for k, v in hashes.items() if v != "directory"}
-        if hashes != expected:
-            raise ValueError("Activated files differ from the backup")
+        with _check_modes(record, include_archive=False) as check:
+            for name, item in staged.items():
+                proof = document(item)
+                path = Path(string_field(proof, "path"))
+                if path.resolve() != path or not path.exists():
+                    raise ValueError(
+                        f"Place the staged copy at its recorded absolute path: {path}"
+                    )
+                info = path.lstat()
+                if (info.st_dev, info.st_ino) not in identities[path]:
+                    raise ValueError(
+                        f"Original binding does not identify the staged copy: {path}"
+                    )
+                groups[name] = path
+                hashes.update(inventory(path, name, on_mode=check))
+        _check_hashes(record, hashes, include_archive=False)
         for variable, group in (
             ("AIOS_CONTROL_CONFIG", "controller"),
             ("AIOS_TEAM_POLICY", "policy"),
@@ -640,7 +752,7 @@ def prune_scheduled(latest: Path, keep: int) -> int:
         raise ValueError("AIOS_BACKUP_KEEP must be at least one")
     record = load_document((latest / "manifest.json").read_bytes())
     if (
-        record.get("format") != 2
+        record.get("format") not in (2, 3)
         or record.get("scheduled") is not True
         or not verified_snapshot(latest)
     ):
@@ -662,7 +774,7 @@ def prune_scheduled(latest: Path, keep: int) -> int:
         except (OSError, ValueError):
             continue
         if (
-            candidate.get("format") == 2
+            candidate.get("format") in (2, 3)
             and candidate.get("scheduled") is True
             and verified_snapshot(path)
             and all(candidate.get(k) == record[k] for k in ("database", "instance"))
@@ -698,6 +810,10 @@ def main() -> None:
     r = subs.add_parser("restore")
     _ = r.add_argument("backup", type=Path)
     _ = r.add_argument("destination", type=Path)
+    _ = r.add_argument(
+        "--retry-interrupted", action="store_true",
+        help="Retain the previous target and re-stage the same backup into a fresh database and directory after interruption or loss of staged files",
+    )
     _ = r.add_argument(
         "--legacy-source-uri-env",
         help="Name of the environment variable with the live original database URI",
@@ -760,6 +876,7 @@ def main() -> None:
                 cast(Path, args.backup),
                 cast(Path, args.destination),
                 legacy_source=os.environ[source_variable] if source_variable else None,
+                retry_interrupted=cast(bool, args.retry_interrupted),
                 legacy_files={k: Path(string_field(mapping, k)) for k in mapping}
                 if legacy
                 else None,

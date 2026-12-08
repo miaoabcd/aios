@@ -32,7 +32,7 @@ from tools.dispatch import (
     scopes,
 )
 from tools.local_tasks import Arguments, execute
-from tools.operations import backup, manifest, preflight_backup, prune_scheduled
+from tools.operations import backup, preflight_backup, prune_scheduled, verify_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = (
@@ -329,8 +329,7 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
         downtime = time.monotonic() - maintenance_start
         # Validate on disk with writers running, before retiring any earlier recovery point.
         record = load_document((dest / "manifest.json").read_bytes())
-        if manifest(dest / "data") != record["sha256"]:
-            raise ValueError("Latest scheduled snapshot failed verification; older backups retained")
+        verify_tree(dest / "data", record)
         _ = (dest / "verified.sha256").write_text(file_sha256(dest / "manifest.json"))
         retired = prune_scheduled(dest, keep)
         print(json.dumps({"backup": str(dest), "maintenance_seconds": round(downtime, 2),

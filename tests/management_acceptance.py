@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import threading
 import time
 from collections.abc import Generator
@@ -192,6 +193,7 @@ class AdministrationTests(control_runtime.ManagementFixture):
         display = os.environ["DISPLAY"]
         with (
             service() as (origin, _),
+            service() as (second_origin, _),
             patch.dict(os.environ, {
                 "AIOS_LOGIN_DISPLAY": display,
                 "AIOS_LOGIN_AUTHORITY": os.environ.get("XAUTHORITY", str(self.root / "authority")),
@@ -208,7 +210,26 @@ class AdministrationTests(control_runtime.ManagementFixture):
             }}, upsert=True)
             _ = ctl.publishing(project).accounts.register(spec)
             self.assertEqual(login.start(ctl, project, spec.id)["status"], "WAITING_HUMAN_LOGIN")
+            key = (ctl.actor.principal, project, spec.id)
+            with patch.object(login.pending[key], "wait", side_effect=subprocess.TimeoutExpired("login", 45)):
+                self.assertEqual(login.finish(ctl, project, spec.id)["status"], "VERIFYING_LOGIN")
+            pipe = login.pending[key].stdin
+            assert pipe is not None
+            self.assertTrue(pipe.closed)
             self.assertEqual(login.finish(ctl, project, spec.id)["status"], "ACTIVE")
+            other = spec.model_copy(update={"id": "second-website", "origin": second_origin})
+            _ = ctl.publishing(project).accounts.register(other)
+            self.assertEqual(login.start(ctl, project, other.id)["status"], "WAITING_HUMAN_LOGIN")
+            self.assertEqual(login.finish(ctl, project, other.id)["status"], "ACTIVE")
+            self.assertEqual(login.finish(ctl, project, spec.id)["status"], "ACTIVE")
+            self.assertEqual(login.start(ctl, project, spec.id)["status"], "WAITING_HUMAN_LOGIN")
+            child = login.pending[key]
+            self.assertEqual(login.revoke(ctl, project, spec.id)["status"], "REVOKED")
+            self.assertIsNotNone(child.poll())
+            self.assertNotIn(key, login.pending)
+            with self.assertRaisesRegex(ValueError, "No login in progress"):
+                _ = login.finish(ctl, project, spec.id)
+            self.assertEqual(login.finish(ctl, project, other.id)["status"], "ACTIVE")
             _ = ctl.create("worker-display-project")
             number = int(display.split(".")[0][1:])
             _ = self.db.control_projects.update_one(

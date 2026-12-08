@@ -18,6 +18,29 @@ class UsageHistoryPending(RuntimeError):
 
 
 def ensure_indexes(db: Database[Document]) -> None:
+    if db.controller_upgrades.find_one({"_id": "history-indexes-v3"}):
+        return
+    _ensure_history_v2(db)
+    _ = db.project_memory.create_index([*_SCOPE, ("version", -1)])
+    _ = db.project_memory.create_index([*_SCOPE, ("source", 1)])
+    _ = db.agent_messages.create_index(
+        [*_SCOPE, ("run_id", 1), ("recipient", 1), ("consumed", 1), ("_id", 1)]
+    )
+    for name in ("approvals", "platform_actions"):
+        _ = db[name].create_index(
+            [*_SCOPE, ("status", 1), ("expires_at", 1), ("reference", 1)]
+        )
+    site = [("queue.state", 1), ("queue.site.status", 1), ("queue.site.reference", 1)]
+    for keys in (site, [*_SCOPE, *site]):
+        _ = db.workflow_runs.create_index(
+            keys, partialFilterExpression={"queue.state": "waiting_site"}
+        )
+    _ = db.controller_upgrades.update_one(
+        {"_id": "history-indexes-v3"}, {"$set": {"installed": True}}, upsert=True
+    )
+
+
+def _ensure_history_v2(db: Database[Document]) -> None:
     if db.controller_upgrades.find_one({"_id": "history-indexes-v2"}):
         return
     _ = db.workflow_runs.create_index(

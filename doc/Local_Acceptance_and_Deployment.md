@@ -55,7 +55,7 @@ systemctl --user list-timers 'aios-*'
 ### 管理账号与发布
 
 1. 使用 `tools.team probe` 验证实际执行实例的角色。管理员在 Dashboard 的「外部账号」登记平台、固定 origin、外部账号 ID、策略版本、各角色权限及 Persona。API 账号的 `credential_ref` 指向凭证库。令牌由管理员在可信终端录入。[凭证管理](Personal_AI_OS_Implementation_v1.4.md#local-vault)
-2. 通用网站使用 `AIOS_LOGIN_DISPLAY` 和 `AIOS_LOGIN_AUTHORITY` 对应的独立管理员显示器。静态项目和受管项目都从已登录超级用户的当前项目解析账号。专用显示器须避开所有项目的 Worker 显示器，账号授权的角色须有通过验证且可接收 internal 资料的 Worker。用「核验身份 / 授权」打开登录，人工完成 MFA 后选择「完成登录」。选用 X 发布时，使用预先登记的 OAuth 客户端及 `/oauth/callback`。只有核对外部身份后，控制器才会激活账号。
+2. 通用网站使用 `AIOS_LOGIN_DISPLAY` 和 `AIOS_LOGIN_AUTHORITY` 对应的独立管理员显示器。静态项目和受管项目都从已登录超级用户的当前项目解析账号。专用显示器须避开所有项目的 Worker 显示器，账号授权的角色须有通过验证且可接收 internal 资料的 Worker。用「核验身份 / 授权」打开登录，人工完成 MFA 后选择「完成登录」。若 45 秒内未完成核验，接口返回 `VERIFYING_LOGIN`，同一 API 进程内可再次点击查询。确认其他账号不影响该账号的回执，重新发起该账号的登录或撤销时旧回执失效。控制台全局急停和 API 重启会清除会话回执；恢复服务后到账号页查询已登记的状态。需要终止会话并撤销账号时，点「撤销账号」。选用 X 发布时，使用预先登记的 OAuth 客户端及 `/oauth/callback`。只有核对外部身份后，控制器才会激活账号。
 3. 需要读某个账号的任务，在任务 JSON 中指定 `"account_reads":{"researcher":["账号ID"]}`。控制器在已分配角色的回合内调用固定读取操作，将选定的数据交给 Worker。凭证与浏览器登录状态留在控制器。
 4. 草稿记录来源、正文、附件和版本。经校验的 Researcher、Reviewer 执行记录可分别提交到 `/drafts/{ref}/from-research` 和 `/from-review`。人工查看账号、完整快照和媒体后批准。只有可信发布入口能消费批准。远端结果不明时在可信终端对账，禁止对同一未知动作自动重发。
 
@@ -67,7 +67,7 @@ Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` �
 
 ### 历史索引和规划配额对账
 
-在仓库根目录载入部署的私有服务环境，运行 `.venv/bin/python -m tools.maintenance migrate`。此命令安装项目、任务、事件与用量的查询索引，逐批更新历史记录，支持中断后重跑。`migrate --batches 1` 只推进一轮。首次建立索引的耗时取决于数据库规模。健康维护也会推进批次。旧版探针的扣费归属尚未确定时，`/usage` 和 `/usage/summary` 返回 `503 usage_upgrade_pending`。
+在仓库根目录载入部署的私有服务环境，运行 `.venv/bin/python -m tools.maintenance migrate`。此命令安装项目、任务、事件与用量的查询索引，逐批更新历史记录，支持中断后重跑。升级到 `history-indexes-v3` 会为有效审批分页、项目记忆和 Worker 收件箱补建索引。部署已有 v2 记录也能升级。全部索引建立后才会登记 v3。`migrate --batches 1` 只推进一轮。首次建立索引的耗时取决于数据库规模。健康维护也会推进批次。旧版探针的扣费归属尚未确定时，`/usage` 和 `/usage/summary` 返回 `503 usage_upgrade_pending`。
 
 规划模型的每次调用在当日共享配额组内留下预约。运行 `.venv/bin/python -m tools.maintenance quota` 可以结算已知结果，并列出仍需核实的记录。活跃进程持有的组会在后续维护时复查。对输出中的 `group` 和 `call`，先向提供方核对是否提交及实际 Token 数，再执行下列命令。确认没有消耗才填写 0。无法核实的记录继续占用预约，避免再次支出受限额度。
 
@@ -91,7 +91,7 @@ set +a
 .venv/bin/python -B -m tools.operations health
 ```
 
-定时备份先检查登记目录、链接和文件类型，再阻止新写入、等待活动任务退出，并暂停本部署原本运行的写服务。备份前核对配置和数据库中的工作区与成果路径。静态或旧登记项目分散在多个根目录时，在 `backup-files.json` 中为每个未覆盖的根追加一个 `additional_<名称>` 键，值为绝对路径。名称用 1–80 个英文字母、数字、下划线或连字符。普通文件边复制边计算 SHA-256。支持留在同一归档源内的相对符号链接，保存链接文本及其摘要。绝对链接、越界链接和设备文件等特殊文件会导致备份失败。数据库归档和文件写完后先恢复服务，再从磁盘复核整份快照。成功日志记录快照路径（UTC 时间）、字节数、剩余空间、维护秒数和清理份数，可用 `journalctl --user -u aios-backup.service` 检查。凭证库密钥需单独加密保管。
+定时备份先检查登记目录、链接和文件类型，再阻止新写入、等待活动任务退出，并暂停本部署原本运行的写服务。备份前核对配置和数据库中的工作区与成果路径。静态或旧登记项目分散在多个根目录时，在 `backup-files.json` 中为每个未覆盖的根追加一个 `additional_<名称>` 键，值为绝对路径。名称用 1–80 个英文字母、数字、下划线或连字符。新生成的格式 3 备份记录普通文件与目录的 POSIX 权限位（含可执行位及特殊位）。普通文件边复制边计算 SHA-256。支持留在同一归档源内的相对符号链接，保存链接文本及其摘要。绝对链接、越界链接和设备文件等特殊文件会导致备份失败。数据库归档和文件写完后先恢复服务，再从磁盘复核整份快照。成功日志记录快照路径（UTC 时间）、字节数、剩余空间、维护秒数和清理份数，可用 `journalctl --user -u aios-backup.service` 检查。凭证库密钥需单独加密保管。
 
 同一绝对源路径只能登记一次，预检会在停服务前列出重复的组名。定时备份先等待已启动的健康维护结束。备份或恢复持锁期间，健康维护记录 `skipped=backup_or_restore` 并退出，可在 `journalctl --user -u aios-health.service` 查看。
 
@@ -106,6 +106,16 @@ set +a
 1. **验证归档并暂存。** 执行 `.venv/bin/python -B -m tools.operations restore BACKUP_DIR NEW_FILES_DIR`，两个路径均使用绝对路径，文件目标须尚未存在。工具核对数据库归档和文件清单，校验复制落地后的文件，并将旧审批、租约和可能产生外部写入的记录隔离。旧版备份另须通过 `--legacy-files ORIGINAL_BACKUP_FILES_JSON --legacy-source-uri-env AIOS_RESTORE_SOURCE_URI` 提供原文件清单和指向原实例的环境变量，原实例须在线且进程标识与旧清单一致。若原实例已经重启，先从可确认的原部署制作新版备份。若原实例已损毁，使用可信备份介质在离线终端执行 `.venv/bin/python -B -m tools.operations extract-files BACKUP_DIR NEW_FILES_DIR`。该命令核验清单中数据库归档的摘要，将配置、项目和成果按文件组解出，并复核落地摘要；原始数据库归档仍在 `BACKUP_DIR/data/database.mongoarchive.gz`。它不连接 MongoDB，也不产生部署激活凭据。可以从解出目录取回文档，但旧任务、权限和外部交付仍须保持离线。新版备份可在原实例离线时验证来源与目标的持久标识。部分恢复失败时保持急停，换新的空库及文件目标重做整次恢复。
 2. **核对实际项目绑定。** 暂存成功后仍保留 `STOPPED` 和 `RESTORING`。按备份 `manifest.json` 中的 `sources`（旧包按原清单与受管项目登记），将 `NEW_FILES_DIR` 下每组**实际暂存文件或目录**放回原绝对路径。新建项目对应 `agentWorks/<目录名>`。在隔离环境内先移开占位文件，再于同一文件系统重命名暂存对象，或将暂存对象 bind mount 到登记路径。使用挂载时，将其写入恢复主机的持久挂载配置，并确保服务在挂载成功后启动。不要在运行中的原部署上替换文件。载入恢复环境实际使用的 `AIOS_CONTROL_CONFIG` 和 `AIOS_TEAM_POLICY`，再运行 `.venv/bin/python -B -m tools.operations activate-restore`。工具核对暂存对象的设备号、inode、文件清单以及配置和数据库中每个登记项目的工作区与成果覆盖范围。若旧快照将同一绝对路径登记为多组，将其中任一实际暂存组放回原路径即可；激活逐组核实内容。激活后仍保持急停。
 3. **核对历史交付并恢复服务。** 在可信终端运行 `.venv/bin/python -B -m tools.operations list-restored-deliveries` 查看待对账记录，与目标 Drive 文件夹、已分配文件 ID 及远端已有结果逐项比对。成功完成的团队任务确认继续交付时执行 `.venv/bin/python -B -m tools.operations reconcile-drive RUN_ID retry`，沿用已有文件 ID。确认停止自动交付时，将 `retry` 改为 `skip`。未成功的任务在无上传迹象时自动记为 `not_delivered`；有可能已经上传的任务须核对远端后用 `skip` 结束。保留待对账状态的任务不会被上传 Worker 领取。恢复时尚在排队或执行的规划请求停止派发，尚待网站授权的任务也被关闭。原请求、审批快照、旧状态和回执仍可核对。即使任务此前已取消，待兑现的网站批准也不会重放。若仍需执行，确认项目权限后以新的任务 ID 重新提交；已经写入项目配置的来源按恢复后的权限清单核对。隔离恢复时的待办技能安装和延时投递也需核对原记录与实际接收情况。排队或暂停后从未领取、没有租约的执行，核实旧进程已停止且没有活动执行或资源预约后，可从可信终端关闭。固定修复运行 `.venv/bin/python -m tools.local_tasks --config CONFIG --project PROJECT close-uncertain RUN_ID --confirmed-stopped`；团队任务运行 `.venv/bin/python -m tools.team --config CONFIG --policy POLICY --project PROJECT --request REQUEST_ID close-uncertain --confirmed-stopped`。使用原任务的配置和标识。另行核对运行中的任务、发布和 Bot 回执，完成后执行 `.venv/bin/python -B -m tools.operations resume`，启动部署服务并检查健康。可恢复的数据截至最近一次成功备份，恢复耗时取决于实际数据量和存储介质。
+
+<a id="restore-interrupted"></a>
+
+**恢复中断或暂存文件丢失后换目标重试。** 保持恢复环境急停、写服务停用。先查看该恢复环境实际使用的私有状态目录中的 `RESTORING` 文件。新票据包含备份清单的绝对路径与 SHA-256、目标实例与数据库、文件目标和阶段。阶段为 `ready` 且能取回已校验的暂存文件时，把这些文件移回或挂载到登记路径，再执行上面的激活步骤。若暂存介质已经丢失或文件损坏，用下列步骤从同一备份重新暂存。`importing`、`quarantining`、`staging_files` 表示此前停在导入、隔离旧工作或暂存文件阶段。
+
+1. 保留失败的库、文件和票据。将恢复环境的 `AIOS_MONGO_URI` 改为**新目标空库**，核对实例标识与实际目标匹配，目标实例仍须独立于备份源。为文件选择另一个尚不存在的绝对目录，与历次目标互不包含。
+2. 在同一个私有状态目录执行 `.venv/bin/python -B -m tools.operations restore BACKUP_DIR NEW_FILES_DIR --retry-interrupted`。使用同一份备份、同一清单绝对路径。无版本旧包继续附带原来要求的两个 legacy 参数。工具保留此前尝试的 `restore-held-<receipt>.json`。新尝试成功后，将实际暂存组放回登记路径，按上面的步骤激活和对账。
+3. 较早版本中断可能只留下空的 `RESTORING`，也可能在暂存成功后留下缺少 `destination` 的旧票据。若旧票据对应的暂存文件完好，可照常激活；需要重新导入而无法核对原绑定时，使用独立状态目录。保留旧状态目录及目标，在隔离恢复环境另建权限为 `0700` 的 `AIOS_STATE_DIR`，同时选全新目标空库和文件目录，核对环境后先执行 `.venv/bin/python -B -m tools.operations stop`，再执行普通 `restore`。激活及后续恢复服务均须沿用这个新状态目录。
+
+格式 2 可核对内容、目录和受支持的相对链接，无版本旧备份按其历史清单和旧来源验证。两者都需要在启用恢复环境前另行核对文件和目录的权限位。
 
 ## 验收证据
 

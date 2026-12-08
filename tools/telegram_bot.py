@@ -7,18 +7,20 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import TypeAdapter
+from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.browser_access import SitePermissionsBusy
-from core.control import Access, Control, private_file
+from core.control import Access, Control, membership_access, private_file
 from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
 from core.emergency import EmergencyStop, check_running, epoch, private_state_dir
@@ -45,20 +47,87 @@ from tools.telegram_reply import build_reply
 from workflows.plans import ResultVerificationError
 from workflows.verification import RecoveryError, VerifierError
 
+_DENIED = "请求未获受理，请核对权限、项目和当前状态。发送 /help 查看用法。"
+_ADMIN_COMMANDS = ("/new", "/members", "/assign", "/unassign", "/stopall", "/permissions")
+_APPROVAL_PAGE_BYTES = 8 * 1024 * 1024
+_PENDING_REPLY: Document = {"$or": [
+    {"status": "PREPARED", "send_after": {"$exists": True}},
+    {"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+]}
+_CHAT_ORDER_INDEX = "pending_chat_order"
 
-def _command_reply(address: Document, cmd: str, result: object) -> Document:
-    body = (
-        result
-        if isinstance(result, str)
-        else json.dumps(result, ensure_ascii=False, default=str, indent=2)
-    )
+
+def _compact_json(value: object, *, sort_keys: bool = False) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"), sort_keys=sort_keys)
+
+
+def _approval_page(ctl: Control, project: str, after: str | None) -> tuple[list[Document], str | None]:
+    items: list[Document] = []
+    last_cursor = None
+    # Reserve room for the JSON wrapper, array delimiters and the continuation command.
+    used = 1024
+    with closing(ctl.pending_entries(project, after)) as entries:
+        for item, cursor in entries:
+            if len(items) == 20:
+                return items, last_cursor
+            size = len(_compact_json(item).encode()) + 1
+            if items and used + size > _APPROVAL_PAGE_BYTES:
+                return items, last_cursor
+            used += size
+            items.append(item)
+            last_cursor = cursor
+    return items, None
+
+
+def _assignment(cmd: str, args: str) -> tuple[str, str] | None:
+    if cmd in ("/assign", "/unassign"):
+        parts = args.split()
+        if len(parts) == 2:
+            return parts[0], parts[1]
+    return None
+
+
+def _reply_project(cmd: str, args: str, selected: str, assignment: tuple[str, str] | None) -> str:
+    if cmd in ("/new", "/use"):
+        return args
+    if cmd == "/members":
+        return args or selected
+    if cmd in ("/assign", "/unassign"):
+        return assignment[0] if assignment else ""
+    if cmd in ("/help", "/start", "/projects", "/skills", "/stopall"):
+        return ""
+    return selected
+
+
+def _manual_result(control: Control, project: str, run: str, chat: int) -> object:
+    try:
+        return control.task(project, run, "result", telegram_chat=chat)
+    except (RecoveryError, ResultVerificationError, VerifierError, OSError):
+        _ = control.config(project)
+        return f"成果未通过核验。请核对执行证据后重新获取结果。\n任务 {run}"
+
+
+def _command_reply(address: Document, cmd: str, result: object, *, as_document: bool = False) -> Document:
+    if isinstance(result, str):
+        body = result
+    elif cmd in ("/approval", "/approvals"):
+        body = _compact_json(result)
+        if len(body) <= 3500:
+            pretty = json.dumps(result, ensure_ascii=False, default=str, indent=2)
+            if len(pretty) <= 3500:
+                body = pretty
+    else:
+        body = json.dumps(result, ensure_ascii=False, default=str, indent=2)
     if cmd == "/screenshot" and isinstance(result, str):
         return {**address, "method": "sendPhoto", "photo": result}
-    if len(body) > 3500:
+    if as_document or len(body) > 3500:
+        caption = cmd
+        if cmd in ("/approval", "/approvals") and is_document(result) and isinstance(result.get("next"), str):
+            caption += "\n下一页：" + string_field(result, "next")
         return {
             **address,
             "method": "sendDocument",
-            "caption": cmd,
+            "caption": caption,
             "document": {
                 "filename": "permissions.txt"
                 if cmd == "/permissions"
@@ -67,6 +136,44 @@ def _command_reply(address: Document, cmd: str, result: object) -> Document:
             },
         }
     return {**address, "method": "sendMessage", "text": body}
+
+
+def _referenced_reply(control: Control, project: str, chat: int, address: Document, ref: Document) -> Document:
+    run = string_field(ref, "run")
+    try:
+        result = _manual_result(control, project, run, chat)
+    except (ValueError, KeyError):
+        # A missing run also requires a fresh request. Never reuse old bytes.
+        _ = control.config(project)
+    else:
+        if is_document(result) and _matches_result(ref, result):
+            return _command_reply(address, "/result", result, as_document=True)
+    return _command_reply(address, "/result", f"原成果内容已变更或未通过核验。请重新发送 /result {run} 获取可核验的结果。")
+
+
+def _result_evidence(report: Document) -> str:
+    # The Drive worker can update its delivery receipt after the task finishes.
+    # Everything else (including nested worker output and declared artifacts) stays bound.
+    evidence = {key: value for key, value in report.items() if key != "google_drive"}
+    return hashlib.sha256(_compact_json(evidence, sort_keys=True).encode()).hexdigest()
+
+
+def _matches_result(ref: Document, report: Document) -> bool:
+    if "evidence_sha256" in ref:
+        return _result_evidence(report) == ref["evidence_sha256"]
+
+    # Older receipts hashed the formatted attachment, including Drive state. The
+    # initial pending state is reconstructible; never infer equality without its hash.
+    def old_hash(snapshot: Document) -> str:
+        body = json.dumps(snapshot, ensure_ascii=False, default=str, indent=2)
+        return hashlib.sha256(body.encode()).hexdigest()
+
+    expected = ref.get("sha256")
+    if not isinstance(expected, str):
+        return False
+    return old_hash(report) == expected or (
+        "google_drive" in report and old_hash({**report, "google_drive": {"state": "pending"}}) == expected
+    )
 
 
 def _project_list(ctl: Control, projects: list[str]) -> list[str] | str:
@@ -112,7 +219,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         "",
         "审批和发布",
         "首次访问新网站时，Worker 会申请项目授权。普通用户可以审批自己任务的网站申请。",
-        "/approvals 列出待办，/approval <引用> 查看详情。核对后用 /approve <引用> 或 /reject <引用>。",
+        "/approvals 列出待办，可按回复中的命令翻页。/approval <引用> 查看详情，核对后用 /approve <引用> 或 /reject <引用>。",
         "/accounts 查看账号，/account_status <账号ID> 查看状态，/drafts 查看草稿，/publications 查看发布记录。",
     ]
     if ctl.actor.principal == f"telegram-{chat}":
@@ -256,9 +363,20 @@ class Gateway:
         _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
         _ = db.bot_commands.create_index([("bot_id", 1), ("status", 1), ("number", 1)])
         _ = db.bot_commands.create_index([("bot_id", 1), ("send_after", 1)], partialFilterExpression={"send_after": {"$exists": True}})
+        _ = db.bot_commands.create_index(
+            [("bot_id", 1), ("chat", 1), ("number", 1), ("status", 1), ("send_after", 1)],
+            name=_CHAT_ORDER_INDEX, partialFilterExpression=_PENDING_REPLY,
+        )
 
     def delivery_id(self, key: str) -> str:
         return f"{self.access.bot_id}/{key}"
+
+    def recover_sends(self) -> None:
+        """Called once under the exclusive bot lock, before any sends can start."""
+        _ = self.db.bot_deliveries.update_many(
+            {"_id": {"$regex": f"^{self.access.bot_id}/"}, "status": "SENDING"},
+            {"$set": {"status": "UNKNOWN"}},
+        )
 
     def deliver(
         self, key: str, payload: Document, *, receipt_only: bool = False
@@ -341,7 +459,7 @@ class Gateway:
             prefs["mode"] = mode
         return project, prefs
 
-    def message(self, update: Document) -> None:
+    def message(self, update: Document, *, defer_reply: bool = False) -> None:
         raw = update.get("message")
         if not is_document(raw):
             return
@@ -390,12 +508,22 @@ class Gateway:
         }
         install = cmd == "/skill_install" and bool(project) and (bool(args) or is_document(attachment))
         rejected_install: str | None = None
+        assignment = _assignment(cmd, args)
+        reply_project = _reply_project(cmd, args, project, assignment)
         record: Document = {
             "_id": source, "hash": signature, "status": "STARTED", "project": project,
             "prefs": prefs, "bot_id": self.access.bot_id, "chat": chat, "number": number,
             "principal": control.actor.principal, "command": cmd if cmd.startswith("/") else "",
             "target": args if cmd == "/use" else "",
+            "reply_project": reply_project,
         }
+        if reply_project in projects:
+            try:
+                workspace = control.config(reply_project).projects[reply_project].project
+            except (PermissionError, ValueError):
+                pass
+            else:
+                record["workspace_key"] = ProjectWorkers.key(reply_project, workspace)
         if install:
             record.update(
                 status="INSTALL_QUEUED", install_epoch=epoch(), url=args,
@@ -419,15 +547,26 @@ class Gateway:
             row = self.db.bot_commands.find_one({"_id": source, "hash": signature})
             if not row or row["status"] in ("RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING"):
                 return
+            if row.get("principal", control.actor.principal) != control.actor.principal:
+                return
             if "bot_id" not in row:
                 _ = self.db.bot_commands.update_one(
                     {"_id": source, "bot_id": {"$exists": False}},
                     {"$set": {key: record[key] for key in ("bot_id", "chat", "number", "principal", "command", "target")}},
                 )
             if row["status"] == "PREPARED":
-                self.replay(row, chat, cmd, args)
+                if not defer_reply:
+                    self.replay(row, chat, cmd, args)
+                elif "send_after" not in row:
+                    # A re-polled update may refer to an old outbox entry without its due time.
+                    receipt = self.db.bot_deliveries.find_one({"_id": self.delivery_id(source)}, {"status": 1, "retry_at": 1})
+                    if not receipt or receipt["status"] == "RETRY":
+                        _ = self.db.bot_commands.update_one(
+                            {"_id": source, "status": "PREPARED", "send_after": {"$exists": False}},
+                            {"$set": {"send_after": (receipt or {}).get("retry_at", time.time())}},
+                        )
                 return
-            if cmd.startswith("/") and cmd not in ("/fix", "/task"):
+            if cmd.startswith("/") and cmd not in ("/fix", "/task", "/result"):
                 reply = {
                     **address,
                     "method": "sendMessage",
@@ -435,66 +574,100 @@ class Gateway:
                 }
                 if cmd == "/permissions":
                     reply["text"] = "此指令已被领取，请发送 /permissions 核对当前权限。"
-                self.prepare(source, reply, receipt_only=True)
-                self.send_command(source, reply, receipt_only=True)
+                if (prepared := self.prepare(source, reply, receipt_only=True)) and not defer_reply:
+                    self.replay(prepared, chat, cmd, args)
                 return
             project = string_field(row, "project")
             prefs = document(row["prefs"])
+        result_ref: Document | None = None
         try:
             result = rejected_install or self.command(
-                control, chat, number, project, prefs, cmd, args, update
+                control, chat, number, project, prefs, cmd, args, update, assignment
             )
             reply = _command_reply(address, cmd, result)
+            if cmd == "/result" and reply["method"] == "sendDocument" and is_document(result):
+                result_ref = {"run": args, "evidence_sha256": _result_evidence(result)}
         except (SkillError, ProjectDataDenied, SiteCapacity, SitePermissionsBusy) as exc:
             reply = {**address, "method": "sendMessage", "text": str(exc)}
         except ProjectLimitReached as exc:
             reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
         except (ValueError, PermissionError, KeyError):
-            reply = {
-                **address,
-                "method": "sendMessage",
-                "text": "请求未获受理，请核对权限、项目和当前状态。发送 /help 查看用法。",
-            }
-        self.prepare(source, reply)
-        self.send_command(source, reply)
+            reply = {**address, "method": "sendMessage", "text": _DENIED}
         is_task = cmd in ("/fix", "/task") or not cmd.startswith("/")
-        if is_task and self.db.bot_jobs.find_one(
-            {"_id": f"tg-{self.access.bot_id}-{chat}-{number}"}, {"_id": 1}
-        ):
-            _ = self.deliver(
-                f"draft/{chat}/{number}",
-                {
-                    "method": "sendMessageDraft",
-                    "chat_id": chat,
-                    "draft_id": number,
-                    "text": "正在核对任务状态。",
-                },
-            )
+        if (prepared := self.prepare(source, reply, result_ref=result_ref)) and not defer_reply:
+            self.replay(prepared, chat, cmd, args, verified_reply=reply, initial_draft=is_task)
 
-    def prepare(self, source: str, reply: Document, *, receipt_only: bool = False) -> None:
-        _ = self.db.bot_commands.update_one(
+    def prepare(
+        self, source: str, reply: Document, *, receipt_only: bool = False, result_ref: Document | None = None,
+    ) -> Document | None:
+        fields: Document = {"status": "PREPARED", "reply": reply, "send_after": time.time(), "receipt_only": receipt_only}
+        if result_ref is not None:
+            attachment = document(reply["document"])
+            fields["result_ref"] = result_ref
+            fields["reply"] = {**reply, "document": {"filename": attachment["filename"]}}
+        return self.db.bot_commands.find_one_and_update(
             {"_id": source, "status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING"]}},
-            {"$set": {"status": "PREPARED", "reply": reply, "send_after": time.time(), "receipt_only": receipt_only}},
+            {"$set": fields}, return_document=ReturnDocument.AFTER,
         )
 
-    def send_command(self, source: str, reply: Document, *, receipt_only: bool = False) -> None:
+    def send_command(self, source: str, reply: Document, *, receipt_only: bool = False) -> str:
         delivered = self.deliver(source, reply, receipt_only=receipt_only)
         if delivered == "SENDING":
-            return
+            return delivered
         update: Document = {"$unset": {"send_after": ""}}
         if delivered == "RETRY":
             receipt = self.db.bot_deliveries.find_one({"_id": self.delivery_id(source)}, {"retry_at": 1}) or {}
             update = {"$set": {"send_after": receipt.get("retry_at", time.time() + 2)}}
         _ = self.db.bot_commands.update_one({"_id": source, "status": "PREPARED"}, update)
+        return delivered
 
-    def replay(self, row: Document, chat: int, cmd: str, args: str) -> None:
+    def replay(
+        self, row: Document, chat: int, cmd: str, args: str | None, *, verified_reply: Document | None = None,
+        initial_draft: bool = False,
+    ) -> None:
         source = string_field(row, "_id")
-        with locked(private_state_dir() / "create-project.lock", shared=True):
+        number = row.get("number")
+        if isinstance(number, int) and self.db.bot_commands.find_one(
+            {"bot_id": self.access.bot_id, "chat": chat, "number": {"$lt": number}, **_PENDING_REPLY},
+            {"_id": 1}, hint=_CHAT_ORDER_INDEX,
+        ):
+            return
+        registered = self.access.telegram.get(str(chat))
+        principal = str(row.get("principal", registered.principal if registered else ""))
+        selected = string_field(row, "project")
+        unknown_target = "reply_project" not in row and args is None and cmd in ("/members", "/new", "/assign", "/unassign")
+        if "reply_project" in row:
+            project = string_field(row, "reply_project")
+            if project and cmd in ("/assign", "/unassign"):
+                # Earlier receipts stored everything up to the first ASCII space.
+                # Their first whitespace-delimited token is the executed project.
+                project = project.split(maxsplit=1)[0]
+        else:
+            project = "" if unknown_target else _reply_project(cmd, args or "", selected, _assignment(cmd, args or ""))
+        lock_project = selected if cmd == "/skills" else project
+        lock = (
+            membership_access(principal, lock_project, shared=cmd != "/projects")
+            if lock_project or cmd == "/projects" else nullcontext()
+        )
+        with lock:
+            if not self.db.bot_commands.find_one({"_id": source, "status": "PREPARED"}, {"_id": 1}):
+                return
+            if "result_ref" in row and verified_reply is None:
+                receipt = self.db.bot_deliveries.find_one({"_id": self.delivery_id(source)}, {"status": 1, "retry_at": 1})
+                if receipt and receipt["status"] != "RETRY":
+                    if receipt["status"] != "SENDING":
+                        _ = self.db.bot_commands.update_one({"_id": source}, {"$unset": {"send_after": ""}})
+                    return
+                if receipt and float(str(receipt["retry_at"])) > time.time():
+                    # A prior process may have saved the 429 before updating the command.
+                    _ = self.db.bot_commands.update_one(
+                        {"_id": source, "status": "PREPARED"}, {"$set": {"send_after": receipt["retry_at"]}}
+                    )
+                    return
             try:
                 control = self.control(chat)
-                if row.get("principal", control.actor.principal) != control.actor.principal:
+                if principal != control.actor.principal:
                     raise PermissionError("Chat identity changed")
-                project = string_field(row, "project")
                 reply = document(row["reply"])
                 address: Document = {"chat_id": chat, "reply_parameters": reply.get("reply_parameters", {})}
                 if cmd in ("/help", "/start"):
@@ -502,20 +675,36 @@ class Gateway:
                 elif cmd == "/projects":
                     reply = _command_reply(address, cmd, _project_list(control, control.projects()))
                 elif cmd == "/skills":
-                    reply = _command_reply(address, cmd, _skill_list(control, project if project in control.projects() else ""))
-                elif cmd in ("/new", "/members", "/assign", "/unassign", "/stopall"):
-                    control.admin()
-                elif project or cmd == "/use":
-                    if cmd == "/permissions":
+                    reply = _command_reply(address, cmd, _skill_list(control, selected))
+                elif reply.get("text") != _DENIED:
+                    if cmd in _ADMIN_COMMANDS:
                         control.admin()
-                    _ = control.config(args if cmd == "/use" else project)
+                    if unknown_target:
+                        # Older scheduled admin replies did not persist their target.
+                        check = "/projects 查看项目列表" if cmd == "/new" else "/members <项目> 核对成员名单"
+                        reply = _command_reply(address, cmd, f"旧管理回执缺少目标项目。请使用 {check}。")
+                    if project:
+                        workspace = control.config(project).projects[project].project
+                        if "workspace_key" in row and row["workspace_key"] != ProjectWorkers.key(project, workspace):
+                            raise PermissionError("Project workspace changed")
+                    if is_document(ref := row.get("result_ref")):
+                        reply = verified_reply or _referenced_reply(control, project, chat, address, ref)
             except (ValueError, PermissionError):
+                _ = self.db.bot_jobs.update_one(
+                    {"_id": f"tg-{self.access.bot_id}-{chat}-{number}", "done": {"$ne": True}},
+                    {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}},
+                )
                 _ = self.db.bot_deliveries.update_one(
                     {"_id": self.delivery_id(source), "status": "RETRY"}, {"$set": {"status": "WITHHELD"}}
                 )
-                _ = self.db.bot_commands.update_one({"_id": source}, {"$unset": {"send_after": ""}})
+                _ = self.db.bot_commands.update_one({"_id": source, "status": "PREPARED"}, {"$set": {"status": "WITHDRAWN"}, "$unset": {"send_after": ""}})
                 return
-            self.send_command(source, reply, receipt_only=row.get("receipt_only") is True)
+            delivered = self.send_command(source, reply, receipt_only=row.get("receipt_only") is True)
+            if initial_draft and delivered == "SENT":
+                number = row["number"]
+                if self.db.bot_jobs.find_one({"_id": f"tg-{self.access.bot_id}-{chat}-{number}", "done": {"$ne": True}}, {"_id": 1}):
+                    _ = self.deliver(f"draft/{chat}/{number}", {"method": "sendMessageDraft", "chat_id": chat,
+                                                              "draft_id": number, "text": "正在核对任务状态。"})
 
     def install_next(self) -> bool:
         """One process under the exclusive bot lock runs a single installer."""
@@ -545,8 +734,7 @@ class Gateway:
                 upload = row.get("attachment")
                 package = self.bot.skill_file(upload) if is_document(upload) else github_package(string_field(row, "url"))
                 name = package.name
-                membership = digest([ctl.actor.principal, project])
-                with locked(private_state_dir() / f"membership-{membership}.lock"):
+                with membership_access(ctl.actor.principal, project):
                     claimed = self.db.bot_commands.update_one(
                         {"_id": source, "status": "INSTALL_QUEUED"},
                         {"$set": {"status": "INSTALL_APPLYING", "install_name": name, "install_sha256": package.checksum()}},
@@ -567,7 +755,7 @@ class Gateway:
         except (ValueError, PermissionError, KeyError, OSError):
             text = "安装未完成，请核对项目权限及当前状态。"
         reply: Document = {"chat_id": chat, "reply_parameters": {"message_id": row["number"]}, "method": "sendMessage", "text": text}
-        self.prepare(source, reply)
+        _ = self.prepare(source, reply)
         return True
 
     def command(
@@ -580,6 +768,7 @@ class Gateway:
         cmd: str,
         args: str,
         update: Document,
+        assignment: tuple[str, str] | None,
     ) -> object:
         pref_id = f"{self.access.bot_id}/{chat}"
         pref = {"_id": pref_id}
@@ -604,10 +793,9 @@ class Gateway:
             return ctl.members(args or project, self.access)
         if cmd in ("/assign", "/unassign"):
             ctl.admin()
-            parts = args.split()
-            if len(parts) != 2:
+            if assignment is None:
                 return f"用法：{cmd} <项目> <Telegram 用户 ID 或用户标识>"
-            name, recipient = parts
+            name, recipient = assignment
             identity = self.access.telegram.get(recipient)
             principal = identity.principal if identity else recipient
             assigned = cmd == "/assign"
@@ -705,6 +893,7 @@ class Gateway:
                             "number": number,
                             "project": project,
                             "principal": ctl.actor.principal,
+                            "workspace_key": ProjectWorkers.key(project, ctx.project),
                             "bot_id": self.access.bot_id,
                         }
                     },
@@ -726,14 +915,10 @@ class Gateway:
                     # The fixed workflow has no background planner to retry a rejected admission.
                     _ = self.db.bot_jobs.update_one({"_id": request}, {"$set": {"admission_refused": True}})
                 return "已收到任务请求。\n任务 " + receipt["run_id"]
-        if cmd in ("/pause", "/resume", "/stop", "/result"):
-            try:
-                return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]), telegram_chat=chat)
-            except (RecoveryError, ResultVerificationError, VerifierError, OSError):
-                if cmd != "/result":
-                    raise
-                _ = ctl.config(project)
-                return f"成果未通过核验。请核对执行证据后重新获取结果。\n任务 {args}"
+        if cmd == "/result":
+            return _manual_result(ctl, project, args, chat)
+        if cmd in ("/pause", "/resume", "/stop"):
+            return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]), telegram_chat=chat)
         if cmd == "/status" and not args:
             from core.emergency import stopped
 
@@ -772,9 +957,11 @@ class Gateway:
                 "access": "通过本机控制台或 SSH 隧道接管",
             }
         if cmd in ("/approval", "/approvals"):
-            items = (
-                [ctl.approval(project, args).show()] if args else ctl.pending(project)
-            )
+            next_cursor = None
+            if not args or (cmd == "/approvals" and args.startswith("next ")):
+                items, next_cursor = _approval_page(ctl, project, args[5:] if args else None)
+            else:
+                items = [ctl.approval(project, args).show()]
             for row in items:
                 _ = self.db.bot_reviews.update_one(
                     {
@@ -803,7 +990,7 @@ class Gateway:
                     f"/approve {args}",
                     f"/reject {args}",
                 ))
-            return items
+            return {"approvals": items, "next": "/approvals next " + next_cursor} if next_cursor else items
         if cmd in ("/approve", "/reject"):
             reviewed = self.db.bot_reviews.find_one(
                 {"_id": str(pref["_id"]) + "/" + project + "/" + args}
@@ -864,21 +1051,23 @@ class Gateway:
                 else "researcher"
             )
             task["assignments"] = {str(role): prefs["agent"]}
-        status = ctl.submit(project, request, TeamRequest.model_validate(task), telegram_chat=chat)
-        _ = self.db.bot_jobs.update_one(
-            {"_id": request},
-            {
-                "$setOnInsert": {
-                    "chat": chat,
-                    "number": number,
-                    "project": project,
-                    "principal": ctl.actor.principal,
-                    "bot_id": self.access.bot_id,
-                    "kind": "team",
-                }
-            },
-            upsert=True,
-        )
+        with membership_access(ctl.actor.principal, project, shared=True):
+            status = ctl.submit(project, request, TeamRequest.model_validate(task), telegram_chat=chat)
+            _ = self.db.bot_jobs.update_one(
+                {"_id": request},
+                {
+                    "$setOnInsert": {
+                        "chat": chat,
+                        "number": number,
+                        "project": project,
+                        "principal": ctl.actor.principal,
+                        "workspace_key": ProjectWorkers.key(project, ctl.context(project, request).project),
+                        "bot_id": self.access.bot_id,
+                        "kind": "team",
+                    }
+                },
+                upsert=True,
+            )
         return "已收到任务请求。\n任务 " + string_field(status, "run_id")
 
     def routes(self, ctl: Control, chat: int, project: str) -> TelegramRoutes:
@@ -889,12 +1078,41 @@ class Gateway:
             }
         )
 
+    def send_replies(self) -> None:
+        """Drain ready chat heads fairly. A deferred head keeps its place through restarts."""
+        due: Document = {"bot_id": self.access.bot_id, "status": "PREPARED", "send_after": {"$lte": time.time()}}
+        if not self.db.bot_commands.find_one(due, {"_id": 1}, hint=[("bot_id", 1), ("send_after", 1)]):
+            return
+        pending: Document = {"bot_id": self.access.bot_id, **_PENDING_REPLY}
+        batch = 32
+        heads = self.db.bot_commands.aggregate([
+            {"$match": pending},
+            {"$sort": {"chat": 1, "number": 1}},
+            {"$group": {"_id": "$chat", "status": {"$first": "$status"}, "due": {"$first": "$send_after"}}},
+            {"$match": {"status": "PREPARED", "due": {"$lte": time.time()}}},
+            {"$sort": {"due": 1, "_id": 1}},
+            {"$limit": batch},
+        ], hint=_CHAT_ORDER_INDEX)
+        chats = deque(TypeAdapter(int).validate_python(row["_id"]) for row in heads)
+        attempted: dict[int, str] = {}
+        while chats and batch:
+            chat = chats.popleft()
+            row = self.db.bot_commands.find_one({**pending, "chat": chat}, sort=[("number", 1)], hint=_CHAT_ORDER_INDEX)
+            if not row or row["status"] != "PREPARED" or float(str(row["send_after"])) > time.time():
+                continue
+            source = string_field(row, "_id")
+            if attempted.get(chat) == source:
+                continue
+            attempted[chat] = source
+            cmd = string_field(row, "command")
+            target = row.get("target")
+            self.replay(row, chat, cmd, target if isinstance(target, str) and target else None,
+                        initial_draft=cmd in ("", "/task", "/fix") and not row.get("receipt_only"))
+            batch -= 1
+            chats.append(chat)
+
     def refresh(self) -> None:
-        for command in self.db.bot_commands.find(
-            {"bot_id": self.access.bot_id, "status": "PREPARED", "send_after": {"$lte": time.time()}}
-        ).limit(32):
-            self.replay(command, TypeAdapter(int).validate_python(command["chat"]), string_field(command, "command"),
-                        string_field(command, "target"))
+        self.send_replies()
         for row in self.db.bot_jobs.find(
             {"bot_id": self.access.bot_id, "done": {"$in": [False, None]},
              "$or": [{"next_check": {"$exists": False}}, {"next_check": {"$lte": time.time()}}]}
@@ -923,6 +1141,9 @@ class Gateway:
                 if row.get("principal", ctl.actor.principal) != ctl.actor.principal:
                     raise PermissionError("Chat identity changed")
                 ctx = ctl.context(project, req)
+                workspace_key = ProjectWorkers.key(project, ctx.project)
+                if row.get("workspace_key", workspace_key) != workspace_key:
+                    raise PermissionError("Project workspace changed")
             except PermissionError:
                 _ = self.db.bot_jobs.update_one(
                     {"_id": req}, {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}}
@@ -983,9 +1204,14 @@ class Gateway:
             ):
                 _ = reply.pop("reply_parameters", None)
                 reply.update(method="editMessageText", message_id=sent["message_id"])
-            with locked(private_state_dir() / "create-project.lock", shared=True):
+            with membership_access(ctl.actor.principal, project, shared=True):
                 try:
-                    _ = self.control(chat).config(project)
+                    current = self.control(chat)
+                    if current.actor.principal != ctl.actor.principal:
+                        raise PermissionError("Chat identity changed")
+                    workspace = current.config(project).projects[project].project
+                    if ProjectWorkers.key(project, workspace) != workspace_key:
+                        raise PermissionError("Project workspace changed")
                 except PermissionError:
                     _ = self.db.bot_jobs.update_one(
                         {"_id": req}, {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}}
@@ -1094,7 +1320,7 @@ class Gateway:
             )
         )
         for update in updates:
-            self.message(update)
+            self.message(update, defer_reply=True)
             _ = self.db.bot_offsets.update_one(
                 {"_id": ident},
                 {
@@ -1134,11 +1360,7 @@ def main() -> None:
         MongoClient[Document](os.environ["AIOS_MONGO_URI"], w=1, journal=True) as mongo,
     ):
         gateway = Gateway(mongo.get_default_database(), cfg, policy, access, bot)
-        # The exclusive bot lock proves earlier sends cannot still be in flight.
-        _ = gateway.db.bot_deliveries.update_many(
-            {"_id": {"$regex": f"^{access.bot_id}/"}, "status": "SENDING"},
-            {"$set": {"status": "UNKNOWN"}},
-        )
+        gateway.recover_sends()
         finished = threading.Event()
 
         def notify() -> None:

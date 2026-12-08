@@ -431,10 +431,19 @@ def application(
 
     @app.get("/approvals")
     def approvals(
-        project: str, control: Annotated[Control, Depends(session)]
+        project: str, response: Response, control: Annotated[Control, Depends(session)],
+        after: str | None = None, limit: int = 100, summary: bool = False,
     ) -> list[Document]:
         control.human()
-        return control.pending(project)
+        items, cursor = control.pending_page(project, after=after, limit=limit, summary=summary)
+        if cursor is not None:
+            response.headers["X-Next-Cursor"] = cursor
+        return items
+
+    @app.get("/approvals/count")
+    def approval_count(project: str, control: Annotated[Control, Depends(session)]) -> Document:
+        control.human()
+        return control.pending_count(project)
 
     @app.get("/approvals/{ref}")
     def approval(
@@ -726,6 +735,8 @@ def application(
         spec = handler.spec(account)
         if command == "authorize" and spec.platform == "generic_website":
             return logins.start(control, project, account)
+        if command == "revoke" and spec.platform == "generic_website":
+            return logins.revoke(control, project, account)
         if command == "authorize" and spec.oauth_client_id:
             with handler.accounts.lease(account):
                 return begin(handler.accounts, spec)

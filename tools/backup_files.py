@@ -4,9 +4,12 @@ import hashlib
 import os
 import shutil
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 from core.attachments import file_sha256
+
+ModeObserver = Callable[[str, str], None]
 
 
 def checked_link(path: Path, target: str, boundary: Path) -> str:
@@ -18,7 +21,8 @@ def checked_link(path: Path, target: str, boundary: Path) -> str:
 
 
 def inventory(
-    path: Path, name: str, *, destination: Path | None = None, check_only: bool = False
+    path: Path, name: str, *, destination: Path | None = None, check_only: bool = False,
+    on_mode: ModeObserver | None = None,
 ) -> dict[str, str]:
     """Copy and hash from the same read. Record relative links without following them."""
     result: dict[str, str] = {}
@@ -26,6 +30,8 @@ def inventory(
 
     def visit(source: Path, key: str, dst: Path | None) -> None:
         mode = source.lstat().st_mode
+        if on_mode is not None and (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            on_mode(key, format(stat.S_IMODE(mode), "04o"))
         if stat.S_ISLNK(mode):
             target = os.readlink(source)
             digest = checked_link(source, target, boundary)

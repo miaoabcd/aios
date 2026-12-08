@@ -15,7 +15,7 @@ import {
   type Theme,
 } from "./lib/hooks";
 import { Agents } from "./pages/Agents";
-import { Approvals, type Approval } from "./pages/Approvals";
+import { Approvals } from "./pages/Approvals";
 import { Desktops } from "./pages/Desktops";
 import { Events, Publications, Sessions, Usage } from "./pages/Records";
 import { Models } from "./pages/Models";
@@ -303,10 +303,18 @@ function Console({
   const approvals = usePoll(
     project ? "approvals:" + project : "",
     (signal) =>
-      api<Approval[]>(scoped("/approvals", project), "GET", undefined, signal),
+      api<{ count: number; has_more: boolean }>(
+        scoped("/approvals/count", project),
+        "GET",
+        undefined,
+        signal,
+      ),
     5000,
   );
-  const waiting = approvals.data?.length ?? 0;
+  const waiting = approvals.data?.count ?? 0;
+  const waitingLabel = approvals.data?.has_more
+    ? waiting + "+"
+    : String(waiting);
   const principal = state.principal ?? "";
   const app = useMemo(
     () => ({
@@ -350,7 +358,7 @@ function Console({
 
   const pages: Record<string, () => ReactNode> = {
     tasks: () => <Tasks />,
-    approvals: () => <Approvals feed={approvals} />,
+    approvals: () => <Approvals key={project} refreshCount={approvals.reload} />,
     desktops: () => <Desktops />,
     agents: () => <Agents />,
     sessions: () => <Sessions />,
@@ -386,7 +394,7 @@ function Console({
           </span>
           {waiting > 0 && (
             <Button small onClick={() => navigate({ page: "approvals" })}>
-              待审批 <span className="count count-alert">{waiting}</span>
+              待审批 <span className="count count-alert">{waitingLabel}</span>
             </Button>
           )}
         </div>
@@ -426,7 +434,7 @@ function Console({
                     aria-current={page === key ? "page" : undefined}
                     title={
                       key === "approvals" && waiting
-                        ? `${waiting} 项待审批`
+                        ? `${waitingLabel} 项待审批`
                         : undefined
                     }
                     onClick={() => {
@@ -437,7 +445,7 @@ function Console({
                     {title}
                     {key === "approvals" && waiting > 0 && (
                       <span className="count count-alert" aria-hidden="true">
-                        {waiting}
+                        {waitingLabel}
                       </span>
                     )}
                   </button>
