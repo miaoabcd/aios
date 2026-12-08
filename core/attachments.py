@@ -47,9 +47,13 @@ def attachment_bytes(root: Path, reference: str, limit: int) -> bytes:
     return data
 
 
-def file_sha256(path: Path) -> str:
+def stream_sha256(stream: BinaryIO) -> str:
     checksum = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            checksum.update(block)
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        checksum.update(block)
     return checksum.hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return stream_sha256(stream)

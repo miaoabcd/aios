@@ -3,7 +3,7 @@
 import ipaddress
 import os
 import re
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
@@ -16,6 +16,7 @@ from core.locks import locked
 from core.resources import DesktopApp, private_resource_dir
 from core.team_policy import PolicyModel, digest, safe_name
 
+MAX_BROWSER_ORIGINS = 64
 LOCAL_SITE = "http://127.0.0.1:8787"
 
 
@@ -62,7 +63,7 @@ def browser_scope(project: str, resource: str, root: Path) -> str:
 class BrowserSites(PolicyModel):
     local: bool
     origins: tuple[Annotated[str, AfterValidator(https_origin)], ...] = Field(
-        max_length=64
+        max_length=MAX_BROWSER_ORIGINS
     )
 
     @field_validator("origins")
@@ -99,6 +100,11 @@ class PermissionEdit(PolicyModel):
 
 class PermissionView(PermissionEdit):
     local_sites: list[str]
+
+
+class SiteCapacity(ValueError):
+    def __init__(self):
+        super().__init__(f"该浏览器已达到 {MAX_BROWSER_ORIGINS} 个来源上限。请管理员移除不再需要的来源，再批准原申请。")
 
 
 class RevisionChanged(ValueError):
@@ -206,6 +212,7 @@ def grant_requested_site(
     key: str,
     origin: str,
     reference: str,
+    record_approval: Callable[[], None] | None = None,
 ) -> bool:
     """Apply a human decision exactly once, preserving concurrent administrator edits."""
     path = _path(root, project)
@@ -214,9 +221,15 @@ def grant_requested_site(
         sites = _view(defaults, saved).permissions.browsers[key]
         origin = https_origin(origin)
         if reference in saved.site_grants:
+            if record_approval is not None:
+                raise ValueError("Site request has already been decided")
             return origin in sites.origins
         origins = tuple(dict.fromkeys((*sites.origins, origin)))
+        if len(origins) > MAX_BROWSER_ORIGINS:
+            raise SiteCapacity()
         change = BrowserSites(local=sites.local, origins=origins)
+        if record_approval is not None:
+            record_approval()
         _write(
             path,
             StoredPermissions(

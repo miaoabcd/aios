@@ -19,6 +19,7 @@ from uuid import uuid4
 import yaml
 from typing_extensions import override
 
+from core.accounts import Accounts
 from core.documents import Document, document, load_document, string_field
 from core.emergency import state_dir
 from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
@@ -28,9 +29,10 @@ from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied
 from core.team_policy import PolicyModel, Proposal, TeamRequest
 from tools.linux_runtime import isolated_command
-from tools.team_gateway import TEAM_TOOLS
+from tools.team_gateway import TEAM_TOOLS, PublishReference
 from tools.team_skills import MASTER, ROOT, install
 from workflows.collaboration import Collaboration
+from workflows.publishing import Publishing
 
 PREFIX = "mcp__aios_orchestrator__"
 
@@ -53,8 +55,32 @@ def running(server: socketserver.BaseServer) -> Generator[None, None, None]:
 
 
 def plan_with_hermes(
-    team: Collaboration, req: TeamRequest, config: Path, policy: Path, task: Path
+    team: Collaboration,
+    req: TeamRequest,
+    config: Path,
+    policy: Path,
+    task: Path,
+    *,
+    publish_reference: str | None = None,
 ) -> Document:
+    action = None
+    if publish_reference is not None:
+        publisher = Publishing(Accounts(team.db, team.ctx, team.policy))
+        if (
+            not team.db.workflow_runs.find_one(team.scope, {"_id": 1})
+            or publisher.detail(publish_reference)["status"] != "REVIEWED"
+        ):
+            raise ValueError("An admitted run and reviewed draft are required")
+        action = publisher.action(publish_reference)
+
+    def receipt() -> Document | None:
+        if action is None or action.rows.find_one(action.scope, {"_id": 1}) is None:
+            return None
+        row = action.show()
+        return {key: row[key] for key in ("reference", "action_hash", "status")}
+
+    if existing := receipt():
+        return existing
     exe = team.policy.hermes_executable
     if exe is None:
         facts = list((Path.home() / ".hermes/installs").glob("*/facts.json"))
@@ -74,12 +100,20 @@ def plan_with_hermes(
     skills = {
         name: (ROOT / "skills" / name / "SKILL.md").read_text() for name in MASTER
     }
-    if team.db.workflow_runs.find_one(team.scope):
+    if action is None and team.db.workflow_runs.find_one(team.scope, {"_id": 1}):
         return team.status()
     allowed = load_allowed_operations(TEAM_TOOLS)
     secret = secrets.token_hex(24)
     faults: list[str] = []
     calls: list[str] = []
+
+    def finished() -> bool:
+        if action is not None:
+            return receipt() is not None
+        return team.db.workflow_runs.find_one(team.scope, {"_id": 1}) is not None or (
+            PREFIX + "submit_plan" in calls
+            and team.status().get("status") == "waiting_worker"
+        )
 
     class Model(BaseHTTPRequestHandler):
         @override
@@ -110,14 +144,8 @@ def plan_with_hermes(
                     raise ValueError("Hermes turn limit reached")
                 message: Document = {"role": "assistant"}
                 reason = "stop"
-                if (
-                    team.db.workflow_runs.find_one(team.scope)
-                    or (
-                        PREFIX + "submit_plan" in calls
-                        and team.status().get("status") == "waiting_worker"
-                    )
-                ):
-                    message["content"] = "Plan recorded."
+                if finished():
+                    message["content"] = "Request recorded."
                     calls.append("stop")
                 else:
                     history = query.get("messages")
@@ -132,13 +160,20 @@ def plan_with_hermes(
                             "supervisor": (ROOT / "config/TEAM_SOUL.md").read_text(),
                             "management_skills": skills,
                             "eligible": team.registry.inventory(req.data_class),
+                            **({"request_publish": publish_reference} if action is not None else {}),
                         },
                         ManagementCall,
                         tools=[document(t) for t in cast(list[object], offered)],
                         history=[document(m) for m in cast(list[object], history)],
                     )
                     if choice.name == PREFIX + "submit_plan":
+                        if action is not None:
+                            raise ValueError("This request is bound to a reviewed draft")
                         _ = Proposal.model_validate(choice.arguments)
+                    elif choice.name == PREFIX + "request_publish":
+                        reference = PublishReference.model_validate(choice.arguments).reference
+                        if publish_reference is not None and reference != publish_reference:
+                            raise ValueError("Draft reference differs from the requested approval")
                     elif choice.arguments:
                         raise ValueError(
                             "Management read accepts no caller identifiers"
@@ -191,11 +226,13 @@ def plan_with_hermes(
                     self.end_headers()
                     _ = self.wfile.write(raw)
             except ProjectDataDenied:
-                _ = team.waiting("waiting_policy")
+                if action is None:
+                    _ = team.waiting("waiting_policy")
                 faults.append("PROJECT_POLICY")
                 self.send_error(403, "Project data policy")
             except ProjectLimitReached as exc:
-                _ = team.waiting("waiting_budget", limit=exc.resource)
+                if action is None:
+                    _ = team.waiting("waiting_budget", limit=exc.resource)
                 faults.append("PROJECT_LIMIT")
                 self.send_error(429, "Project budget exhausted")
             except (ValueError, KeyError, TypeError, WaitingMaster) as exc:
@@ -224,6 +261,8 @@ def plan_with_hermes(
             "--task-file",
             str(task.resolve()),
         ]
+        if publish_reference is not None:
+            argv.extend(["--request-publish", publish_reference])
 
         class Broker(socketserver.StreamRequestHandler):
             @override
@@ -331,7 +370,7 @@ def plan_with_hermes(
                 ]
                 proc = subprocess.run(
                     command,
-                    input=req.objective,
+                    input=req.objective if publish_reference is None else f"Request human approval for reviewed draft {publish_reference} using request_publish.",
                     text=True,
                     cwd=private,
                     env={},
@@ -339,6 +378,10 @@ def plan_with_hermes(
                     timeout=90,
                     check=False,
                 )
+                if action is not None:
+                    if recorded := receipt():
+                        return recorded
+                    raise ValueError("Hermes did not record the requested publication approval")
                 if faults or not team.db.workflow_runs.find_one(team.scope):
                     # Never publish unverified Hermes stdout.
                     status = team.status()

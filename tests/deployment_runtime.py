@@ -10,6 +10,7 @@ from core.control import private_file
 from core.documents import Document, load_document, string_field
 from tests.workspace import WorkspaceTest
 from tools.local_deployment import DATABASE, database, mongo_uri, provision
+from tools.operations import instance, verify_instance
 
 
 class DeploymentTests(WorkspaceTest):
@@ -27,6 +28,7 @@ class DeploymentTests(WorkspaceTest):
                     )
                 ) as client,
             ):
+                stable_id = instance(client[DATABASE])
                 _ = client[DATABASE].markers.insert_one({"_id": "restart"})
             provision(self.root)
             self.assertEqual(private_file(root / "admin.token"), initial)
@@ -36,6 +38,13 @@ class DeploymentTests(WorkspaceTest):
                     mongo_uri(self.root, "reader", string_field(creds, "reader"))
                 ) as reader,
             ):
+                self.assertEqual(instance(reader[DATABASE]), stable_id)
+                with self.assertRaisesRegex(ValueError, "same standalone storage"):
+                    _ = verify_instance(
+                        reader["different_target"],
+                        {"format": 2, "database": DATABASE, "instance": stable_id},
+                        None,
+                    )
                 self.assertIsNotNone(
                     reader[DATABASE].markers.find_one({"_id": "restart"})
                 )

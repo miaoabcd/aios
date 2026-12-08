@@ -29,6 +29,7 @@ class Arguments(argparse.Namespace):
     password_file: Path | None = None
     web_port: int = 6080
     rfb_port: int = 5910
+    lease_file: Path | None = None
     browser_args: list[str] | None = None
     parent_netns: int | None = None
 
@@ -57,10 +58,12 @@ def child(
                     os.killpg(process.pid, signal.SIGKILL)
 
 
-def supervise(processes: list[subprocess.Popen[bytes]]) -> NoReturn:
+def supervise(processes: list[subprocess.Popen[bytes]], lease: Path | None = None) -> NoReturn:
     started_epoch = epoch()
     while all(process.poll() is None for process in processes):
         check_running()
+        if lease is not None and not lease.is_file():
+            raise RuntimeError("Desktop membership revoked")
         if started_epoch != epoch():
             raise RuntimeError("Desktop lease predates emergency stop")
         time.sleep(0.2)
@@ -149,6 +152,21 @@ def start(desktop: Desktop, parent_netns: int | None = None) -> None:
         supervise([xserver, session])
 
 
+def owns_listener(pid: int, port: int) -> bool:
+    """Verify readiness against the Linux listener owned by this child."""
+    proc = Path("/proc") / str(pid)
+    try:
+        sockets = {os.readlink(fd) for fd in (proc / "fd").iterdir()}
+        return any(
+            fields[1] == f"0100007F:{port:04X}" and fields[3] == "0A"
+            and f"socket:[{fields[9]}]" in sockets
+            for line in (proc / "net/tcp").read_text().splitlines()[1:]
+            if len(fields := line.split()) >= 10
+        )
+    except FileNotFoundError:
+        return False
+
+
 def viewer(desktop: Desktop, args: Arguments) -> None:
     password = args.password_file
     if (
@@ -222,6 +240,9 @@ def viewer(desktop: Desktop, args: Arguments) -> None:
         )
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and vnc.poll() is None:
+            if not owns_listener(vnc.pid, args.rfb_port):
+                time.sleep(0.05)
+                continue
             try:
                 with socket.create_connection(
                     ("127.0.0.1", args.rfb_port), timeout=0.3
@@ -229,7 +250,8 @@ def viewer(desktop: Desktop, args: Arguments) -> None:
                     if probe.recv(12).startswith(b"RFB "):
                         break
             except OSError:
-                time.sleep(0.05)
+                pass
+            time.sleep(0.05)
         else:
             raise RuntimeError("VNC failed to start")
         web = services.enter_context(
@@ -243,7 +265,17 @@ def viewer(desktop: Desktop, args: Arguments) -> None:
                 desktop,
             )
         )
-        supervise([vnc, web])
+        deadline = time.monotonic() + 5
+        while not owns_listener(web.pid, args.web_port):
+            if web.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("noVNC failed to start")
+            time.sleep(0.05)
+        if args.lease_file is not None:
+            _ = services.callback(args.lease_file.unlink, missing_ok=True)
+            if not args.lease_file.is_file():
+                raise RuntimeError("Desktop membership revoked")
+            print("READY", flush=True)
+        supervise([vnc, web], args.lease_file)
 
 
 def main() -> None:
@@ -258,6 +290,7 @@ def main() -> None:
     _ = parser.add_argument("--password-file", type=Path)
     _ = parser.add_argument("--web-port", type=int, default=6080)
     _ = parser.add_argument("--rfb-port", type=int, default=5910)
+    _ = parser.add_argument("--lease-file", type=Path, help=argparse.SUPPRESS)
     _ = parser.add_argument("--browser-args", nargs=argparse.REMAINDER)
     _ = parser.add_argument("--parent-netns", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(namespace=Arguments())

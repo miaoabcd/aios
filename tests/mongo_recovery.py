@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
@@ -23,11 +24,13 @@ from pymongo.database import Database
 from pymongo.errors import OperationFailure
 from typing_extensions import TypedDict, Unpack
 
+from core.attachments import file_sha256
 from core.documents import Document, document, load_document, string_field
 from tests.workspace import WorkspaceTest, override
 from tools.telegram_ingress import TelegramRoutes, load_telegram_context, receive_update
 from tools.telegram_reply import build_reply
 from workers.reply import review_prompt
+from workflows.artifacts import verified_review_input
 from workflows.mongo_recovery import FixState, MongoFixWorkflow, RecoveryError
 from workflows.pipeline import LocalWorker, ReviewEvidence
 from workflows.plans import LocalPlanSubmission, ProjectBinding, RequestContext
@@ -201,6 +204,28 @@ class MongoRecoveryTests(AuthenticatedMongoTestCase):
         self.assertEqual(checkpoint.next, ("prepare",))
         self.assertFalse((self.root / "reviewer/starts").exists())
         return self.root / "logs" / string_field(prepared, "run_dir")
+
+    def test_large_test_logs_are_verified_with_bounded_memory(self):
+        run = self.crash_with_verified_files()
+        record = self.db.executions.find_one({"_id": f"{self.run_id}/prepare"})
+        assert record
+        saved = document(record["result"])
+        hashes = document(saved["artifacts"])
+        log_name = next(k for k in hashes if k.endswith("/stdout.log"))
+        log = run / log_name
+        with log.open("wb") as stream:
+            _ = stream.truncate(16 * 1024 * 1024)
+        saved["artifacts"] = {**hashes, log_name: file_sha256(log)}
+        tracemalloc.start()
+        try:
+            _ = verified_review_input(run.parent, saved)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 4 * 1024 * 1024)
+        finally:
+            tracemalloc.stop()
+        with log.open("ab") as stream:
+            _ = stream.write(b"changed")
+        with self.assertRaisesRegex(RecoveryError, "changed artifact"):
+            _ = verified_review_input(run.parent, saved)
 
     def test_restart_delivers_the_same_verified_fix_once(self):
         run = self.crash_with_verified_files()

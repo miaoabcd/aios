@@ -38,7 +38,9 @@ class Arguments(argparse.Namespace):
     reuse_sessions: bool = False
 
 
-def execute(db: Database[Document], config: Config, args: Arguments) -> Document:
+def execute(
+    db: Database[Document], config: Config, args: Arguments, *, recover: bool = True
+) -> Document:
     action = args.action
     workers = config.registry()
     scope: Document = {"project_id": args.project, "principal_id": config.principal_id}
@@ -159,7 +161,8 @@ def execute(db: Database[Document], config: Config, args: Arguments) -> Document
         return {**receipt, "scheduler": document(saved["queue"])["state"]}
     if action == "work":
         while True:
-            scheduler.recover()
+            if recover:
+                scheduler.recover()
             resume_site_requests(db, config, args.project)
             pending: Document = {**scope, "queue.state": "queued"}
             if config.team_policy is None:
@@ -183,11 +186,11 @@ def execute(db: Database[Document], config: Config, args: Arguments) -> Document
                         config.timeout,
                     )
                     outcome = scheduler.run(
-                        context, {}, timeout=config.timeout, team_execute=team.execute
+                        context, {}, timeout=config.timeout, team_execute=team.execute, recover=False
                     )
                 else:
                     context, _ = config.lookup(db, args.project, run_id)
-                    outcome = scheduler.run(context, workers, timeout=config.timeout)
+                    outcome = scheduler.run(context, workers, timeout=config.timeout, recover=False)
                 if outcome != "not_claimed":
                     if args.once:
                         return {"run_id": run_id, "status": outcome}

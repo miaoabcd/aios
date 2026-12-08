@@ -296,7 +296,7 @@ export function Usage() {
             />
             <p className="hint border-t border-line px-4 py-2.5">
               {partial &&
-                `明细只列出最近的 ${listed.calls.toLocaleString()} 次调用和 ${listed.stages.toLocaleString()} 个阶段，上方合计覆盖整个项目。`}
+                `明细只列出最近的 ${listed.calls.toLocaleString()} 次调用和 ${listed.stages.toLocaleString()} 个阶段，上方合计包含当前主体在该项目的全部任务及由项目预算支付的模型探测。`}
               Worker 阶段没有 Token 记录，这里只统计阶段数。
             </p>
           </>

@@ -1,6 +1,7 @@
 """Recover a verified local fix with a MongoDB execution ledger and LangGraph checkpoints."""
 
 import hashlib
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
@@ -17,6 +18,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from typing_extensions import NotRequired, Required, TypedDict
 
+from core.attachments import file_sha256
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import Document, document, string_field
 from core.emergency import stopped
@@ -164,8 +166,9 @@ class MongoFixWorkflow:
         if not self.executions.find_one({"_id": operation}, {"_id": 1}):
             self._reserve(run_id, stage)
         guard = self.lease.stage_fields() if self.lease is not None else {}
+        owner = self.runs.find_one({"_id": run_id}, {"_id": 0, "principal_id": 1, "project_id": 1}) or {}
         try:
-            _ = self.executions.insert_one({"_id": operation, "run_id": run_id, "stage": stage,
+            _ = self.executions.insert_one({**owner, "created_at": time.time(), "_id": operation, "run_id": run_id, "stage": stage,
                                         "state": "started", **guard})
         except DuplicateKeyError:
             self._check_cancel(run_id)
@@ -250,7 +253,7 @@ class MongoFixWorkflow:
                      result.before.stdout_path, result.before.stderr_path, result.after.stdout_path,
                      result.after.stderr_path)
             with running_verifier(result.run_dir):
-                saved["artifacts"] = {str(p.relative_to(result.run_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
+                saved["artifacts"] = {str(p.relative_to(result.run_dir)): file_sha256(p)
                                       for p in paths}
         return saved
 
@@ -289,7 +292,7 @@ class MongoFixWorkflow:
                 with stdout.with_name("review.txt").open("xb") as stream:
                     _ = stream.write(opinion)
                 result.update(status="review_received", text_sha256=hashlib.sha256(opinion).hexdigest(),
-                              stdout_sha256=hashlib.sha256(stdout.read_bytes()).hexdigest(),
+                              stdout_sha256=file_sha256(stdout),
                               input_sha256=hashlib.sha256(materials.encode()).hexdigest())
             return result
 

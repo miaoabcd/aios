@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -15,14 +16,23 @@ from typing import cast
 
 from pymongo import MongoClient
 
-from core.control import Access, Control, private_file
+from core.attachments import file_sha256
+from core.control import Access, finish_withdrawal, private_file
 from core.controller_config import Config
 from core.documents import Document, load_document, string_field
 from core.emergency import private_state_dir, stopped
 from core.locks import locked
 from core.team_policy import Management
+from tools.dispatch import (
+    authorized_config,
+    dispatch_indexes,
+    health_projects,
+    identities,
+    plan_next,
+    scopes,
+)
 from tools.local_tasks import Arguments, execute
-from tools.operations import backup
+from tools.operations import backup, manifest, preflight_backup, prune_scheduled
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = (
@@ -120,52 +130,45 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
         ttl=cfg.lease_seconds,
         resource_root=cfg.resource_root,
     )
+    dispatch_indexes(db)
     if name == "orchestrator":
         while True:
             scheduler.recover()
+            if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
+                finish_withdrawal(db, access)
             time.sleep(1)
 
     finishing = threading.Event()
+    actors = identities(access)
 
-    from workflows.drive_delivery import deliver_next, due_deliveries
+    from workflows.drive_delivery import deliver_next
 
-    _ = db.workflow_runs.create_index(
-        [("drive_delivery.state", 1), ("drive_delivery.next", 1)],
-        partialFilterExpression={"drive_delivery.state": {"$exists": True}},
-    )
-
-    def consume(*, delivery: bool = False) -> None:
-        actors = {
-            a.principal: a for a in [*access.tokens.values(), *access.telegram.values()]
-        }
+    def consume(*, delivery: bool = False, planning: bool = False) -> None:
         while not finishing.is_set():
             found = False
-            if delivery and not db.workflow_runs.find_one(due_deliveries(), {"_id": 1}):
-                _ = finishing.wait(2)
-                continue
             if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
-                for actor in actors.values():
-                    ctl = Control(db, cfg, policy, actor)
-                    for project in ctl.projects():
-                        try:
-                            project_cfg = ctl.config(project)
-                        except PermissionError:
-                            # A superuser may withdraw the assignment after this iteration's listing.
+                if planning:
+                    found = plan_next(db, cfg, policy, access)
+                else:
+                    for principal, project in scopes(db, delivery=delivery):
+                        project_cfg = authorized_config(db, cfg, policy, actors.get(principal, []), project)
+                        if project_cfg is None:
                             continue
                         if delivery:
                             found = deliver_next(db, project_cfg, project) or found
-                            continue
-                        result = execute(
-                            db,
-                            project_cfg,
-                            Arguments(action="work", project=project, once=True),
-                        )
-                        found = found or result.get("status") != "idle"
+                        else:
+                            result = execute(
+                                db, project_cfg,
+                                Arguments(action="work", project=project, once=True),
+                                recover=False,
+                            )
+                            found = result.get("status") != "idle" or found
             _ = finishing.wait(0.2 if found else 1)
 
-    with ThreadPoolExecutor(max_workers=cfg.capacity + 1) as pool:
+    with ThreadPoolExecutor(max_workers=cfg.capacity + 2) as pool:
         jobs = [pool.submit(consume) for _ in range(cfg.capacity)]
         jobs.append(pool.submit(consume, delivery=True))
+        jobs.append(pool.submit(consume, planning=True))
         try:
             for job in wait(jobs, return_when=FIRST_EXCEPTION).done:
                 job.result()
@@ -222,6 +225,8 @@ def run(name: str) -> None:
                 _ = mongo.get_default_database().command("ping")
                 count = 0
                 if not stopped():
+                    from core.history import maintain
+                    from core.model_manager import recover_model_budgets
                     from tools.team import Arguments as TeamArguments
                     from tools.team import execute as team_execute
 
@@ -231,18 +236,22 @@ def run(name: str) -> None:
                     policy = Management.model_validate_json(
                         Path(os.environ["AIOS_TEAM_POLICY"]).read_bytes()
                     )
-                    if cfg.projects:
+                    access = Access.model_validate_json(private_file(Path(os.environ["AIOS_ACCESS_FILE"])))
+                    db = mongo.get_default_database()
+                    _ = maintain(db, batches=1)
+                    _ = recover_model_budgets(db)
+                    for project_cfg, project in health_projects(db, cfg, policy, access):
                         result = team_execute(
-                            mongo.get_default_database(),
-                            cfg,
+                            db,
+                            project_cfg,
                             policy,
                             TeamArguments(
-                                project=next(iter(cfg.projects)),
+                                project=project,
                                 request="scheduled-health",
                                 command="refresh-health",
                             ),
                         )
-                        count = len(cast(list[object], result["checks"]))
+                        count += len(cast(list[object], result["checks"]))
                 print(
                     json.dumps(
                         {"stopped": stopped(), "mongo": "ready", "probes": count}
@@ -254,6 +263,9 @@ def run(name: str) -> None:
 
 def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
     root = private_state_dir()
+    keep = int(os.environ.get("AIOS_BACKUP_KEEP", "7"))
+    if keep < 1:
+        raise ValueError("AIOS_BACKUP_KEEP must be at least one")
     with locked(root / "backup-schedule.lock", wait=False):
         flag = root / "MAINTENANCE"
         managed = (
@@ -267,6 +279,10 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
         prior = flag.read_text().splitlines() if flag.exists() else []
         if any(unit not in {name + ".service" for name in managed} for unit in prior):
             raise ValueError("Unexpected maintenance record")
+        if not flag.exists():
+            with MongoClient[Document](os.environ["AIOS_MONGO_URI"], serverSelectionTimeoutMS=5000) as mongo:
+                preflight_backup(mongo.get_default_database(), dest, files)
+        maintenance_start = time.monotonic()
         flag.touch(mode=0o600)
         active: list[str] = list(prior)
         try:
@@ -302,13 +318,23 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
                 _ = journal.write_text("\n".join(active))
                 _ = journal.replace(flag)
                 _ = subprocess.run(["systemctl", "--user", "stop", *active], check=True)
-            backup(os.environ["AIOS_MONGO_URI"], dest, files)
+            backup(os.environ["AIOS_MONGO_URI"], dest, files, scheduled=True)
         finally:
             if active:
                 _ = subprocess.run(
                     ["systemctl", "--user", "start", *active], check=True
                 )
             flag.unlink(missing_ok=True)
+        downtime = time.monotonic() - maintenance_start
+        # Validate on disk with writers running, before retiring any earlier recovery point.
+        record = load_document((dest / "manifest.json").read_bytes())
+        if manifest(dest / "data") != record["sha256"]:
+            raise ValueError("Latest scheduled snapshot failed verification; older backups retained")
+        _ = (dest / "verified.sha256").write_text(file_sha256(dest / "manifest.json"))
+        retired = prune_scheduled(dest, keep)
+        print(json.dumps({"backup": str(dest), "maintenance_seconds": round(downtime, 2),
+                          "bytes": sum(p.stat().st_size for p in dest.rglob("*") if not p.is_symlink() and p.is_file()),
+                          "free_bytes": shutil.disk_usage(dest).free, "retired": retired}))
 
 
 def main() -> None:

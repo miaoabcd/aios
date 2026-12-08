@@ -8,13 +8,15 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from api.main import application
-from core.browser_access import resume_site_requests
+from core.browser_access import SitePermissionsBusy, resume_site_requests
 from core.control import Access, Control, Identity
 from core.documents import document, string_field
 from core.project_permissions import (
+    MAX_BROWSER_ORIGINS,
     BrowserSites,
     PermissionEdit,
     Permissions,
+    SiteCapacity,
     allows_navigation,
     grant_requested_site,
     session_permissions,
@@ -235,6 +237,41 @@ class BrowserApprovalTests(CollaborationFixture):
             replay_origin,
             admin.permissions("p").permissions.browsers["browser:alpha"].origins,
         )
+
+        _, full_ref, full_sha = submit("last-site-slot", "https://8.8.4.4")
+        sites = tuple(
+            f"https://site-{i}.example.org" for i in range(MAX_BROWSER_ORIGINS)
+        )
+
+        def set_sites(origins: tuple[str, ...]) -> None:
+            _ = admin.permissions(
+                "p",
+                PermissionEdit(
+                    revision=admin.permissions("p").revision,
+                    permissions=Permissions(
+                        browsers={
+                            "browser:alpha": BrowserSites(local=False, origins=origins)
+                        },
+                        desktops={},
+                    ),
+                ),
+            )
+
+        set_sites(sites)
+        decision = ctl.approval("p", full_ref)
+        with self.assertRaises(SiteCapacity):
+            _ = decision.decide("approve", full_sha)
+        self.assertEqual(decision.show()["status"], "WAITING_APPROVAL")
+        set_sites(sites[:-1])
+        with session_permissions(settings, "p"), self.assertRaises(SitePermissionsBusy):
+            _ = decision.decide("approve", full_sha)
+        self.assertEqual(decision.decide("approve", full_sha)["status"], "APPROVED")
+        self.assertEqual(
+            len(admin.permissions("p").permissions.browsers["browser:alpha"].origins),
+            MAX_BROWSER_ORIGINS,
+        )
+        with self.assertRaises(ValueError):
+            _ = decision.decide("approve", full_sha)
 
     def test_only_public_https_origins_can_be_requested(self):
         self.assertTrue(

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pymongo.database import Database
 
 from core.documents import Document, string_field
-from core.emergency import state_dir
+from core.emergency import check_restore_files, state_dir
 from core.project_permissions import BrowserSites, Permissions
 from core.resources import DEFAULT_DESKTOP_APPS, DesktopApp, default_resource_root
 from workers.mcp import StdioTool
@@ -183,6 +183,7 @@ class Config(BaseModel):
         }
 
     def context(self, project: str, request: str) -> RequestContext:
+        check_restore_files()
         binding = self.projects.get(project)
         if (
             binding is None

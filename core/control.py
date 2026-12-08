@@ -6,6 +6,10 @@ import json
 import os
 import subprocess
 import tempfile
+import time
+from collections.abc import Iterator
+from heapq import nlargest
+from itertools import islice
 from pathlib import Path
 
 from pydantic import Field, TypeAdapter
@@ -18,7 +22,14 @@ from core.approvals import Approval
 from core.browser_access import SiteApproval
 from core.controller_config import Config, ProjectTools, managed_projects_root
 from core.documents import Document, document, is_document, string_field
-from core.emergency import action_window, private_state_dir, stop_jobs
+from core.emergency import (
+    action_window,
+    check_restore_files,
+    private_state_dir,
+    stop_jobs,
+)
+from core.google_drive import delivery_access
+from core.history import BATCH, UsageHistoryPending
 from core.identifiers import Name
 from core.locks import locked
 from core.model_manager import PROBE, ModelManager
@@ -125,6 +136,67 @@ def _new_project_directory(
         _ = marker.write_bytes(owner_key.encode())
         return path
     raise ValueError("The project directory names are already in use")
+
+
+def _withdraw_work(db: Database[Document], principal: str, project: str, access: Access) -> None:
+    """Finish unstarted work; a running stage acknowledges cancellation itself."""
+    scope: Document = {"principal_id": principal, "project_id": project}
+    with locked(private_state_dir() / "team-admission.lock"):
+        waiting = ["received", "waiting_worker", "waiting_master", "waiting_policy", "waiting_budget"]
+        for row in db.team_requests.aggregate([
+            {"$match": {**scope, "admitted": {"$in": [False, None]}, "status": {"$in": waiting}}},
+            {"$lookup": {"from": "workflow_runs", "localField": "_id", "foreignField": "_id",
+                         "pipeline": [{"$project": {"_id": 1}}], "as": "run"}},
+            {"$match": {"run.0": {"$exists": False}}}, {"$project": {"_id": 1}},
+        ]):
+            _ = db.team_requests.update_one(
+                {"_id": row["_id"]},
+                {"$set": {"status": "cancelled", "closed_by": "membership_revoked"},
+                 "$unset": {"planning": ""}},
+            )
+        # A claim moves queued to running atomically. Classify the row in the same update
+        # so a claimant cannot slip between separate updates for the two states.
+        running = {"$eq": ["$queue.state", "running"]}
+        _ = db.workflow_runs.update_many(
+            {**scope, "decision": {"$ne": "finished"},
+             "queue.state": {"$in": ["running", "queued", "paused", "waiting_site", *waiting[1:]]}},
+            [{"$set": {
+                "decision": {"$cond": [running, "cancel_requested", "cancelled"]},
+                "queue.state": {"$cond": [running, "running", "done"]},
+                "queue.outcome": {"$cond": [running, "$queue.outcome", "cancelled"]},
+                "closed_by": "membership_revoked",
+            }}],
+        )
+        _ = db.workflow_runs.update_many(
+            {**scope, "queue.site.status": {"$in": ["APPROVED", "WAITING_APPROVAL"]}},
+            {"$set": {"queue.site.status": "INVALIDATED"}},
+        )
+    # An upload already at the provider finishes and records its receipt before withdrawal returns.
+    with delivery_access(principal, project, shared=False):
+        _ = db.workflow_runs.update_many(
+            {**scope, "drive_delivery.state": {"$in": ["pending", "retry", "needs_authorization"]}},
+            {"$set": {"drive_delivery.state": "blocked", "drive_delivery.error": "Project membership revoked"}},
+        )
+
+    _ = db.bot_jobs.update_many(
+        {"project": project, "done": {"$ne": True}, "bot_id": access.bot_id, "$or": [
+            {"principal": principal}, {"chat": {"$in": [int(chat) for chat, who in access.telegram.items()
+                                                       if chat.isdecimal() and who.principal == principal]}},
+        ]},
+        {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}},
+    )
+
+
+def finish_withdrawal(db: Database[Document], access: Access) -> None:
+    """Complete an interrupted withdrawal (including withdrawals made by older controllers)."""
+    pending: Document = {"assigned": False, "work_closed": {"$ne": True}}
+    row = db.project_assignments.find_one(pending)
+    if row is None:
+        return
+    with locked(private_state_dir() / "create-project.lock"):
+        if db.project_assignments.find_one({**pending, "_id": row["_id"]}, {"_id": 1}):
+            _withdraw_work(db, string_field(row, "principal"), string_field(row, "name"), access)
+            _ = db.project_assignments.update_one({"_id": row["_id"]}, {"$set": {"work_closed": True}})
 
 
 class Control:
@@ -252,6 +324,10 @@ class Control:
             )
         return members
 
+    @staticmethod
+    def viewer_leases(principal: str, project: str) -> Path:
+        return private_state_dir() / "viewer-leases" / digest([principal, project])
+
     def assign(
         self, project: str, principal: str, assigned: bool, access: Access
     ) -> Document:
@@ -288,6 +364,12 @@ class Control:
                 )
             ):
                 raise ValueError("This user has a different project with the same name")
+            if not assigned:
+                for lease in self.viewer_leases(principal, name).glob("*.lease"):
+                    lease.unlink(missing_ok=True)
+            if assigned and previous and not previous["assigned"] and not previous.get("work_closed"):
+                # Finish any withdrawal interrupted before the grant becomes usable again.
+                _withdraw_work(self.db, principal, name, access)
             _ = self.db.project_assignments.update_one(
                 {"_id": key},
                 {
@@ -296,10 +378,14 @@ class Control:
                         "name": name,
                         "owner": owner,
                         "assigned": assigned,
+                        "work_closed": False,
                     }
                 },
                 upsert=True,
             )
+            if not assigned:
+                _withdraw_work(self.db, principal, name, access)
+                _ = self.db.project_assignments.update_one({"_id": key}, {"$set": {"work_closed": True}})
         return receipt
 
     def create(self, name: str) -> Document:
@@ -378,6 +464,7 @@ class Control:
         return {"project_id": name, "directory": str(base)}
 
     def config(self, project: str) -> Config:
+        check_restore_files(self.db)
         name = safe_name(project)
         row = self._project_source(name)
         if row is None:
@@ -517,22 +604,43 @@ class Control:
         )
 
     def submit(
-        self, project: str, request: str, task: TeamRequest, *, planned: bool = False
+        self, project: str, request: str, task: TeamRequest, *, planned: bool = False,
+        telegram_chat: int | None = None, retry_planning: bool = False, dispatching: bool = False,
     ) -> Document:
-        config = self.config(project)
-        team = Collaboration(
-            self.db, config.context(project, request), self.policy, config.timeout
-        )
-        kind = task.task_kind()
-        if not task.resources and kind in ("browser", "desktop"):
-            matches = [
-                k
-                for k in config.project_tools.get(project, {})
-                if k.startswith(kind + ":")
-            ]
-            if len(matches) == 1:
-                task = task.model_copy(update={"resources": tuple(matches)})
-        task = team.intent(task)
+        # Register the request while membership is stable. Remote model calls run after release.
+        with locked(private_state_dir() / "create-project.lock", shared=True):
+            config = self.config(project)
+            team = Collaboration(
+                self.db, config.context(project, request), self.policy, config.timeout
+            )
+            kind = task.task_kind()
+            if not task.resources and kind in ("browser", "desktop"):
+                matches = [
+                    k for k in config.project_tools.get(project, {})
+                    if k.startswith(kind + ":")
+                ]
+                if len(matches) == 1:
+                    task = task.model_copy(update={"resources": tuple(matches)})
+            task = team.intent(task)
+            if telegram_chat is not None:
+                if not self.db.workflow_runs.find_one(team.scope, {"_id": 1}):
+                    condition: Document = {**team.scope, "status": {"$ne": "cancelled"}}
+                    condition["planning.state"] = (
+                        {"$nin": ["queued", "running"]} if retry_planning else {"$exists": False}
+                    )
+                    _ = self.db.team_requests.update_one(
+                        condition,
+                        {"$set": {"planning": {"state": "queued", "attempts": 0, "next": time.time(),
+                                               "chat": telegram_chat}}},
+                    )
+                return team.status()
+            if self.db.workflow_runs.find_one(team.scope, {"_id": 1}) and not planned:
+                return team.status()
+            intake = self.db.team_requests.find_one(team.scope, {"status": 1, "planning.state": 1}) or {}
+            if intake.get("status") == "cancelled" or (
+                not planned and not dispatching and document(intake.get("planning", {})).get("state") in ("queued", "running")
+            ):
+                return team.status()
         if not planned and self.policy.primary:
             from tools.hermes_team import plan_with_hermes
 
@@ -584,28 +692,59 @@ class Control:
             pending["input.objective"] = 1
 
         def requests(status: object, limit: int) -> list[Document]:
-            return list(
+            match: Document = {**scope, "status": status}
+            tail: list[Document] = [
+                # The crash window between inserting a run and marking its intake
+                # affects only unmarked requests. Old admitted history is indexed out.
+                {
+                    "$lookup": {
+                        "from": "workflow_runs",
+                        "localField": "_id",
+                        "foreignField": "_id",
+                        "pipeline": [{"$project": {"_id": 1}}],
+                        "as": "run",
+                    }
+                },
+                {"$match": {"run.0": {"$exists": False}}},
+                *([{"$limit": limit}] if limit else []),
+                {"$project": pending},
+            ]
+            rows = list(
                 self.db.team_requests.aggregate(
                     [
-                        {"$match": {**scope, "status": status}},
-                        # After admission the run is the task; its intake record is history.
-                        {
-                            "$lookup": {
-                                "from": "workflow_runs",
-                                "localField": "_id",
-                                "foreignField": "_id",
-                                "pipeline": [{"$project": {"_id": 1}}],
-                                "as": "run",
-                            }
-                        },
-                        {"$match": {"run.0": {"$exists": False}}},
-                        *([{"$limit": limit}] if limit else []),
-                        {"$project": pending},
-                    ],
-                    # Intake records carry no time, so insertion order stands in for it.
-                    hint={"$natural": -1},
+                        {"$match": {**match, "admitted": False}},
+                        {"$sort": {"received_at": -1, "storage_order": -1}},
+                        *tail,
+                    ]
                 )
             )
+            legacy = {**match, "admitted": {"$exists": False}}
+            if not limit or len(rows) < limit:
+                # Until maintenance backfills older requests, use the project's
+                # index, bounded run-ID pages and MongoDB's original insertion order.
+                def unadmitted() -> Iterator[tuple[int, Document]]:
+                    with self.db.team_requests.find(
+                        legacy, pending, show_record_id=True
+                    ) as cursor:
+                        while batch := list(islice(cursor, BATCH)):
+                            run_ids = {
+                                r["_id"]
+                                for r in self.db.workflow_runs.find(
+                                    {"_id": {"$in": [item["_id"] for item in batch]}},
+                                    {"_id": 1},
+                                )
+                            }
+                            for item in batch:
+                                if item["_id"] not in run_ids:
+                                    yield int(str(item.pop("$recordId", 0))), item
+
+                old = (
+                    nlargest(limit - len(rows), unadmitted(), key=lambda pair: pair[0])
+                    if limit
+                    else sorted(unadmitted(), key=lambda pair: pair[0], reverse=True)
+                )
+                rows.extend(item for _, item in old)
+            return rows[:limit] if limit else rows
 
         def runs(state: Document, limit: int) -> list[Document]:
             found = self.db.workflow_runs.find({**scope, "queue.state": state}, fields)
@@ -625,9 +764,7 @@ class Control:
             if len(found) > _TASK_HISTORY
         }
         del dropped[_TASK_HISTORY:], finished[_TASK_HISTORY:]
-        newest = {
-            row["_id"]: row for row in (*waiting, *dropped, *active, *finished)
-        }
+        newest = {row["_id"]: row for row in (*waiting, *dropped, *active, *finished)}
         rows = [
             row
             for row in (*active, *finished, *waiting, *dropped)
@@ -635,40 +772,120 @@ class Control:
         ]
         return [_task_summary(row) for row in rows] if summary else rows, older
 
-    def task_ids(self, project: str) -> list[object]:
-        """Every request and run of the project, however old."""
+    def task_count(self, project: str) -> int:
         scope = self.scope(project)
-        return list(
-            {
-                row["_id"]
-                for rows in (self.db.workflow_runs, self.db.team_requests)
-                for row in rows.find(scope, {"_id": 1})
-            }
+        empty: Document = {}
+        # Admission moves a request into workflow_runs under this same lock.
+        with locked(private_state_dir() / "team-admission.lock", shared=True):
+            pending = next(
+                self.db.team_requests.aggregate(
+                    [
+                        {"$match": {**scope, "admitted": {"$in": [False, None]}}},
+                        {
+                            "$lookup": {
+                                "from": "workflow_runs",
+                                "localField": "_id",
+                                "foreignField": "_id",
+                                "pipeline": [{"$project": {"_id": 1}}],
+                                "as": "run",
+                            }
+                        },
+                        {"$match": {"run.0": {"$exists": False}}},
+                        {"$count": "n"},
+                    ]
+                ),
+                empty,
+            )
+            return self.db.workflow_runs.count_documents(scope) + int(
+                str(pending.get("n", 0))
+            )
+
+    def _model_sources(self, project: str) -> tuple[Document, Document, Document]:
+        ctx = self.context(project)
+        budget = ProjectBudget(self.db, project, ctx.project, ctx.artifact_root)
+        scope = {"principal_id": ctx.principal_id, "project_id": ctx.project_id}
+        return (
+            {"budget": budget.key},
+            {**scope, "selection_reason": {"$ne": PROBE}},
+            {**scope, "selection_reason": PROBE, "budget": {"$type": "null"}},
         )
 
     def model_calls(self, project: str) -> Document:
-        """Match the project's planning-model calls.
+        return {"$or": list(self._model_sources(project))}
 
-        A call for a task is found through its run. A probe serves no task: its record names the
-        project budget it spent. `claim_probes` gives older records theirs.
-        """
-        ctx = self.context(project)
-        budget = ProjectBudget(self.db, project, ctx.project, ctx.artifact_root)
-        return {
-            "$or": [
-                {"budget": budget.key},
-                # For a short time a probe named its principal and project instead. One that
-                # left no charge has no budget to be claimed for, and keeps that attribution.
-                # One that a budget paid for belongs to that budget alone.
-                {**self.scope(project), "budget": None},
-                # A run is named after its request alone, so a later task can share the run of
-                # an earlier probe. The probe is not that task's call.
+    def model_call_pipeline(
+        self, project: str, *, recent: int | None = None
+    ) -> list[Document]:
+        scope = self.scope(project)
+        if self.db.model_usage.find_one(
+            {"selection_reason": PROBE, "budget": {"$exists": False}}, {"_id": 1}
+        ):
+            raise UsageHistoryPending("Historical usage attribution is being upgraded")
+        charged, ordinary, uncharged_probe = self._model_sources(project)
+        latest: list[Document] = (
+            [{"$sort": {"started": -1, "_id": -1}}, {"$limit": recent}]
+            if recent
+            else []
+        )
+        # A detail page stops at its limit on each index. Summaries use a single
+        # match so the server can stream the matching documents into its $group.
+        direct: list[Document] = [
+            {"$match": {"$or": [charged, ordinary, uncharged_probe]}}
+        ]
+        if recent:
+            scoped = {
+                **scope,
+                "budget": {"$ne": charged["budget"]},
+                "$or": [ordinary, uncharged_probe],
+            }
+            direct = [
+                {"$match": charged},
+                *latest,
                 {
-                    "run_id": {"$in": self.task_ids(project)},
-                    "selection_reason": {"$ne": PROBE},
+                    "$unionWith": {
+                        "coll": "model_usage",
+                        "pipeline": [{"$match": scoped}, *latest],
+                    }
                 },
             ]
+        legacy_match: Document = {
+            "principal_id": {"$exists": False},
+            "selection_reason": {"$ne": PROBE},
+            "scope_checked": {"$ne": True},
         }
+        if not self.db.model_usage.find_one(legacy_match, {"_id": 1}):
+            return [*direct, *latest]
+        legacy: list[Document] = [{"$match": legacy_match}]
+        for collection in ("team_requests", "workflow_runs"):
+            legacy.append(
+                {
+                    "$lookup": {
+                        "from": collection,
+                        "localField": "run_id",
+                        "foreignField": "_id",
+                        "pipeline": [{"$match": scope}, {"$project": {"_id": 1}}],
+                        "as": collection,
+                    }
+                }
+            )
+        legacy.extend(
+            [
+                {
+                    "$match": {
+                        "$or": [
+                            {"team_requests.0": {"$exists": True}},
+                            {"workflow_runs.0": {"$exists": True}},
+                        ]
+                    }
+                },
+                {"$unset": ["team_requests", "workflow_runs"]},
+            ]
+        )
+        return [
+            *direct,
+            {"$unionWith": {"coll": "model_usage", "pipeline": [*legacy, *latest]}},
+            *latest,
+        ]
 
     def usage(self, project: str) -> Document:
         """Planning-model calls and worker stages across the whole project."""
@@ -676,7 +893,7 @@ class Control:
         totals = next(
             self.db.model_usage.aggregate(
                 [
-                    {"$match": self.model_calls(project)},
+                    *self.model_call_pipeline(project),
                     {
                         "$group": {
                             "_id": None,
@@ -738,7 +955,9 @@ class Control:
             items.append(item)
         return items
 
-    def task(self, project: str, run: str, command: str) -> Document:
+    def task(
+        self, project: str, run: str, command: str, *, telegram_chat: int | None = None
+    ) -> Document:
         scope = self.scope(project)
         row = self.db.workflow_runs.find_one({**scope, "_id": run})
         if row is None:
@@ -753,13 +972,19 @@ class Control:
                 return team.status()
             if command in ("run", "resume"):
                 return self.submit(
-                    project, request, TeamRequest.from_record(pending["input"])
+                    project, request, TeamRequest.from_record(pending["input"]),
+                    telegram_chat=telegram_chat, retry_planning=True,
                 )
             row = self.db.workflow_runs.find_one({**scope, "_id": run})
             if row is None:
                 raise ValueError("Task unavailable")
         request = string_field(row, "request_id")
         cfg = self.config(project)
+        if telegram_chat is not None and command == "resume":
+            from workflows.scheduling import Scheduler
+
+            scheduler = Scheduler(self.db, capacity=cfg.capacity, ttl=cfg.lease_seconds, resource_root=cfg.resource_root)
+            return {"run_id": run, "status": scheduler.control(cfg.context(project, request), "resume")}
         if row.get("kind") == "team":
             args = Arguments(project=project, request=request, command=command)
             status = execute(self.db, cfg, self.policy, args)
@@ -793,6 +1018,22 @@ class Control:
         # without receiving access to that project's workspace or credentials.
         return {} if self.actor.admin else scope
 
+    def _site_config(self, row: Document) -> Config:
+        # A cross-project moderator may act on this exact request only.
+        project = string_field(row, "project_id")
+        workspace = string_field(document(row["queue_binding"]), "project")
+        static = self.cfg.projects.get(project)
+        if static is not None and str(static.project) == workspace:
+            return self.cfg
+        registered = self.db.control_projects.find_one({"name": project, "binding.project": workspace})
+        if registered is None:
+            raise ValueError("Website request workspace is unavailable")
+        owner = Identity(principal=string_field(registered, "principal_id"), admin=True)
+        cfg = Control(self.db, self.cfg, self.policy, owner).config(project)
+        if str(cfg.projects[project].project) != workspace:
+            raise ValueError("Website request workspace changed")
+        return cfg
+
     def approval(self, project: str, ref: str) -> Approval | SiteApproval:
         kind, _, key = ref.partition(":")
         if kind == "site":
@@ -802,11 +1043,11 @@ class Control:
                     "queue.site.reference": ref,
                     "queue.state": "waiting_site",
                 },
-                {"queue.site": 1},
+                {"queue.site": 1, "queue_binding.project": 1, "project_id": 1},
             )
             if site is None:
                 raise ValueError("Website approval unavailable")
-            return SiteApproval(self.db, site, self.actor.principal)
+            return SiteApproval(self.db, site, self.actor.principal, lambda: self._site_config(site))
         rows = self.db.platform_actions if kind == "platform" else self.db.approvals
         ctx = self.context(project)
         row = rows.find_one(
@@ -863,28 +1104,47 @@ class Control:
             Accounts(self.db, self.context(project, request), self.policy)
         )
 
-    def events(self, project: str) -> list[Document]:
-        items: list[Document] = []
+    def events(
+        self, project: str, run: str | None = None, *, offset: int = 0, limit: int = 100
+    ) -> list[Document]:
         scope = self.scope(project)
+        if run is not None:
+            scope["run_id"] = run
+        if offset < 0 or not 1 <= limit <= 500:
+            raise ValueError("Invalid event page")
+        # Each source reads its newest indexed rows before merging the pages on the server.
+        sort = {"created_at": -1, "storage_order": -1, "source": -1, "_id": -1}
+        query: list[Document] = []
         for collection, fields in (
             ("executions", ["run_id", "stage", "state"]),
-            (
-                "account_audit_logs",
-                ["run_id", "account_id", "operation", "result", "created_at"],
-            ),
+            ("account_audit_logs", ["run_id", "account_id", "operation", "result"]),
             ("platform_actions", ["run_id", "reference", "status"]),
             ("approvals", ["run_id", "reference", "status"]),
         ):
-            for row in (
-                self.db[collection]
-                .find(scope, {k: 1 for k in fields})
-                .sort("_id", -1)
-                .limit(100)
-            ):
-                items.append(
-                    {"source": collection, **{k: row[k] for k in fields if k in row}}
-                )
-        return items
+            branch: list[Document] = [
+                {"$match": scope},
+                {"$sort": {"created_at": -1, "storage_order": -1, "_id": -1}},
+                {"$limit": offset + limit},
+                {
+                    "$project": {
+                        **{k: 1 for k in (*fields, "created_at", "storage_order")},
+                        "source": {"$literal": collection},
+                    }
+                },
+            ]
+            if query:
+                query.append({"$unionWith": {"coll": collection, "pipeline": branch}})
+            else:
+                query.extend(branch)
+        query.extend(
+            [
+                {"$sort": sort},
+                {"$skip": offset},
+                {"$limit": limit},
+                {"$unset": ["_id", "storage_order"]},
+            ]
+        )
+        return list(self.db.executions.aggregate(query, allowDiskUse=True))
 
     def stop(self) -> Document:
         self.admin()

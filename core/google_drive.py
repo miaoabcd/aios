@@ -1,7 +1,9 @@
 """Google Drive v3 binary delivery and project-scoped OAuth credentials."""
 
 import mimetypes
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import final
 from urllib.parse import urlsplit
@@ -79,6 +81,10 @@ class OAuthGrant(PolicyModel):
 class FolderBinding(PolicyModel):
     connection: str
     folder: str
+
+
+def delivery_access(principal: str, project: str, *, shared: bool):
+    return locked(private_state_dir() / ("drive-access-" + digest([principal, project]) + ".lock"), shared=shared)
 
 
 @final
@@ -287,22 +293,67 @@ class Drive:
             raise DriveError("Google returned an invalid file ID allocation")
         return [drive_id(item) for item in ids]
 
-    def upload(
-        self, ident: str, folder: str, name: str, path: Path, sha256: str
+    @staticmethod
+    def _session_url(value: str) -> str:
+        parts = urlsplit(value)
+        if (
+            (parts.scheme, parts.netloc, parts.path)
+            != ("https", "www.googleapis.com", "/upload/drive/v3/files")
+            or not parts.query
+            or parts.fragment
+        ):
+            raise DriveError("Invalid Google resumable upload endpoint")
+        return value
+
+    @staticmethod
+    def _offset(reply: httpx.Response, size: int) -> int:
+        if "Range" not in reply.headers:
+            return 0
+        match = re.fullmatch(r"bytes=0-(\d+)", reply.headers["Range"])
+        if match is None or int(match[1]) >= size:
+            raise DriveError("Invalid Google upload progress")
+        return int(match[1]) + 1
+
+    def _send_file(
+        self, checkpoint: Path, ident: str, folder: str, name: str, path: Path
     ) -> None:
-        url = API + "/" + drive_id(ident)
-        params = {"fields": FIELDS}
-        reply = self.client.get(url, params=params, headers=self.headers)
-        if reply.status_code == 404:
+        size = path.stat().st_size
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        offset = 0
+        try:
+            location = self._session_url(checkpoint.read_text())
+        except FileNotFoundError:
+            location = ""
+        if location:
             check_running()
-            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            probe = self.client.put(
+                location,
+                content=b"",
+                headers={
+                    **self.headers,
+                    "Content-Range": f"bytes */{size}",
+                },
+            )
+            if probe.status_code in (200, 201):
+                return
+            if probe.status_code in (404, 410):
+                checkpoint.unlink(missing_ok=True)
+                location = ""
+            elif probe.status_code == 308:
+                offset = self._offset(probe, size)
+                if size and offset == size:
+                    return
+            else:
+                _ = checked(probe)
+        if not location:
+            check_running()
             init = self.client.post(
                 UPLOAD,
-                params={**params, "uploadType": "resumable"},
+                params={"fields": FIELDS, "uploadType": "resumable"},
                 headers={
                     **self.headers,
                     "X-Upload-Content-Type": mime,
-                    "X-Upload-Content-Length": str(path.stat().st_size),
+                    "X-Upload-Content-Length": str(size),
                 },
                 json={
                     "id": ident,
@@ -311,30 +362,66 @@ class Drive:
                     "mimeType": mime,
                 },
             )
-            if init.status_code != 409:
-                location = checked(init).headers["location"]
-                parts = urlsplit(location)
-                if (parts.scheme, parts.netloc, parts.path) != (
-                    "https",
-                    "www.googleapis.com",
-                    "/upload/drive/v3/files",
-                ):
-                    raise DriveError("Invalid Google resumable upload endpoint")
+            if init.status_code == 409:
+                return
+            location = self._session_url(checked(init).headers["location"])
+            # The URI is a credential. Only the controller may read this checkpoint.
+            checkpoint.parent.mkdir(mode=0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=checkpoint.parent, delete=False
+            ) as f:
+                try:
+                    _ = f.write(location)
+                    f.flush()
+                    os.fsync(f.fileno())
+                    os.replace(f.name, checkpoint)
+                finally:
+                    Path(f.name).unlink(missing_ok=True)
+        with path.open("rb") as stream:
+            while True:
                 check_running()
-                with path.open("rb") as stream:
-                    sent = self.client.put(
-                        location,
-                        content=iter(lambda: stream.read(1024 * 1024), b""),
-                        headers={
-                            **self.headers,
-                            "Content-Type": mime,
-                            "Content-Length": str(path.stat().st_size),
-                        },
+                _ = stream.seek(offset)
+                chunk = stream.read(min(size - offset, 8 * 1024 * 1024))
+                if not chunk and size:
+                    raise DriveError(
+                        "Google upload stalled or local file changed", retry=True
                     )
-                if sent.status_code in (308, 404, 410):
-                    raise DriveError("Resumable upload interrupted", retry=True)
+                headers = {**self.headers, "Content-Type": mime}
+                if size:
+                    headers["Content-Range"] = (
+                        f"bytes {offset}-{offset + len(chunk) - 1}/{size}"
+                    )
+                sent = self.client.put(location, content=chunk, headers=headers)
+                if sent.status_code == 308:
+                    next_offset = self._offset(sent, size)
+                    if not offset < next_offset <= offset + len(chunk):
+                        raise DriveError(
+                            "Google upload progress needs verification", retry=True
+                        )
+                    offset = next_offset
+                    if offset == size:
+                        return
+                    continue
+                if sent.status_code in (404, 410):
+                    checkpoint.unlink(missing_ok=True)
+                    raise DriveError("Google upload session expired", retry=True)
                 if sent.status_code != 409:
                     _ = checked(sent)
+                return
+
+    def upload(
+        self, ident: str, folder: str, name: str, path: Path, sha256: str
+    ) -> None:
+        url = API + "/" + drive_id(ident)
+        params = {"fields": FIELDS}
+        checkpoint = (
+            private_state_dir()
+            / "drive-uploads"
+            / digest([ident, folder, name, sha256])
+        )
+        reply = self.client.get(url, params=params, headers=self.headers)
+        if reply.status_code == 404:
+            self._send_file(checkpoint, ident, folder, name, path)
             reply = self.client.get(url, params=params, headers=self.headers)
             if reply.status_code == 404:
                 raise DriveError(
@@ -349,3 +436,4 @@ class Drive:
             or obj.get("sha256Checksum") != sha256
         ):
             raise DriveError("Drive file differs from the verified deliverable")
+        checkpoint.unlink(missing_ok=True)

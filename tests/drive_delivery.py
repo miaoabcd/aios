@@ -36,6 +36,65 @@ from workflows.drive_delivery import deliver_next
 
 
 class DocumentTests(WorkspaceTest):
+    def test_interrupted_upload_resumes_at_confirmed_offset(self):
+        size = 8 * 1024 * 1024 + 123
+        payload = b"a" * (size - 123) + b"b" * 123
+        path = self.root / "report.pdf"
+        _ = path.write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        session = "https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic"
+        ranges: list[str] = []
+        creates: list[str] = []
+        uploaded = False
+
+        def remote(req: httpx.Request) -> httpx.Response:
+            nonlocal uploaded
+            if req.method == "GET":
+                if uploaded:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "known",
+                            "name": path.name,
+                            "parents": ["folder"],
+                            "trashed": False,
+                            "sha256Checksum": sha,
+                        },
+                    )
+                return httpx.Response(404)
+            if req.method == "POST":
+                creates.append(str(req.url))
+                return httpx.Response(200, headers={"Location": session})
+            self.assertEqual(str(req.url), session)
+            ranges.append(req.headers["Content-Range"])
+            if len(ranges) == 2:
+                raise httpx.ReadTimeout("lost connection", request=req)
+            if len(ranges) in (1, 3):
+                self.assertEqual(
+                    len(req.content), size - 123 if len(ranges) == 1 else 0
+                )
+                return httpx.Response(308, headers={"Range": f"bytes=0-{size - 124}"})
+            self.assertEqual(req.content, b"b" * 123)
+            uploaded = True
+            return httpx.Response(201)
+
+        state = self.root / "state"
+        with (
+            patch.dict(os.environ, {"AIOS_STATE_DIR": str(state)}),
+            httpx.Client(transport=httpx.MockTransport(remote)) as client,
+        ):
+            with self.assertRaises(httpx.ReadTimeout):
+                Drive(client, "fixture").upload("known", "folder", path.name, path, sha)
+            (checkpoint,) = (state / "drive-uploads").iterdir()
+            self.assertEqual(checkpoint.stat().st_mode & 0o777, 0o600)
+            Drive(client, "fixture").upload("known", "folder", path.name, path, sha)
+            self.assertFalse(checkpoint.exists())
+        self.assertEqual(len(creates), 1)
+        tail = f"bytes {size - 123}-{size - 1}/{size}"
+        self.assertEqual(
+            ranges, [f"bytes 0-{size - 124}/{size}", tail, f"bytes */{size}", tail]
+        )
+
     def test_private_oauth_callback_requires_only_the_authorization_code(self):
         urls: Queue[str] = Queue()
 

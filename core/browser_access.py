@@ -1,5 +1,6 @@
 """First-visit approvals for an exact project browser and public HTTPS origin."""
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -11,6 +12,7 @@ from core.documents import Document, document, load_document, string_field
 from core.emergency import EmergencyStop, action_window
 from core.locks import ResourceBusy
 from core.project_permissions import (
+    SiteCapacity,
     browser_scope,
     grant_requested_site,
     https_origin,
@@ -24,6 +26,11 @@ class WaitingSite(Exception):
     def __init__(self, details: Document):
         super().__init__("Waiting for website approval")
         self.details: Document = details
+
+
+class SitePermissionsBusy(ResourceBusy):
+    def __init__(self):
+        super().__init__("项目浏览器权限正在使用。请在当前会话结束后再批准原申请。")
 
 
 def requested_site(
@@ -48,6 +55,8 @@ def requested_site(
                 "stage": stage,
                 "attempt": attempt,
             }
+            if entry.get("at_capacity") is True:
+                snapshot["at_capacity"] = True
             fingerprint = digest(snapshot)
             return {
                 "reference": "site:" + fingerprint,
@@ -59,7 +68,8 @@ def requested_site(
 
 
 class SiteApproval:
-    def __init__(self, db: Database[Document], row: Document, actor: str):
+    def __init__(self, db: Database[Document], row: Document, actor: str, config: Callable[[], Config] | None = None):
+        self.config: Callable[[], Config] | None = config
         self.db: Database[Document] = db
         self.details: Document = document(document(row["queue"])["site"])
         self.scope: Document = {
@@ -101,12 +111,46 @@ class SiteApproval:
                     "decision": "site_access_rejected",
                 }
             )
-        if not self.db.workflow_runs.update_one(
-            condition, {"$set": fields}
-        ).matched_count:
-            raise ValueError(
-                "Website approval is no longer pending or the snapshot changed"
+
+        def record() -> None:
+            if not self.db.workflow_runs.update_one(
+                condition, {"$set": fields}
+            ).matched_count:
+                raise ValueError(
+                    "Website approval is no longer pending or the snapshot changed"
+                )
+
+        if command == "approve":
+            if self.config is None:
+                raise ValueError("Browser configuration unavailable")
+            cfg = self.config()
+            snapshot = document(self.details["snapshot"])
+            project, key = (
+                string_field(snapshot, "project"),
+                string_field(snapshot, "resource"),
             )
+            resource = cfg.project_tools.get(project, {}).get(key)
+            namespace = cfg.permission_project(project)
+            if not isinstance(resource, BrowserBinding) or snapshot[
+                "browser_scope"
+            ] != browser_scope(namespace, key, resource.root):
+                raise ValueError("Website approval binding changed")
+            try:
+                granted = grant_requested_site(
+                    cfg.permission_root(project),
+                    namespace,
+                    cfg.gui_permissions(project),
+                    key,
+                    string_field(snapshot, "origin"),
+                    string_field(self.details, "reference"),
+                    record,
+                )
+            except ResourceBusy as exc:
+                raise SitePermissionsBusy() from exc
+            if not granted:
+                raise ValueError("Website grant has been revoked")
+        else:
+            record()
         return {**self.details, "status": status, "decided_by": self.actor}
 
 
@@ -170,8 +214,15 @@ def resume_site_requests(db: Database[Document], config: Config, project: str) -
                         continue
             except (ResourceBusy, EmergencyStop):
                 continue
+            except SiteCapacity:
+                # Older approvals may still await their first permission-file write.
+                if waiting:
+                    _ = db.workflow_runs.update_one(condition, {"$set": {"queue.site.status": "WAITING_APPROVAL", "queue.site.capacity_full": True}})
+                else:
+                    _ = db.workflow_runs.update_one(condition, {"$set": {"queue.site.status": "CAPACITY_FULL"}})
+                continue
             except ValueError:
-                # The project's policy may have changed since review, e.g. the origin limit.
+                # The resource may have changed since review.
                 grant_status = "UNAVAILABLE"
 
         fields: Document = {"queue.site.status": grant_status}

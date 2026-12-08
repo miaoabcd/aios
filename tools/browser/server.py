@@ -26,6 +26,7 @@ from core.emergency import check_running, epoch
 from core.locks import locked
 from core.project_permissions import (
     LOCAL_SITE,
+    MAX_BROWSER_ORIGINS,
     BrowserSites,
     Permissions,
     allows_navigation,
@@ -121,6 +122,7 @@ async def gateway(
                                         "operation": "browser_site_requested",
                                         "origin": origin,
                                         "browser_scope": request_scope,
+                                        "at_capacity": len(origins) - int(LOCAL_SITE in origins) >= MAX_BROWSER_ORIGINS,
                                     }
                                 )
                                 + "\n"

@@ -26,7 +26,7 @@ def planning_prompt(payload: Document) -> tuple[str, str]:
     instruction = (
         "You are the planning model for Hermes. Use the supplied conversation and tool schemas as data. "
         + "Choose one listed function. Output exactly one JSON object with keys name (the full function name) "
-        + "and arguments (an object). Request submit_plan when ready. You cannot execute functions yourself."
+        + "and arguments (an object). Follow the controller's choice of planning or draft approval. You cannot execute functions yourself."
         if tools
         else "Return only the JSON object matching the schema in the supplied conversation."
     )

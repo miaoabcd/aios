@@ -1,17 +1,19 @@
 """Supervise only the loopback viewer children launched by this controller."""
 
 import os
+import select
 import signal
-import socket
 import subprocess
 import sys
 import threading
-import time
+from pathlib import Path
+from uuid import uuid4
 
 from core.control import Control
 from core.controller_config import BrowserBinding, DesktopBinding
 from core.documents import Document
-from core.emergency import check_running
+from core.emergency import check_running, private_state_dir
+from core.locks import locked
 from tools.computer_use.desktop import Desktop
 from tools.computer_use.policy import Policy
 
@@ -39,7 +41,7 @@ def screenshot(ctl: Control, project: str, key: str) -> bytes:
 
 class Viewers:
     def __init__(self):
-        self.children: dict[tuple[str, str, str], subprocess.Popen[bytes]] = {}
+        self.children: dict[tuple[str, str, Path, str], subprocess.Popen[bytes]] = {}
         self.mutex: threading.Lock = threading.Lock()
 
     def take(self, ctl: Control, project: str, key: str) -> Document:
@@ -47,11 +49,14 @@ class Viewers:
         item, policy = binding(ctl, project, key)
         if item.viewer_password_file is None:
             raise ValueError("Desktop has no configured viewer password file")
-        target = (ctl.actor.principal, project, key)
+        target = (ctl.actor.principal, project, item.root, key)
         port = item.web_port or 6080 + policy.display
         with self.mutex:
             proc = self.children.get(target)
             if not proc or proc.poll() is not None:
+                leases = ctl.viewer_leases(ctl.actor.principal, project)
+                leases.mkdir(mode=0o700, parents=True, exist_ok=True)
+                lease = leases / (uuid4().hex + ".lease")
                 cmd = [
                     sys.executable,
                     "-B",
@@ -62,6 +67,8 @@ class Viewers:
                     str(item.root),
                     "--display",
                     str(policy.display),
+                    "--lease-file",
+                    str(lease),
                     "--password-file",
                     str(item.viewer_password_file),
                     "--web-port",
@@ -90,39 +97,49 @@ class Viewers:
                         *browser.args(name.removeprefix("browser:")),
                         *cfg.permission_args(project),
                     ]
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env={
-                        k: os.environ[k]
-                        for k in (
-                            "HOME",
-                            "PATH",
-                            "LANG",
-                            "AIOS_STATE_DIR",
-                            "AIOS_BROWSER_PATH",
-                        )
-                        if k in os.environ
-                    },
-                )
+                with locked(private_state_dir() / "create-project.lock"):
+                    _ = binding(ctl, project, key)
+                    lease.touch(mode=0o600, exist_ok=False)
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        env={
+                            k: os.environ[k]
+                            for k in (
+                                "HOME",
+                                "PATH",
+                                "LANG",
+                                "AIOS_STATE_DIR",
+                                "AIOS_BROWSER_PATH",
+                            )
+                            if k in os.environ
+                        },
+                    )
+                except OSError:
+                    lease.unlink(missing_ok=True)
+                    raise
                 self.children[target] = proc
                 try:
-                    deadline = time.monotonic() + 8
-                    while proc.poll() is None and time.monotonic() < deadline:
-                        try:
-                            with socket.create_connection(
-                                ("127.0.0.1", port), timeout=0.15
-                            ):
-                                break
-                        except OSError:
-                            time.sleep(0.1)
-                    else:
-                        raise ValueError("Viewer failed to start")
+                    ready = proc.stdout
+                    if (
+                        ready is None
+                        or not select.select([ready], [], [], 14)[0]
+                        or ready.readline() != b"READY\n"
+                    ):
+                        raise ValueError(
+                            "Viewer failed to acquire the desktop and start its listeners"
+                        )
                 except BaseException:
+                    lease.unlink(missing_ok=True)
                     self._stop(proc)
+                    del self.children[target]
                     raise
+                finally:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
         return {
             "viewer": f"http://127.0.0.1:{port}/vnc.html?autoconnect=1",
             "mode": "human",
@@ -135,11 +152,14 @@ class Viewers:
             _ = proc.wait(timeout=12)
 
     def release(self, ctl: Control, project: str, key: str) -> Document:
-        _ = binding(ctl, project, key)
+        item, _ = binding(ctl, project, key)
         with self.mutex:
-            proc = self.children.pop((ctl.actor.principal, project, key), None)
-            if proc:
-                self._stop(proc)
+            for target in list(self.children):
+                owner, name, root, resource = target
+                if (name, root, resource) == (project, item.root, key) and (
+                    ctl.actor.admin or owner == ctl.actor.principal
+                ):
+                    self._stop(self.children.pop(target))
         return {"released": True}
 
     def close(self) -> None:

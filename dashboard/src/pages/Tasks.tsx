@@ -131,6 +131,8 @@ const DRIVE: Record<string, string> = {
   retry: "上传失败，稍后重试",
   blocked: "未能上传",
   disconnected: "项目已断开 Google Drive",
+  needs_reconciliation: "从备份恢复，等待核对 Drive 交付",
+  skipped_after_restore: "恢复后已确认跳过交付",
   not_delivered: "任务未完成，未上传",
 };
 
@@ -604,9 +606,11 @@ function TaskDetail({
         signal,
       ).catch((e) => {
         // A controller started before this endpoint existed reports study stages in the status.
-        if (e instanceof ApiError && [404, 405].includes(e.status))
+        if (e instanceof ApiError && [404, 405].includes(e.status)) {
           onUnstaged();
-        return null;
+          return null;
+        }
+        throw e;
       }),
     settled ? 0 : 4000,
   );
@@ -897,6 +901,11 @@ function TaskDetail({
                 ])}
               />
             </Section>
+          )}
+          {stages.error && (
+            <Notice tone="warning" action={<Button small onClick={stages.reload}>重试</Button>}>
+              阶段加载失败。{stages.error}
+            </Notice>
           )}
           {listed.length > 0 && (
             <Section title="执行进度">

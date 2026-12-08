@@ -1181,29 +1181,9 @@ journalctl --user -u aios-worker.service -n 100 --no-pager
 
 #### 备份与恢复
 
-备份范围：MongoDB、配置、项目记忆、任务记录、会话元数据、Skills、成果。Standalone 不支持依赖 oplog 的一致性备份；先关闭新任务、排空或安全中断任务，停止所有 AI OS 写入者（含 Hermes MCP、API、scheduler、checkpoint 写入），再备份。不要停止无关业务。
+单机部署通过 `tools.services` 的定时备份协调应用写入者。备份包包含该 MongoDB 数据库、清单列出的配置、项目和成果，以及按数据库登记的受管项目。在维护窗口内复制文件并记录摘要，再归档数据库。退出维护后从磁盘复核定时快照，保留最近的已验证恢复点。凭证库密钥由部署者另行加密保管。
 
-```bash
-umask 077
-mkdir -p ~/aios/backups
-# 使用具有 aios 读取权限的专用备份账号，交互输入密码
-mongodump --host 127.0.0.1 --port 27017 \
-  --username aiosBackup --authenticationDatabase aios \
-  --db aios --archive="$HOME/aios/backups/aios-$(date -u +%Y%m%dT%H%M%SZ).mongoarchive.gz" --gzip
-```
-
-另行由管理员创建 aiosBackup（aios read 角色）；先确认工具版本及权限。备份后校验文件、恢复写入者并记录备份时间。项目成果和 CLI 会话文件也在同一暂停窗口复制，凭证独立加密保存。单机版在本机备份并使用独立实例验证还原。异机备份与还原安排在未来升级。
-
-恢复演练使用独立测试实例及不同数据库名称：
-
-```bash
-mongorestore --host 127.0.0.1 --port 27018 \
-  --username restoreUser --authenticationDatabase admin \
-  --archive=/path/to/backup.mongoarchive.gz --gzip \
-  --nsInclude='aios.*' --nsFrom='aios.*' --nsTo='aios_restore.*'
-```
-
-确认测试实例真实存在且账号授权正确，不在生产库使用 --drop。恢复后先保持 stopped，核实集合/索引、checkpoint、成果校验值、未完成任务和历史审批；旧租约、PID、授权不得直接复用。完成对账后由管理员恢复。单机磁盘损坏无法自动故障转移，RPO 取决于最后成功备份，RTO 取决于恢复演练。
+可信主机上的 `tools.operations restore` 会检查归档、持久实例标识、异名空目标库和落地的文件。目标部署保持急停。将暂存文件放回隔离环境的原登记路径，再用 `activate-restore` 核验控制器绑定。恢复过程会撤销历史审批及租约，阻止备份中的待定 Drive 交付自动运行。操作员核对远端状态，并用 `reconcile-drive` 明确选择重试或跳过，再恢复调度。原实例无法核验的旧版包可用 `extract-files` 离线取回文件。单机磁盘损毁时可恢复的数据与停机时长取决于可用备份和恢复介质。异机演练列入未来升级。[单机备份与恢复命令](Local_Acceptance_and_Deployment.md#急停备份与恢复)
 
 <a id="ref-9-7"></a>
 
@@ -1648,12 +1628,12 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | GET | /approvals/{ref}、/approvals/{ref}/attachments/{index} | 查看冻结快照及对应附件 |
 | POST | /approvals/{id}/approve | 批准 |
 | POST | /approvals/{id}/reject | 拒绝 |
-| GET | /events、/events/stream | 当前作用域的事件及 SSE 推送 |
+| GET | /events、/events/stream | 当前作用域的事件及 SSE 推送。`/events` 支持 `run`、`offset` 和 `limit`。先按任务过滤，再按创建时间从新到旧合并各来源，默认取 100 条，每页最多 500 条。旧审批由过期时间和有效期推算创建时间，缺时间的旧阶段优先按所属任务的创建时间和数据库记录顺序排列 |
 | POST | /admin/stop、/admin/resume | 人工管理员全局急停或恢复 |
 | GET | /health | 健康检查，并返回当前身份及其是否为管理员 |
 | GET | /models | 规划模型配置、当前选择及健康状态。管理员还可查看各额度组的每日调用上限和当日计数 |
 | GET | /usage | 分 Master/Worker 及 quota_group 的用量明细：最近 500 次规划模型调用和最近 500 个 Worker 阶段，从新到旧。模型验证和健康检查不属于任何任务，`selection_reason` 为 `health probe` |
-| GET | /usage/summary | 当前主体在项目下的 Worker 阶段数，以及匹配到的规划模型调用次数、已上报 Token 合计和未上报次数。规划调用也包含归入该项目预算的模型验证和健康检查。这类调用的记录带 `budget`（项目预算键）。早期记录没有这个字段：控制器每次启动后，在第一次用量请求时按扣费记录补上一次；没有扣费记录的，若记录自带 `principal_id` 和 `project_id` 则仍归入该身份的该项目，否则不归入任何项目 |
+| GET | /usage/summary | 当前主体在项目下的 Worker 阶段数，以及匹配到的规划模型调用次数、已上报 Token 合计和未上报次数。规划调用也包含归入该项目预算的模型验证和健康检查。这类调用的记录带 `budget`（项目预算键）。维护程序分批关联早期探针与实际扣费项目，历史探针归属待升级时两个用量接口返回 HTTP 503（`usage_upgrade_pending`）。没有扣费证据的旧探针仅按其原有主体和项目计入，未注明归属的探针不计入项目用量 |
 | POST | /plans | 规划服务身份提交已规划的任务，与 /tasks 使用同一请求模型 |
 | POST | /admin/models/{id}/select | 管理员选择已验证 profile（如支持） |
 | PUT | /admin/models/{id}/claude-model | 管理员验证并启用 Claude CLI 主模型 ID |

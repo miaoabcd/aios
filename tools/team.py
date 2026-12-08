@@ -46,6 +46,7 @@ class Arguments(argparse.Namespace):
     profile: str = ""
     task_file: Path = Path()
     plan: bool = False
+    publish_reference: str | None = None
     worker: str = ""
     role: str = ""
     data_class: DataClass | None = None
@@ -178,7 +179,7 @@ def execute(
         if command == "refresh-health" and ctx.artifact_root:
             settings = team.budget.model_policy()
             for name, agent in policy.agents.items():
-                if not team.registry.roster.includes(name) or not agent.enabled:
+                if not team.registry.roster.includes(name) or not team.registry.roster.allows_model(name, agent) or not agent.enabled:
                     continue
                 if subscription_worker(agent):
                     continue
@@ -198,6 +199,8 @@ def execute(
                             check = team.registry.probe(name, role, ctx.artifact_root / "probes", data_class=grade)
                         except ProjectDataDenied:
                             checks.append({"agent": name, "role": role, "health": "waiting_policy"})
+                        except ProjectLimitReached as exc:
+                            checks.append({"agent": name, "role": role, "health": "waiting_budget", "limit": exc.resource})
                         else:
                             checks.append(check)
         return {"checks": checks}
@@ -231,8 +234,11 @@ def execute(
             "operator",
         )
     if command in ("submit", "mcp", "hermes"):
-        req = team.intent(TeamRequest.model_validate_json(args.task_file.read_bytes()))
-        if command != "mcp":
+        req = team.intent(
+            TeamRequest.model_validate_json(args.task_file.read_bytes()),
+            existing_only=args.publish_reference is not None,
+        )
+        if command != "mcp" and args.publish_reference is None:
             if req.objective.strip() == "/status":
                 return team.status()
             if req.objective.strip() == "/context":
@@ -244,10 +250,10 @@ def execute(
             if team.db.workflow_runs.find_one(team.scope):
                 return team.status()
         if command == "mcp":
-            asyncio.run(serve(gateway(team, req, tools)))
+            asyncio.run(serve(gateway(team, req, tools, publish_reference=args.publish_reference)))
             return {}
         response = bounded_response(req.objective)
-        if response is not None:
+        if response is not None and args.publish_reference is None:
             return {
                 "request_id": ctx.request_id,
                 "status": "conversation",
@@ -256,7 +262,10 @@ def execute(
         if command == "hermes":
             from tools.hermes_team import plan_with_hermes
 
-            return plan_with_hermes(team, req, args.config, args.policy, args.task_file)
+            return plan_with_hermes(
+                team, req, args.config, args.policy, args.task_file,
+                publish_reference=args.publish_reference,
+            )
         if args.plan:
             try:
                 choice = team.manager.decide(
@@ -386,6 +395,9 @@ def main() -> None:
         _ = p.add_argument("--task-file", type=Path, required=True)
         if name == "submit":
             _ = p.add_argument("--plan", action="store_true")
+        else:
+            _ = p.add_argument("--request-publish", dest="publish_reference",
+                               help="request human approval for this reviewed draft")
     _ = subs.add_parser("close-uncertain").add_argument(
         "--confirmed-stopped", action="store_true", required=True
     )

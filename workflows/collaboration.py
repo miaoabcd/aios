@@ -146,18 +146,27 @@ class Collaboration:
             if admitted else ProjectWorkers.load(db, ctx.project_id, ctx.project)
         )
         self.registry: Registry = Registry(db, policy, ctx.worker_path, self.budget, roster)
-        self.manager: ModelManager = ModelManager(db, policy, self.budget)
+        self.manager: ModelManager = ModelManager(db, policy, self.budget, principal=ctx.principal_id)
         self.ws: Workspaces = Workspaces(
             ctx.artifact_root.resolve() / "teams" / ctx.run_id
         )
         self.heartbeat: threading.Lock = threading.Lock()
 
     @action_window()
-    def intent(self, req: TeamRequest) -> TeamRequest:
+    def intent(self, req: TeamRequest, *, existing_only: bool = False) -> TeamRequest:
         source = {**self.scope, "binding": self.ctx.model_dump(mode="json")}
         existing = self.db.team_requests.find_one(source, {"input": 1})
-        if existing:
-            saved = TeamRequest.from_record(existing["input"])
+        saved_input = existing["input"] if existing else None
+        if existing_only and existing is None:
+            # Some earlier team runs persisted only the admitted request.
+            run = self.db.workflow_runs.find_one(
+                {**self.scope, "kind": "team", "queue_binding": source["binding"]}, {"team_request": 1},
+            )
+            if run is None or "team_request" not in run:
+                raise ValueError("No existing task instructions for this draft approval")
+            saved_input = run["team_request"]
+        if existing is not None or existing_only:
+            saved = TeamRequest.from_record(saved_input)
             if "data_class" not in req.model_fields_set:
                 req = req.model_copy(update={"data_class": saved.data_class})
             if req != saved:
@@ -168,10 +177,12 @@ class Collaboration:
         self.budget.reserve(self.ctx.run_id + "/admission")
         try:
             _ = self.db.team_requests.update_one(
-                source, {"$setOnInsert": {"status": "received"}}, upsert=True
+                source, {"$setOnInsert": {"status": "received", "admitted": False, "received_at": time.time()}}, upsert=True
             )
         except DuplicateKeyError:
             raise ValueError("Request already binds different instructions") from None
+        _ = self.db.model_usage.update_many({"run_id": self.ctx.run_id, "scope_checked": True, "principal_id": {"$exists": False}},
+                         {"$set": {"principal_id": self.ctx.principal_id, "project_id": self.ctx.project_id}})
         return req
 
     def waiting(self, reason: str, *, limit: str | None = None) -> Document:
@@ -358,6 +369,7 @@ class Collaboration:
             if (TeamRequest.from_record(old["team_request"]) != req
                     or old["queue_binding"] != binding or old["mode"] != mode):
                 raise ValueError("Request already has a different plan")
+            _ = self.db.team_requests.update_one({**self.scope, "admitted": {"$ne": True}}, {"$set": {"admitted": True}})
             return self.status()
         self.budget.model_policy().check_data(req.data_class)
         self.budget.reserve(self.ctx.run_id + "/admission")
@@ -393,6 +405,7 @@ class Collaboration:
             except DuplicateKeyError:
                 if not self.db.workflow_runs.find_one({**self.scope, **immutable}):
                     raise ValueError("Conflicting request") from None
+            _ = self.db.team_requests.update_one(self.scope, {"$set": {"admitted": True}})
         return self.status()
 
     def cancel_pending(self) -> bool:
@@ -527,7 +540,7 @@ class Collaboration:
                 or not path.is_relative_to(self.ws.root)
                 or not path.is_file()
                 or test.get("passed") is not True
-                or hashlib.sha256(path.read_bytes()).hexdigest() != test.get("sha256")
+                or file_sha256(path) != test.get("sha256")
             ):
                 raise RecoveryError("Controller test receipt failed verification")
         result: Document = {
@@ -806,6 +819,7 @@ class Collaboration:
                 "stage": stage,
                 "state": "started",
                 "attempt": attempt,
+                "created_at": time.time(),
                 **lease.stage_fields(),
             }
             if parked:

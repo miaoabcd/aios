@@ -234,6 +234,16 @@ class Scheduler:
             {"$unset": {prefix: ""}, "$inc": {"rev": 1}},
         )
 
+    def _return_unstarted(self, scope: Document, fence: int) -> None:
+        # Cancellation and pause can arrive while waiting for resources or recovering a lease.
+        cancelled = {"$in": ["$decision", ["cancel_requested", "cancelled"]]}
+        _ = self.jobs.update_one(scope, [{"$set": {
+            "queue.state": {"$cond": [cancelled, "done", {"$cond": ["$queue.pause", "paused", "queued"]}]},
+            "queue.outcome": {"$cond": [cancelled, "cancelled", "$queue.outcome"]},
+            "decision": {"$cond": [cancelled, "cancelled", "$decision"]},
+            "queue.retired": {"$max": ["$queue.retired", fence]},
+        }}])
+
     def recover(self) -> None:
         for run_id, permit in self._gate().active.items():
             if permit.until > time.time():
@@ -269,16 +279,7 @@ class Scheduler:
                     scope, {"$set": {"queue.state": "needs_reconciliation"}}
                 )
                 continue
-            _ = self.jobs.update_one(
-                {**scope, "queue.pause": True}, {"$set": {"queue.state": "paused"}}
-            )
-            _ = self.jobs.update_one(
-                scope,
-                {
-                    "$set": {"queue.state": "queued"},
-                    "$max": {"queue.retired": permit.fence},
-                },
-            )
+            self._return_unstarted(scope, permit.fence)
             # Preserve an explicit reconciliation hold across future recovery scans.
             if self.jobs.find_one(
                 {
@@ -432,13 +433,15 @@ class Scheduler:
         *,
         timeout: float,
         team_execute: Callable[[Lease, Mapping[str, StdioTool]], str] | None = None,
+        recover: bool = True,
     ) -> str:
         if context.artifact_root is None:
             raise ValueError("Scheduled runs require an artifact root")
         row = self.jobs.find_one({"_id": context.run_id}, {"kind": 1})
         if row and (row.get("kind") == "team") != (team_execute is not None):
             raise ValueError("Task requires its admitted workflow handler")
-        self.recover()
+        if recover:
+            self.recover()
         lease = self.claim(context)
         if lease is None:
             return "not_claimed"
@@ -469,14 +472,7 @@ class Scheduler:
                     team_execute,
                 )
         except ResourceBusy:
-            # A pause can race the operating-system lock attempt.
-            _ = self.jobs.update_one(
-                {**lease.run_filter(), "queue.pause": True},
-                {"$set": {"queue.state": "paused"}},
-            )
-            _ = self.jobs.update_one(
-                lease.run_filter(), {"$set": {"queue.state": "queued"}}
-            )
+            self._return_unstarted(lease.run_filter(), lease.reservation.fence)
             self.release(lease)
             return "not_claimed"
 
@@ -539,12 +535,11 @@ class Scheduler:
             raise
         changes.update({"queue.state": state, "queue.outcome": outcome})
         condition = lease.run_filter()
-        if team_execute is not None:
-            condition["decision"] = {"$ne": "cancel_requested"}
+        condition["decision"] = {"$nin": ["cancel_requested", "cancelled"]}
         update = self.jobs.update_one(condition, {"$set": changes})
-        if team_execute is not None and not update.matched_count:
+        if not update.matched_count:
             update = self.jobs.update_one(
-                {**lease.run_filter(), "decision": "cancel_requested"},
+                {**lease.run_filter(), "decision": {"$in": ["cancel_requested", "cancelled"]}},
                 {
                     "$set": {
                         "queue.state": "done",

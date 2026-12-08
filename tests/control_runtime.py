@@ -15,6 +15,7 @@ from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, TypeAdapter
@@ -34,10 +35,11 @@ from core.documents import (
     string_field,
 )
 from core.emergency import resume, stopped
+from core.history import claim_probes, maintain
 from core.locks import ResourceBusy
-from core.model_manager import ModelManager, WaitingMaster, claim_probes
+from core.model_manager import ModelManager, WaitingMaster, reconcile_reservations
 from core.platform_handlers import send_post
-from core.project_budget import ProjectLimits
+from core.project_budget import ProjectLimits, charge_id
 from core.project_permissions import (
     BrowserSites,
     PermissionEdit,
@@ -48,7 +50,7 @@ from core.team_policy import Management, Proposal, Role, TeamRequest
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase, client
 from tests.team_runtime import provider
 from tests.workspace import override
-from tools.hermes_team import ManagementCall
+from tools.hermes_team import ManagementCall, plan_with_hermes
 from tools.team import Arguments as TeamArguments
 from tools.team import execute as team_command
 from tools.telegram_bot import Bot, Gateway
@@ -223,7 +225,7 @@ class ManagementFixture(AuthenticatedMongoTestCase):
         )
 
     def ready(
-        self, origin: str, media: tuple[str, ...] = ()
+        self, origin: str, media: tuple[str, ...] = (), *, approve: bool = True,
     ) -> tuple[Publishing, str, str]:
         ctl = self.control()
         service = ctl.publishing("p", self.root.name)
@@ -288,12 +290,87 @@ class ManagementFixture(AuthenticatedMongoTestCase):
         ).encode()
         draft = service.draft(ref, raw, ["event schedule"])
         _ = service.review(ref, string_field(draft, "draft_hash"), True)
-        request = service.request(ref)
-        _ = service.action(ref).decide("approve", string_field(request, "action_hash"))
+        if approve:
+            request = service.request(ref)
+            _ = service.action(ref).decide("approve", string_field(request, "action_hash"))
         return service, account, ref
 
 
 class ControlTests(ManagementFixture):
+    def test_hermes_records_a_reviewed_draft_for_human_approval(self):
+        executable = os.environ.get("AIOS_HERMES_EXECUTABLE")
+        if executable is None:
+            current_home = Path.home()
+            from pwd import getpwuid
+
+            installed = Path(getpwuid(os.getuid()).pw_dir)
+            (facts,) = (installed / ".hermes/installs").glob("*/facts.json")
+            self.assertNotEqual(current_home, installed)
+            packages = document(load_document(facts.read_bytes())["packages"])
+            executable = str(
+                Path(string_field(document(packages["venv"]), "environment"))
+                / "bin/hermes"
+            )
+        policy_path = self.root / "policy"
+        policy = self.control().policy.model_copy(
+            update={"hermes_executable": Path(executable)}
+        )
+        _ = policy_path.write_text(policy.model_dump_json())
+        with platform() as (origin, posts, _calls):
+            service, _, ref = self.ready(origin, approve=False)
+            team = self.control().team("p", service.accounts.ctx.request_id)
+            req = team.intent(TeamRequest(objective="Review the event announcement"))
+            task = self.root / "task.json"
+            _ = task.write_text(req.model_dump_json())
+            missing = TeamArguments(
+                command="hermes", project="p", request="unadmitted", task_file=task, publish_reference=ref,
+            )
+            with self.assertRaisesRegex(ValueError, "No existing task instructions"):
+                _ = team_command(self.db, self.control().cfg, policy, missing)
+            self.assertIsNone(self.db.team_requests.find_one({"request_id": "unadmitted"}))
+            uri = (
+                "mongodb://controller:"
+                + quote(self.password, safe="")
+                + "@"
+                + self.uri.removeprefix("mongodb://")
+                + DB
+                + "?authSource="
+                + DB
+            )
+            choice = ManagementCall(
+                name="mcp__aios_orchestrator__request_publish",
+                arguments={"reference": ref},
+            )
+            with (
+                patch.dict(os.environ, {"AIOS_MONGO_URI": uri}),
+                patch.object(team.manager, "decide", return_value=choice) as planner,
+            ):
+                result = plan_with_hermes(
+                    team,
+                    req,
+                    self.root / "cfg",
+                    policy_path,
+                    task,
+                    publish_reference=ref,
+                )
+                self.assertEqual(result["status"], "WAITING_APPROVAL")
+                self.assertEqual(
+                    result["action_hash"], service.action(ref).show()["action_hash"]
+                )
+                self.assertEqual(
+                    plan_with_hermes(
+                        team,
+                        req,
+                        self.root / "cfg",
+                        policy_path,
+                        task,
+                        publish_reference=ref,
+                    ),
+                    result,
+                )
+                planner.assert_called_once()
+            self.assertEqual(posts, [])
+
     def test_stop_preserves_admitted_request_history(self):
         prefix = self.root.name
         finished, pending = prefix + "-finished", prefix + "-pending"
@@ -791,7 +868,6 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
             self.assertFalse(listed(moved, probe))
             # Records left by earlier versions. The first is as it was before checks named
             # their budget: only the charge it left says which project paid.
-            _ = self.db.model_usage.update_one(probe, {"$unset": {"budget": ""}})
             # For a short time a check named its principal and project instead. This one was
             # made with the limit set, so it left a charge as well.
             self.assertEqual(
@@ -806,6 +882,8 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
                 )[0]["run_id"]
             }
             self.assertNotEqual(charged, probe)
+            _ = self.db.model_usage.update_one(probe, {"$unset": {"budget": ""}})
+            self.assertEqual(http.get("/usage?project=p", headers=headers).status_code, 503)
             _ = self.db.model_usage.update_one(
                 charged, {"$unset": {"budget": ""}, "$set": ctl.scope("p")}
             )
@@ -829,17 +907,10 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
                     {**old, "_id": stray, "run_id": stray},
                 ]
             )
-            claims: list[object] = []
-
-            def claim(db: object) -> None:
-                claims.append(db)
-                claim_probes(self.db)
-
+            # Upgrades run in the deployment maintenance process, not a reader's HTTP request.
+            _ = maintain(self.db)
             upgraded: Document = {}
-            with (
-                patch("api.main.claim_probes", claim),
-                TestClient(application(self.db, ctl.cfg, policy, access)) as started,
-            ):
+            with TestClient(application(self.db, ctl.cfg, policy, access)) as started:
                 for _ in range(2):
                     upgraded = load_document(
                         started.get("/usage/summary?project=p", headers=headers).content
@@ -876,8 +947,7 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
                 },
                 {named: None, stray: None},
             )
-            # The records are read through once per controller start, not with every poll.
-            self.assertEqual(len(claims), 1)
+            self.assertEqual(maintain(self.db), 0)
             self.assertEqual(
                 http.put(
                     path, headers=headers, json={"model": "claude-mismatch"}
@@ -1792,6 +1862,7 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
         self.assertEqual(older, {"runs": 250, "requests": 250})
         self.assertEqual((requests[0], requests[-1]), ("request-250", "request-001"))
         self.assertEqual(len(ctl.tasks("p")), 500)
+        self.assertEqual(ctl.task_count("p"), 502)
         # The console is told the same with the list, and nothing when the list is whole.
         token = "history-fixture-token" * 3
         access = Access.model_validate(
@@ -1823,6 +1894,107 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
             self.assertEqual(
                 len(TypeAdapter(list[Document]).validate_json(reply.content)), 499
             )
+
+    def test_log_lookup_filters_by_task_before_reading_history(self):
+        ctl = self.control()
+        prefix = self.root.name
+        scope = ctl.scope("p")
+        target = prefix + "-a"
+        ids = [prefix + "-zz" + str(n) for n in range(101)] + [target]
+        self.addCleanup(lambda: self.db.executions.delete_many({"_id": {"$in": ids}}))
+        _ = self.db.executions.insert_many(
+            [
+                {
+                    "_id": ident,
+                    **scope,
+                    "run_id": ident,
+                    "created_at": time.time() + n,
+                    "state": "finished",
+                }
+                for n, ident in enumerate(ids)
+            ]
+        )
+        self.assertEqual([r["run_id"] for r in ctl.events("p", target)], [target])
+        self.assertEqual(ctl.events("p")[0]["run_id"], target)
+        self.assertNotEqual(ctl.events("p", offset=1, limit=1)[0]["run_id"], target)
+
+    def test_historical_probe_budget_search_resumes_between_batches(self):
+        key = self.root.name
+        projects = [f"{key}-{n:02}" for n in range(34)]
+        charges = [
+            charge_id(project, f"master/{key}" if n == 33 else key)
+            for n, project in enumerate(projects)
+        ]
+        self.addCleanup(
+            lambda: self.db.project_charges.delete_many({"_id": {"$in": charges}})
+        )
+        self.addCleanup(lambda: self.db.model_usage.delete_one({"_id": key}))
+        _ = self.db.project_charges.insert_many(
+            [
+                {
+                    "_id": ident,
+                    "project": project,
+                    "day": "fixture",
+                    "events": 1,
+                    "calls": 1,
+                }
+                for ident, project in zip(charges, projects, strict=True)
+            ]
+        )
+        _ = self.db.model_usage.insert_one(
+            {"_id": key, "selection_reason": "health probe"}
+        )
+        _ = claim_probes(self.db)
+        self.assertIsNotNone(
+            self.db.model_usage.find_one(
+                {
+                    "_id": key,
+                    "budget": {"$exists": False},
+                    "legacy_budget_after": {"$exists": True},
+                }
+            )
+        )
+        _ = maintain(self.db)
+        self.assertIsNotNone(
+            self.db.model_usage.find_one(
+                {
+                    "_id": key,
+                    "budget": projects[-1],
+                    "legacy_budget_after": {"$exists": False},
+                }
+            )
+        )
+
+    def test_quota_reconciliation_keeps_unknown_provider_spend_reserved(self):
+        ctl = self.control()
+        group = ModelManager.daily_group_key(self.root.name)
+        self.addCleanup(lambda: self.db.model_budgets.delete_one({"_id": group}))
+        call = self.root.name
+        self.addCleanup(lambda: self.db.model_usage.delete_one({"_id": call}))
+        _ = self.db.model_budgets.insert_one(
+            {
+                "_id": group,
+                "pending": 2,
+                "calls": 2,
+                "tokens": 0,
+                "holds": {"unsent": {"state": "reserved"}, call: {"state": "sent"}},
+            }
+        )
+        _ = self.db.model_usage.insert_one(
+            {"_id": call, "status": "started", **ctl.scope("p")}
+        )
+        unresolved = reconcile_reservations(self.db, group)
+        self.assertEqual([row["call"] for row in unresolved], [call])
+        self.assertTrue(
+            self.db.model_budgets.find_one({"_id": group, "pending": 1, "calls": 1})
+        )
+        for _ in range(2):
+            _ = reconcile_reservations(self.db, group, call=call, tokens=24)
+        self.assertTrue(
+            self.db.model_budgets.find_one(
+                {"_id": group, "pending": 0, "tokens": 24, "calls": 1}
+            )
+        )
 
     def test_a_fixed_task_reports_its_cancel_request_like_a_team_task(self):
         admin = self.control()

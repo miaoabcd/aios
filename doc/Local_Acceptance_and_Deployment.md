@@ -65,6 +65,18 @@ systemctl --user list-timers 'aios-*'
 
 Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` 中的 `bot_id` 和 `telegram` 将实际 Bot 和私聊用户绑定到可信主体。固定 `/fix` 流程要求主体为 `telegram-<私聊用户ID>`。协作模式按用户和项目保存，`/mode auto` 恢复自动选择。普通任务支持 `/task <等级> <说明>`、`/mode`、`/agent WorkerID [角色]` 和 `/resource`。先用 `/approval <引用>` 核对详情，再用同一引用批准或拒绝。网站首访、普通任务动作和发布动作的引用分别以 `site:`、`task:` 和 `platform:` 开头。实际 Bot 身份及收发验收使用专用测试账号。[命令与权限](Personal_AI_OS_Technical_Reference.md#ref-8-3)
 
+### 历史索引和规划配额对账
+
+在仓库根目录载入部署的私有服务环境，运行 `.venv/bin/python -m tools.maintenance migrate`。此命令安装项目、任务、事件与用量的查询索引，逐批更新历史记录，支持中断后重跑。`migrate --batches 1` 只推进一轮。首次建立索引的耗时取决于数据库规模。健康维护也会推进批次。旧版探针的扣费归属尚未确定时，`/usage` 和 `/usage/summary` 返回 `503 usage_upgrade_pending`。
+
+规划模型的每次调用在当日共享配额组内留下预约。运行 `.venv/bin/python -m tools.maintenance quota` 可以结算已知结果，并列出仍需核实的记录。活跃进程持有的组会在后续维护时复查。对输出中的 `group` 和 `call`，先向提供方核对是否提交及实际 Token 数，再执行下列命令。确认没有消耗才填写 0。无法核实的记录继续占用预约，避免再次支出受限额度。
+
+```bash
+.venv/bin/python -m tools.maintenance settle --group GROUP --call CALL --tokens VERIFIED_TOKENS
+```
+
+早期版本只保存聚合的 `pending` 计数。对于 `quota` 返回的 `legacy_pending`，先核对该组当日这一批可能消耗的 Token 总数，再执行 `.venv/bin/python -m tools.maintenance settle --group GROUP --legacy-pending COUNT --tokens VERIFIED_TOTAL`。计数变化后须重新核实。结算记录保存在该配额组或对应调用的用量记录中。
+
 ### 急停、备份与恢复
 
 部署终端可载入本地生成的环境。急停先在文件系统持久化，再取消队列、撤销待批动作。Web、Bot、CLI 与桌面使用同一停止状态。恢复前须核对仍在运行的任务及已领取的发布动作。
@@ -77,13 +89,19 @@ set +a
 .venv/bin/python -B -m tools.operations health
 ```
 
-定时备份通过维护标记关闭新写入，等活动任务退出，暂停本部署的写服务，完成数据库归档和文件校验后恢复之前运行的服务。直接调用 `tools.operations backup` 时先急停，再停用持有写锁的 API、Worker、调度等服务。密钥单独加密保管。单机版通过本机的独立 MongoDB 实例验证恢复。
+定时备份先检查登记目录、链接和文件类型，再阻止新写入、等待活动任务退出，并暂停本部署原本运行的写服务。备份前核对配置和数据库中的工作区与成果路径。静态或旧登记项目分散在多个根目录时，在 `backup-files.json` 中为每个未覆盖的根追加一个 `additional_<名称>` 键，值为绝对路径。名称用 1–80 个英文字母、数字、下划线或连字符。普通文件边复制边计算 SHA-256。支持留在同一归档源内的相对符号链接，保存链接文本及其摘要。绝对链接、越界链接和设备文件等特殊文件会导致备份失败。数据库归档和文件写完后先恢复服务，再从磁盘复核整份快照。成功日志记录快照路径（UTC 时间）、字节数、剩余空间、维护秒数和清理份数，可用 `journalctl --user -u aios-backup.service` 检查。凭证库密钥需单独加密保管。
+
+默认保留最近 7 份经过复核的自动快照。可在备份服务的环境中将 `AIOS_BACKUP_KEEP` 设为正整数。轮换仅清理本实例、本数据库使用新版格式生成且带有校验回执的定时快照。手工快照、旧格式快照、失败或未验证的目录和其他部署的快照由部署者核对、归档或清理。预留下一份完整快照的空间，磁盘写满会导致本轮失败。手工备份前先急停并停用持有写锁的服务：
 
 ```bash
 .venv/bin/python -B -m tools.operations backup "$PWD/backups/manual-001" --files secrets/local/backup-files.json
 ```
 
-恢复命令为 `tools.operations restore BACKUP_DIR NEW_FILES_DIR`。在独立的恢复环境保持急停，把 `AIOS_MONGO_URI` 指向另一 standalone 上新建的空库，库名也须不同。恢复会核对 SHA-256，重新封锁旧授权、临时租约和结果不明的发布。运行中断产生的部分恢复不能直接开放，改用新的空目标完成恢复并核实成果。确认后用 `tools.operations resume` 恢复调度。可恢复的数据截至最近一次成功备份，恢复耗时取决于实际数据量和存储介质。
+恢复在独立主机或隔离挂载环境内进行。保持恢复环境急停并停止其写服务，载入目标部署的环境文件，令 `AIOS_MONGO_URI` 指向**不同 standalone 实例中的异名空库**。受管 Linux 本机 Unix 套接字部署在 MongoDB 数据目录内保存持久的 `.aios-standalone-uuid`。其他部署须预先为每个 standalone 单独生成并持久保管 UUID，用 `AIOS_MONGO_INSTANCE_ID_FILE` 指定一个仅含该 UUID 的文件。同一实例的不同数据库名、连接地址和重启均须使用同一标识，独立实例各用自己的标识。
+
+1. **验证归档并暂存。** 执行 `.venv/bin/python -B -m tools.operations restore BACKUP_DIR NEW_FILES_DIR`，两个路径均使用绝对路径，文件目标须尚未存在。工具核对数据库归档和文件清单，校验复制落地后的文件，并将旧审批、租约和可能产生外部写入的记录隔离。旧版备份另须通过 `--legacy-files ORIGINAL_BACKUP_FILES_JSON --legacy-source-uri-env AIOS_RESTORE_SOURCE_URI` 提供原文件清单和指向原实例的环境变量，原实例须在线且进程标识与旧清单一致。若原实例已经重启，先从可确认的原部署制作新版备份。若原实例已损毁，使用可信备份介质在离线终端执行 `.venv/bin/python -B -m tools.operations extract-files BACKUP_DIR NEW_FILES_DIR`。该命令核验清单中数据库归档的摘要，将配置、项目和成果按文件组解出，并复核落地摘要；原始数据库归档仍在 `BACKUP_DIR/data/database.mongoarchive.gz`。它不连接 MongoDB，也不产生部署激活凭据。可以从解出目录取回文档，但旧任务、权限和外部交付仍须保持离线。新版备份可在原实例离线时验证来源与目标的持久标识。部分恢复失败时保持急停，换新的空库及文件目标重做整次恢复。
+2. **核对实际项目绑定。** 暂存成功后仍保留 `STOPPED` 和 `RESTORING`。按备份 `manifest.json` 中的 `sources`（旧包按原清单与受管项目登记），将 `NEW_FILES_DIR` 下每组**实际暂存文件或目录**放回原绝对路径。新建项目对应 `agentWorks/<目录名>`。在隔离环境内先移开占位文件，再于同一文件系统重命名暂存对象，或将暂存对象 bind mount 到登记路径。使用挂载时，将其写入恢复主机的持久挂载配置，并确保服务在挂载成功后启动。不要在运行中的原部署上替换文件。载入恢复环境实际使用的 `AIOS_CONTROL_CONFIG` 和 `AIOS_TEAM_POLICY`，再运行 `.venv/bin/python -B -m tools.operations activate-restore`。工具核对暂存对象的设备号、inode、文件清单以及配置和数据库中每个登记项目的工作区与成果覆盖范围。激活后仍保持急停。
+3. **核对历史交付并恢复服务。** 在可信终端运行 `.venv/bin/python -B -m tools.operations list-restored-deliveries` 查看待对账记录，与目标 Drive 文件夹、已分配文件 ID 及远端已有结果逐项比对。确认继续的交付执行 `.venv/bin/python -B -m tools.operations reconcile-drive RUN_ID retry`，沿用已有文件 ID。确认停止自动交付时，将 `retry` 改为 `skip`。保留待对账状态的任务不会被上传 Worker 领取。恢复时尚在排队或执行的规划请求停止派发，尚待网站授权的任务也被关闭。原请求、审批快照、旧状态和回执仍可核对。即使任务此前已取消，待兑现的网站批准也不会重放。若仍需执行，确认项目权限后以新的任务 ID 重新提交；已经写入项目配置的来源按恢复后的权限清单核对。另行核对运行中的任务、发布和 Bot 回执，完成后执行 `.venv/bin/python -B -m tools.operations resume`，启动部署服务并检查健康。可恢复的数据截至最近一次成功备份，恢复耗时取决于实际数据量和存储介质。
 
 ## 验收证据
 
@@ -413,4 +431,4 @@ systemctl --user start aios-desktop.service
 .venv/bin/python -m tools.google_drive --project PROJECT_ID disconnect
 ```
 
-每个阶段可声明最多 32 个最终文件。桌面或浏览器生成的原件按块读写和上传。通过结构化响应直接交付的小文件，每份内嵌内容最多 1,048,576 个字符。[Google Drive 原件上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
+每个阶段可声明最多 32 个最终文件。桌面或浏览器生成的原件按块读写和上传。上传会话地址保存在部署者私有状态目录的 `drive-uploads/` 中。重试时查询 Google 已确认的位置继续上传，通过文件 ID、父目录、文件名和 SHA-256 核验后删除该文件的会话记录。通过结构化响应直接交付的小文件，每份内嵌内容最多 1,048,576 个字符。[Google Drive 原件上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads)

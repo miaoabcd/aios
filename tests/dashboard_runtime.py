@@ -18,12 +18,13 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 from api.main import application
 from core.approvals import Approval
-from core.control import Access
+from core.control import Access, Control, Identity
 from core.controller_config import Config
 from core.documents import document, string_field
 from tests.gui import chrome_executable, private_desktop
 from tests.team_runtime import CollaborationFixture
 from tools.computer_use.xfce_browser import SOCKET_NAME
+from tools.desktop_control import Viewers
 
 
 @contextmanager
@@ -386,6 +387,15 @@ class DashboardTests(CollaborationFixture):
                     page.get_by_role("button", name="立即运行", exact=True).click()
                     expect(first).to_contain_text("已完成", timeout=25000)
                     expect(detail).to_contain_text("执行进度")
+                    stages_url = "**/stages?*"
+                    _ = page.route(stages_url, lambda route: route.fulfill(status=503, body="unavailable"))
+                    page.get_by_role("button", name="桌面", exact=True).click()
+                    page.get_by_role("button", name="任务", exact=True).click()
+                    page.locator("button.row").first.click()
+                    expect(detail).to_contain_text("阶段加载失败")
+                    page.unroute(stages_url)
+                    detail.get_by_role("button", name="重试", exact=True).click()
+                    expect(detail).not_to_contain_text("阶段加载失败")
                     page.get_by_text("原始成果数据").click()
                     expect(
                         page.get_by_role("region", name="任务成果").locator("pre")
@@ -494,3 +504,30 @@ class DashboardTests(CollaborationFixture):
                     ).to_be_visible()
                 finally:
                     browser.close()
+            member = Identity(principal="viewer-member", projects=frozenset({"p"}))
+            accounts = Access(tokens={}, telegram={"901": member})
+            admin = Control(self.db, cfg, policy, next(iter(access.tokens.values())))
+            member_ctl = Control(self.db, cfg, policy, member)
+            viewers = Viewers()
+            self.addCleanup(viewers.close)
+            _ = admin.assign("p", member.principal, True, accounts)
+            _ = viewers.take(member_ctl, "p", resource)
+            child, = viewers.children.values()
+            other = admin.viewer_leases(member.principal, "unrelated") / "active.lease"
+            other.parent.mkdir(parents=True, mode=0o700)
+            other.touch(mode=0o600)
+            _ = admin.assign("p", member.principal, False, accounts)
+            _ = child.wait(timeout=12)
+            self.assertTrue(other.is_file())
+            _ = desktop.policy.grant(30, 1)
+            _ = admin.assign("p", member.principal, True, accounts)
+            _ = viewers.take(member_ctl, "p", resource)
+            child, = viewers.children.values()
+            _ = viewers.release(admin, "p", resource)
+            self.assertIsNotNone(child.poll())
+            with socket.socket() as occupied:
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                occupied.bind(("127.0.0.1", ports[1]))
+                occupied.listen()
+                with self.assertRaisesRegex(ValueError, "failed to acquire"):
+                    _ = viewers.take(member_ctl, "p", resource)

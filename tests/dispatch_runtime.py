@@ -1,0 +1,163 @@
+"""Durable Telegram planning and authorization-aware background dispatch regressions."""
+
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
+
+from core.control import Access, Control, Identity, finish_withdrawal
+from core.documents import Document, document, string_field
+from core.project_workers import ProjectWorkers
+from core.team_policy import TeamRequest
+from tests.control_runtime import ManagementFixture
+from tools.dispatch import (
+    authorized_config,
+    dispatch_indexes,
+    health_projects,
+    identities,
+    plan_next,
+    scopes,
+)
+from tools.team import Arguments, execute
+from tools.telegram_bot import Bot, Gateway
+
+
+def message(chat: int, number: int, command: str) -> Document:
+    return {"update_id": number, "message": {"message_id": number, "chat": {"id": chat, "type": "private"},
+                                             "from": {"id": chat, "is_bot": False}, "text": command}}
+
+
+class DispatchTests(ManagementFixture):
+    def test_timeout_does_not_hold_cursor_or_duplicate_planning_and_terminal_notification(self):
+        ctl = self.control()
+        access = Access(tokens={}, bot_id=713, telegram={"711": ctl.actor, "712": ctl.actor})
+        bot = Bot("fixture", "http://127.0.0.1:9091")
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+        _ = self.db.bot_preferences.insert_one({"_id": "713/711", "project": "p"})
+        incoming = [message(711, 1, "/task public 确认收据"), message(712, 2, "/help")]
+        calls: list[str] = []
+
+        def call(method: str, fields: Document) -> object:
+            if method == "getUpdates":
+                return incoming if fields["offset"] == 0 else []
+            calls.append(method)
+            return {"message_id": 934}
+
+        run = ctl.context("p", "tg-713-711-1").run_id
+        with patch.object(bot, "call", side_effect=call):
+            gateway.poll()
+            self.assertEqual((self.db.bot_offsets.find_one({"_id": "713"}) or {}).get("next"), 3)
+            self.assertEqual(calls.count("sendMessage"), 2)
+            row = self.db.team_requests.find_one({"_id": run}) or {}
+            self.assertEqual(document(row["planning"])["attempts"], 0)
+            # Worker restart reads the immutable input and uses the persisted retry boundary.
+            with patch.object(Control, "submit", side_effect=subprocess.TimeoutExpired("planner", 1)) as model:
+                for _ in range(3):
+                    _ = self.db.team_requests.update_one({"_id": run}, {"$set": {"planning.next": 0}})
+                    self.assertTrue(plan_next(self.db, ctl.cfg, ctl.policy, access))
+                    self.assertFalse(plan_next(self.db, ctl.cfg, ctl.policy, access))
+                self.assertEqual(model.call_count, 3)
+            self.assertEqual(ctl.task("p", run, "status")["status"], "waiting_master")
+            gateway.message(message(711, 3, "/resume " + run))
+            self.assertTrue(plan_next(self.db, ctl.cfg, ctl.policy, access))
+            self.assertEqual(ctl.task("p", run, "status")["status"], "waiting_worker")
+            gateway.message(message(711, 4, "/stop " + run))
+            gateway.refresh()
+            job = self.db.bot_jobs.find_one({"_id": "tg-713-711-1"}) or {}
+            self.assertIs(job.get("done"), True)
+            self.assertEqual(job["delivery_status"], "SENT")
+            with patch.object(Control, "team", side_effect=AssertionError("closed job was read")):
+                gateway.refresh()
+
+    def test_stopall_from_another_chat_while_the_planner_is_stalled(self):
+        ctl = self.control()
+        access = Access(tokens={}, bot_id=727, telegram={"720": ctl.actor, "721": ctl.actor})
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, Bot("fixture", "http://127.0.0.1:9091"))
+        _ = self.db.bot_preferences.insert_one({"_id": "727/720", "project": "p"})
+        entered, release = Event(), Event()
+        req = "tg-727-720-2"
+        with patch.object(gateway.bot, "call", return_value={"message_id": 801}):
+            gateway.message(message(720, 2, "安排一项测试"))
+
+            def stall(*_args: object, **_kwargs: object) -> None:
+                entered.set()
+                _ = release.wait(10)
+                raise subprocess.TimeoutExpired("planner", 1)
+
+            with patch.object(Control, "submit", side_effect=stall), ThreadPoolExecutor(max_workers=1) as thread:
+                work = thread.submit(plan_next, self.db, ctl.cfg, ctl.policy, access)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    gateway.message(message(721, 3, "/stopall"))
+                    self.assertEqual(ctl.team("p", req).status()["status"], "cancelled")
+                finally:
+                    release.set()
+                self.assertTrue(work.result(timeout=5))
+        self.assertEqual(ctl.team("p", req).status()["status"], "cancelled")
+
+    def test_revocation_closes_work_and_preserves_receipts_and_other_principals(self):
+        admin = self.control()
+        target = Identity(principal="member")
+        access = Access(tokens={}, bot_id=702, telegram={"703": target, "704": admin.actor})
+        _ = admin.assign("p", "member", True, access)
+        member = Control(self.db, admin.cfg, admin.policy, target)
+        req = TeamRequest(objective="待规划")
+        run = string_field(member.submit("p", "awaiting-plan", req, telegram_chat=703), "run_id")
+        base: Document = {"principal_id": "member", "project_id": "p"}
+        _ = self.db.workflow_runs.insert_many([
+            {**base, "_id": "queued", "queue": {"state": "queued"}},
+            {**base, "_id": "running", "queue": {"state": "running"}},
+            {**base, "_id": "transfer", "queue": {"state": "done"}, "drive_delivery": {"state": "retry", "ids": ["x"]}},
+            {**base, "_id": "other", "principal_id": "other", "queue": {"state": "queued"}},
+        ])
+        _ = self.db.team_requests.insert_many([
+            {**base, "_id": "legacy-unadmitted", "status": "received"},
+            {**base, "_id": "queued", "status": "received", "admitted": True},
+        ])
+        _ = self.db.bot_jobs.insert_one({"_id": "notification", "project": "p", "chat": 703, "bot_id": 702})
+        _ = admin.assign("p", "member", False, access)
+        self.assertEqual((self.db.team_requests.find_one({"_id": run}) or {}).get("status"), "cancelled")
+        self.assertEqual((self.db.team_requests.find_one({"_id": "legacy-unadmitted"}) or {}).get("status"), "cancelled")
+        self.assertEqual((self.db.team_requests.find_one({"_id": "queued"}) or {}).get("status"), "received")
+        self.assertEqual((self.db.workflow_runs.find_one({"_id": "queued"}) or {}).get("decision"), "cancelled")
+        self.assertEqual((self.db.workflow_runs.find_one({"_id": "running"}) or {}).get("decision"), "cancel_requested")
+        drive = document((self.db.workflow_runs.find_one({"_id": "transfer"}) or {})["drive_delivery"])
+        self.assertEqual((drive["state"], drive["ids"]), ("blocked", ["x"]))
+        self.assertIsNone((self.db.workflow_runs.find_one({"_id": "other"}) or {}).get("decision"))
+        self.assertIs((self.db.bot_jobs.find_one({"_id": "notification"}) or {}).get("done"), True)
+        # Recover an older interrupted unassignment, then grant again.
+        _ = self.db.project_assignments.update_one({"principal": "member"}, {"$unset": {"work_closed": ""}})
+        finish_withdrawal(self.db, access)
+        _ = admin.assign("p", "member", True, access)
+        self.assertEqual(member.task("p", run, "resume")["status"], "cancelled")
+
+    def test_idle_discovery_and_distinct_logins_and_dynamic_health(self):
+        ctl = self.control()
+        web = Identity(principal="member", projects=frozenset({"p"}))
+        access = Access(tokens={"web": web}, telegram={"704": Identity(principal="member"), "705": ctl.actor})
+        dispatch_indexes(self.db)
+        _ = ctl.create("dynamic-check")
+        groups = identities(access)
+        self.assertEqual(len(groups["member"]), 2)
+        self.assertIsNotNone(authorized_config(self.db, ctl.cfg, ctl.policy, list(reversed(groups["member"])), "p"))
+        self.assertIsNone(authorized_config(self.db, ctl.cfg, ctl.policy, groups["member"], "dynamic-check"))
+        self.assertEqual([project for _, project in health_projects(self.db, ctl.cfg, ctl.policy, access)],
+                         ["p", "dynamic-check"])
+        # Only the dynamic project selects a non-subscription text role. The second
+        # timer pass reuses its unexpired record even when the capability is offline.
+        agent = ctl.policy.agents["worker"].model_copy(update={"roles": frozenset({"researcher"})})
+        policy = ctl.policy.model_copy(update={"agents": {"worker": agent}})
+        ProjectWorkers(workers={}).save(self.db, "p", ctl.cfg.projects["p"].project, policy)
+        checked: list[tuple[str, object]] = []
+        for _ in range(2):
+            for cfg, project in health_projects(self.db, ctl.cfg, policy, access):
+                checks = execute(self.db, cfg, policy, Arguments(command="refresh-health", project=project, request="health"))
+                checked.append((project, checks["checks"]))
+        self.assertEqual(checked, [("p", []), ("dynamic-check", [
+            {"agent_id": "worker", "role": "researcher", "health": "unavailable", "cli_version": ""}
+        ]), ("p", []), ("dynamic-check", [])])
+        with patch.object(Control, "config", side_effect=AssertionError("idle scan loaded project settings")):
+            self.assertEqual(list(scopes(self.db)), [])
+        _ = self.db.workflow_runs.insert_one({"_id": "active", "principal_id": "member", "project_id": "p",
+                                               "queue": {"state": "queued", "created": 2}})
+        self.assertEqual(list(scopes(self.db)), [("member", "p")])

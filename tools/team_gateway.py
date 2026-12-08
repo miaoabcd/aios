@@ -11,8 +11,9 @@ from mcp.types import Tool
 
 from core.accounts import Accounts
 from core.documents import Document, document, string_field
+from core.identifiers import Name
 from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
-from core.team_policy import Proposal, TeamRequest
+from core.team_policy import PolicyModel, Proposal, TeamRequest
 from workers.mcp import StdioTool
 from workflows.collaboration import Collaboration
 from workflows.publishing import Publishing
@@ -20,11 +21,17 @@ from workflows.publishing import Publishing
 TEAM_TOOLS = Path(__file__).resolve().parents[1] / "config/team_tools.yaml"
 
 
+class PublishReference(PolicyModel):
+    reference: Name
+
+
 def gateway(
     team: Collaboration,
     request: TeamRequest,
     resources: Mapping[str, StdioTool],
     policy: Path = TEAM_TOOLS,
+    *,
+    publish_reference: str | None = None,
 ) -> Server[object, object]:
     allowed = load_allowed_operations(policy)
     empty: Document = {
@@ -34,6 +41,8 @@ def gateway(
     }
 
     def submit(args: Document) -> Document:
+        if publish_reference is not None:
+            raise ValueError("This request is bound to a reviewed draft")
         choice = Proposal.model_validate(args)
         # The trusted request retains control of task objective, resources, roles, class and overrides.
         chosen = request.planned(choice)
@@ -51,12 +60,12 @@ def gateway(
 
     accounts = Accounts(team.db, team.ctx, team.policy)
     publisher = Publishing(accounts)
-    reference: Document = {
-        "type": "object",
-        "properties": {"reference": {"type": "string", "maxLength": 128}},
-        "required": ["reference"],
-        "additionalProperties": False,
-    }
+    def request_publish(args: Document) -> Document:
+        reference = PublishReference.model_validate(args).reference
+        if publish_reference is not None and reference != publish_reference:
+            raise ValueError("Draft reference differs from the requested approval")
+        return publisher.request(reference)
+
     ops: dict[str, tuple[Document, Callable[[Document], Document]]] = {
         "list_agents": (
             empty,
@@ -87,8 +96,8 @@ def gateway(
             },
         ),
         "request_publish": (
-            reference,
-            lambda a: publisher.request(string_field(a, "reference")),
+            PublishReference.model_json_schema(),
+            request_publish,
         ),
         "get_project_context": (empty, lambda _: team.store.memory()),
     }

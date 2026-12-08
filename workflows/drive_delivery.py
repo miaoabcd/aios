@@ -17,6 +17,7 @@ from core.google_drive import (
     DriveProject,
     FolderBinding,
     OAuthGrant,
+    delivery_access,
     drive_id,
 )
 from core.locks import ResourceBusy, locked
@@ -55,6 +56,7 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
         with (
             locked(private_state_dir() / (ctx.run_id + ".drive.lock"), wait=False),
             action_window(),
+            delivery_access(cfg.principal_id, project_id, shared=True),
             project.lock(),
         ):
             current = db.workflow_runs.find_one({"_id": ctx.run_id, **pending})

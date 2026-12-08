@@ -26,6 +26,7 @@ export type Approval = {
   reference: string;
   status: string;
   action_hash: string;
+  capacity_full?: boolean;
   request_id?: string;
   expires_at?: string;
   snapshot?: Doc;
@@ -261,6 +262,7 @@ function ApprovalDetail({
               <strong className="break-all">{text(snapshot.origin)}</strong>,
             ],
             ["项目", home],
+            ...(snapshot.at_capacity || item.capacity_full ? [["容量", "来源已满，请管理员先腾出名额。"] as [string, string]] : []),
             ["浏览器", <span className="mono">{text(snapshot.resource)}</span>],
             [
               "发起任务",

@@ -5,7 +5,6 @@ import base64
 import hashlib
 import json
 import os
-import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,16 +22,23 @@ from pymongo.errors import PyMongoError
 from core.account_oauth import begin, finish
 from core.accounts import AccountSpec
 from core.approvals import PublishDraft
+from core.browser_access import SitePermissionsBusy
 from core.control import Access, Control, private_file
 from core.controller_config import Config, DesktopBinding
 from core.documents import Document, string_field
 from core.emergency import mark_stopped, resume, stopped
+from core.history import UsageHistoryPending
 from core.identifiers import Name
 from core.locks import ResourceBusy
-from core.model_manager import ModelManager, WaitingMaster, claim_probes
+from core.model_manager import ModelManager, WaitingMaster
 from core.project_budget import ProjectLimitReached, ProjectLimits
 from core.project_models import ProjectDataDenied, ProjectModels
-from core.project_permissions import PermissionEdit, PermissionView, RevisionChanged
+from core.project_permissions import (
+    PermissionEdit,
+    PermissionView,
+    RevisionChanged,
+    SiteCapacity,
+)
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
@@ -97,6 +103,9 @@ class Reconciliation(PolicyModel):
     confirmed_absent: bool = False
 
 
+DASHBOARD_DIR = Path(__file__).resolve().parents[1] / "dashboard/dist"
+
+
 def application(
     db: Database[Document],
     cfg: Config,
@@ -106,22 +115,6 @@ def application(
 ) -> FastAPI:
     viewers = Viewers()
     logins = WebLogins()
-    claimed = threading.Event()
-    claiming = threading.Lock()
-
-    def upgrade_usage() -> None:
-        """Give probes recorded by earlier versions their budget, once per controller start.
-
-        It waits for the first usage request so that a database outage at start delays nothing,
-        and is tried again until it has succeeded once.
-        """
-        if claimed.is_set():
-            return
-        with claiming:
-            if not claimed.is_set():
-                claim_probes(db)
-                claimed.set()
-
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         try:
@@ -149,6 +142,10 @@ def application(
             raise HTTPException(401, "Authentication required") from None
         return Control(db, cfg, policy, actor)
 
+    @app.exception_handler(UsageHistoryPending)
+    async def usage_pending(_: Request, exc: UsageHistoryPending) -> JSONResponse:
+        return JSONResponse({"code": "usage_upgrade_pending", "detail": str(exc)}, status_code=503)
+
     @app.exception_handler(ProjectDataDenied)
     async def data_denied(_: Request, exc: ProjectDataDenied) -> JSONResponse:
         return JSONResponse({"code": "project_data_denied", "detail": str(exc)}, status_code=403)
@@ -156,6 +153,14 @@ def application(
     @app.exception_handler(PermissionError)
     async def denied(_: Request, _exc: PermissionError) -> JSONResponse:
         return JSONResponse({"detail": "Access denied"}, status_code=403)
+
+    @app.exception_handler(SiteCapacity)
+    async def site_capacity(_: Request, exc: SiteCapacity) -> JSONResponse:
+        return JSONResponse({"code": "site_capacity", "detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(SitePermissionsBusy)
+    async def site_busy(_: Request, exc: SitePermissionsBusy) -> JSONResponse:
+        return JSONResponse({"code": "site_permissions_busy", "detail": str(exc)}, status_code=423)
 
     @app.exception_handler(SkillError)
     async def invalid_skill(_: Request, exc: SkillError) -> JSONResponse:
@@ -229,7 +234,7 @@ def application(
         config = control.config(project)
         return {
             "project_id": project,
-            "tasks": len(control.tasks(project)),
+            "tasks": control.task_count(project),
             "resources": sorted(config.project_tools.get(project, {})),
         }
 
@@ -461,9 +466,10 @@ def application(
 
     @app.get("/events")
     def events(
-        project: str, control: Annotated[Control, Depends(session)]
+        project: str, control: Annotated[Control, Depends(session)],
+        run: str | None = None, offset: int = 0, limit: int = 100,
     ) -> list[Document]:
-        return control.events(project)
+        return control.events(project, run, offset=offset, limit=limit)
 
     @app.get("/events/stream")
     async def stream(
@@ -634,7 +640,6 @@ def application(
     def usage_summary(
         project: str, control: Annotated[Control, Depends(session)]
     ) -> Document:
-        upgrade_usage()
         return control.usage(project)
 
     @app.get("/usage")
@@ -642,25 +647,11 @@ def application(
         project: str, control: Annotated[Control, Depends(session)]
     ) -> list[Document]:
         # The most recent calls and stages. Totals come from /usage/summary.
-        upgrade_usage()
-        master = list(
-            db.model_usage.find(
-                control.model_calls(project),
-                {
-                    "_id": 0,
-                    "run_id": 1,
-                    "selection_reason": 1,
-                    "profile": 1,
-                    "tokens": 1,
-                    "usage_source": 1,
-                    "quota_group": 1,
-                    "status": 1,
-                    "duration": 1,
-                },
-            )
-            .sort("$natural", -1)
-            .limit(500)
-        )
+        master = list(db.model_usage.aggregate([
+            *control.model_call_pipeline(project, recent=500),
+            {"$project": {"_id": 0, "run_id": 1, "selection_reason": 1, "profile": 1,
+                          "tokens": 1, "usage_source": 1, "quota_group": 1, "status": 1, "duration": 1}},
+        ]))
         workers = list(
             db.executions.find(
                 control.scope(project),
@@ -676,7 +667,7 @@ def application(
                     "evidence.role": 1,
                 },
             )
-            .sort("$natural", -1)
+            .sort([("created_at", -1), ("storage_order", -1), ("_id", -1)])
             .limit(500)
         )
         return [{"source": "master", **item} for item in master] + [
@@ -892,9 +883,8 @@ def application(
             ).limit(250)
         )
 
-    static = Path(__file__).resolve().parents[1] / "dashboard/dist"
-    if static.is_dir():
-        app.mount("/", StaticFiles(directory=static, html=True), name="dashboard")
+    if DASHBOARD_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=DASHBOARD_DIR, html=True), name="dashboard")
     return app
 
 

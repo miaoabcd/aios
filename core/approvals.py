@@ -167,6 +167,7 @@ class Approval:
             "media_bytes": blobs,
             "ttl_seconds": ttl,
             "expires_at": now + timedelta(seconds=ttl),
+            "created_at": now.replace(tzinfo=timezone.utc).timestamp(),
             "status": "WAITING_APPROVAL",
             "active": True,
         }

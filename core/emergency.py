@@ -37,7 +37,15 @@ def epoch() -> int:
         return 0
 
 
+def check_restore_files(db: Database[Document] | None = None) -> None:
+    if (state_dir() / "RESTORING").exists() or (
+        db is not None and db.restore_control.find_one({"_id": "activation", "state": "staged"}, {"_id": 1})
+    ):
+        raise EmergencyStop("Verify and activate the restored project files before opening a project")
+
+
 def check_running() -> None:
+    check_restore_files()
     if stopped():
         raise EmergencyStop("Emergency stop is active")
     if (state_dir() / "MAINTENANCE").exists():
@@ -137,8 +145,7 @@ def _invalidate(db: Database[Document]) -> None:
 
 def resume(db: Database[Document]) -> None:
     with locked(private_state_dir() / "actions.lock"):
-        if (state_dir() / "RESTORING").exists():
-            raise ValueError("Complete the database restore before resuming")
+        check_restore_files(db)
         if not stopped():
             return
         _invalidate(db)

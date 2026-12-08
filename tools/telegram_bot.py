@@ -5,8 +5,9 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
-from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,12 +16,15 @@ from pydantic import TypeAdapter
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from core.browser_access import SitePermissionsBusy
 from core.control import Access, Control, private_file
 from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
+from core.emergency import private_state_dir
 from core.locks import locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
+from core.project_permissions import SiteCapacity
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
@@ -229,6 +233,7 @@ class Gateway:
         self.policy: Management = policy
         self.access: Access = access
         self.bot: Bot = bot
+        _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
 
     def delivery_id(self, key: str) -> str:
         return f"{self.access.bot_id}/{key}"
@@ -409,7 +414,7 @@ class Gateway:
                 control, chat, number, project, prefs, cmd, args, update
             )
             reply = _command_reply(address, cmd, result)
-        except (SkillError, ProjectDataDenied) as exc:
+        except (SkillError, ProjectDataDenied, SiteCapacity, SitePermissionsBusy) as exc:
             reply = {**address, "method": "sendMessage", "text": str(exc)}
         except ProjectLimitReached as exc:
             reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
@@ -550,66 +555,71 @@ class Gateway:
             _ = self.db.bot_preferences.update_one(pref, change, upsert=True)
             return {"mode": args}
         if cmd == "/fix":
-            if ctl.actor.principal != f"telegram-{chat}":
-                raise PermissionError("Fix route must match the trusted chat identity")
-            ctx = ctl.context(project)
-            ProjectModels.load(self.db, ProjectWorkers.key(project, ctx.project)).check_data("internal")
-            routes = self.routes(ctl, chat, project)
-            # Incoming Bot API messages may contain ordinary ancillary fields (date, entities).
-            # Bind only the exact subset expected by the legacy verified result workflow.
-            original = document(update["message"])
-            minimal = {
-                "update_id": update["update_id"],
-                "message": {
-                    "from": {"id": chat, "is_bot": False},
-                    "chat": {"id": chat, "type": "private"},
-                    "message_id": number,
-                    "text": original["text"],
-                },
-            }
-            receipt = receive_update(self.db, routes, minimal)
+            with locked(private_state_dir() / "create-project.lock", shared=True):
+                if ctl.actor.principal != f"telegram-{chat}":
+                    raise PermissionError("Fix route must match the trusted chat identity")
+                ctx = ctl.context(project)
+                ProjectModels.load(self.db, ProjectWorkers.key(project, ctx.project)).check_data("internal")
+                routes = self.routes(ctl, chat, project)
+                # Incoming Bot API messages may contain ordinary ancillary fields (date, entities).
+                # Bind only the exact subset expected by the legacy verified result workflow.
+                original = document(update["message"])
+                minimal = {
+                    "update_id": update["update_id"],
+                    "message": {
+                        "from": {"id": chat, "is_bot": False},
+                        "chat": {"id": chat, "type": "private"},
+                        "message_id": number,
+                        "text": original["text"],
+                    },
+                }
+                receipt = receive_update(self.db, routes, minimal)
 
-            _ = self.db.bot_jobs.update_one(
-                {"_id": request},
-                {
-                    "$setOnInsert": {
-                        "chat": chat,
-                        "number": number,
-                        "project": project,
-                        "bot_id": self.access.bot_id,
-                    }
-                },
-                upsert=True,
-            )
-            with suppress(ValueError):
-                _ = execute(
-                    self.db,
-                    ctl.config(project),
-                    Arguments(
-                        action="submit",
-                        project=project,
-                        request=request,
-                        task=args,
-                        engineer=string_field(prefs, "agent") if prefs.get("agent") else None,
-                    ),
+                _ = self.db.bot_jobs.update_one(
+                    {"_id": request},
+                    {
+                        "$setOnInsert": {
+                            "chat": chat,
+                            "number": number,
+                            "project": project,
+                            "principal": ctl.actor.principal,
+                            "bot_id": self.access.bot_id,
+                        }
+                    },
+                    upsert=True,
                 )
-            return "已收到任务请求。\n任务 " + receipt["run_id"]
+                try:
+                    _ = execute(
+                        self.db,
+                        ctl.config(project),
+                        Arguments(
+                            action="submit",
+                            project=project,
+                            request=request,
+                            task=args,
+                            engineer=string_field(prefs, "agent") if prefs.get("agent") else None,
+                        ),
+                    )
+                except ValueError:
+                    # The fixed workflow has no background planner to retry a rejected admission.
+                    _ = self.db.bot_jobs.update_one({"_id": request}, {"$set": {"admission_refused": True}})
+                return "已收到任务请求。\n任务 " + receipt["run_id"]
         if cmd in ("/pause", "/resume", "/stop", "/result"):
-            return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]))
+            return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]), telegram_chat=chat)
         if cmd == "/status" and not args:
             from core.emergency import stopped
 
             return {
                 "project": project,
                 "status": "stopped" if stopped() else "ready",
-                "tasks": len(ctl.tasks(project)),
+                "tasks": ctl.task_count(project),
             }
         if cmd == "/tasks":
             return ctl.tasks(project)
         if cmd == "/status":
             return ctl.task(project, args, "status")
         if cmd == "/logs":
-            return [r for r in ctl.events(project) if r.get("run_id") == args]
+            return ctl.events(project, args)
         if cmd == "/agents":
             return ctl.inventory(project)
         if cmd == "/sessions":
@@ -661,6 +671,7 @@ class Gateway:
                     f"项目 {site['project']} 的浏览器 {site['resource']} 申请访问 {site['origin']}。",
                     f"任务 {site['run_id']}，发起人 {site['principal']}。",
                     "批准后，同一项目浏览器的后续任务可直接访问此网站，管理员可在项目权限中撤销。",
+                    *(("来源已满，请管理员先腾出名额。",) if site.get("at_capacity") or items[0].get("capacity_full") else ()),
                     f"/approve {args}",
                     f"/reject {args}",
                 ))
@@ -725,7 +736,7 @@ class Gateway:
                 else "researcher"
             )
             task["assignments"] = {str(role): prefs["agent"]}
-        status = ctl.submit(project, request, TeamRequest.model_validate(task))
+        status = ctl.submit(project, request, TeamRequest.model_validate(task), telegram_chat=chat)
         _ = self.db.bot_jobs.update_one(
             {"_id": request},
             {
@@ -733,6 +744,7 @@ class Gateway:
                     "chat": chat,
                     "number": number,
                     "project": project,
+                    "principal": ctl.actor.principal,
                     "bot_id": self.access.bot_id,
                     "kind": "team",
                 }
@@ -751,7 +763,7 @@ class Gateway:
 
     def refresh(self) -> None:
         for row in self.db.bot_jobs.find(
-            {"bot_id": self.access.bot_id, "done": {"$ne": True}}
+            {"bot_id": self.access.bot_id, "done": {"$in": [False, None]}}
         ):
             chat = TypeAdapter(int).validate_python(row["chat"])
             req = string_field(row, "_id")
@@ -760,10 +772,16 @@ class Gateway:
                 "chat_id": chat,
                 "reply_parameters": {"message_id": row["number"]},
             }
+            terminal = False
             try:
                 ctl = self.control(chat)
+                ctx = ctl.context(project, req)
+                terminal = self.db.workflow_runs.find_one(
+                    {"_id": ctx.run_id, "queue.state": "done"}, {"_id": 1}
+                ) is not None
                 if row.get("kind") == "team":
                     report = ctl.team(project, req).result()
+                    terminal = terminal or report.get("status") == "cancelled"
                     if report.get("status") == "completed":
                         reply = {
                             **address,
@@ -795,7 +813,14 @@ class Gateway:
                         }
                 else:
                     reply = build_reply(self.db, self.routes(ctl, chat, project), req)
+                    if row.get("admission_refused") and not self.db.workflow_runs.find_one({"_id": ctx.run_id}, {"_id": 1}):
+                        terminal = True
+                        if not self.db.user_requests.find_one({"_id": req, "worker_blocker": {"$exists": True}}, {"_id": 1}):
+                            reply = {**address, "method": "sendMessage", "text": f"计划未受理，请核对项目和 Worker 设置。\n任务 {ctx.run_id}"}
             except PermissionError:
+                _ = self.db.bot_jobs.update_one(
+                    {"_id": req}, {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}}
+                )
                 continue
             except (RecoveryError, ValueError, KeyError, OSError):
                 reply = {
@@ -805,29 +830,44 @@ class Gateway:
                 }
             first = f"{self.access.bot_id}/{chat}/{row['number']}"
             sent = self.db.bot_deliveries.find_one(
-                {"_id": self.delivery_id(first), "status": "SENT"}
+                {"_id": self.delivery_id(first)}
             )
-            if not sent:
+            if not sent or sent["status"] == "SENDING":
+                continue
+            if sent["status"] != "SENT":
+                _ = self.db.bot_jobs.update_one(
+                    {"_id": req}, {"$set": {"done": True, "delivery_status": "RECONCILE_INITIAL_DELIVERY"}}
+                )
                 continue
             if reply["method"] == "sendMessage" and isinstance(
                 sent.get("message_id"), int
             ):
                 _ = reply.pop("reply_parameters", None)
                 reply.update(method="editMessageText", message_id=sent["message_id"])
-            delivered = self.deliver(
-                req
-                + "/"
-                + hashlib.sha256(
-                    json.dumps(reply, sort_keys=True).encode()
-                ).hexdigest(),
-                reply,
-            )
-            if reply["method"] == "sendDocument":
+            with locked(private_state_dir() / "create-project.lock", shared=True):
+                try:
+                    _ = self.control(chat).config(project)
+                except PermissionError:
+                    _ = self.db.bot_jobs.update_one(
+                        {"_id": req}, {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}}
+                    )
+                    continue
+                if not self.db.bot_jobs.find_one({"_id": req, "done": {"$ne": True}}, {"_id": 1}):
+                    continue
+                delivered = self.deliver(
+                    req
+                    + "/"
+                    + hashlib.sha256(
+                        json.dumps(reply, sort_keys=True).encode()
+                    ).hexdigest(),
+                    reply,
+                )
+            if terminal or reply["method"] == "sendDocument" or delivered in ("UNKNOWN", "SENDING"):
                 _ = self.db.bot_jobs.update_one(
                     {"_id": req},
                     {
                         "$set": {
-                            "done": delivered == "SENT",
+                            "done": True,
                             "delivery_status": delivered,
                         }
                     },
@@ -858,7 +898,6 @@ class Gateway:
                 },
                 upsert=True,
             )
-        self.refresh()
 
 
 def main() -> None:
@@ -888,9 +927,27 @@ def main() -> None:
         MongoClient[Document](os.environ["AIOS_MONGO_URI"], w=1, journal=True) as mongo,
     ):
         gateway = Gateway(mongo.get_default_database(), cfg, policy, access, bot)
-        while True:
-            gateway.poll()
-            time.sleep(0.2)
+        # The exclusive bot lock proves earlier sends cannot still be in flight.
+        _ = gateway.db.bot_deliveries.update_many(
+            {"_id": {"$regex": f"^{access.bot_id}/"}, "status": "SENDING"},
+            {"$set": {"status": "UNKNOWN"}},
+        )
+        finished = threading.Event()
+
+        def notify() -> None:
+            while not finished.is_set():
+                gateway.refresh()
+                _ = finished.wait(2)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            notifications = pool.submit(notify)
+            try:
+                while not notifications.done():
+                    gateway.poll()
+                    time.sleep(0.2)
+                notifications.result()
+            finally:
+                finished.set()
 
 
 if __name__ == "__main__":
