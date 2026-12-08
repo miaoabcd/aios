@@ -49,7 +49,7 @@
 
 ### 启动一个本地任务
 
-控制入口是 `tools.local_tasks`。控制进程从 `AIOS_MONGO_URI` 读取包含数据库名的认证 URI；Worker 子进程只收到专用 HOME 和可信 PATH。控制器配置可放在已被 Git 忽略的 `secrets/controller.json`。以下示例按本机仓库路径填写，使用前准备对应的项目源码、回归测试和两个专用 Worker HOME。项目配置与原始源码保持独立，补丁和复测结果写入成果目录。
+控制入口是 `tools.local_tasks`。控制进程从 `AIOS_MONGO_URI` 读取包含数据库名的认证 URI；Worker 子进程只收到专用 HOME 和可信 PATH。控制器配置可放在已被 Git 忽略的 `secrets/controller.json`。使用前，将示例中的 `/path/to/multiagents` 和 `/home/DEPLOY_USER` 分别替换为仓库和部署用户主目录的实际绝对路径，并填写已安装的 CLI、Chromium 路径。准备项目源码、回归测试和两个专用 Worker HOME。JSON 中的路径按字面读取。项目配置与原始源码保持独立，补丁和复测结果写入成果目录。
 
 ```json
 {
@@ -59,28 +59,28 @@
   "projects": {
     "demo": {
       "project_id": "demo",
-      "project": "/home/noone/work/multiagents/projects/demo",
+      "project": "/path/to/multiagents/projects/demo",
       "source_files": ["calculator.py"],
       "test_file": "test_calculator.py",
-      "worker_path": "/home/noone/.nvm/versions/node/v22.21.1/bin:/home/noone/.local/bin:/usr/bin:/bin",
-      "artifact_root": "/home/noone/work/multiagents/artifacts/demo"
+      "worker_path": "/home/DEPLOY_USER/.nvm/versions/node/v22.21.1/bin:/home/DEPLOY_USER/.local/bin:/usr/bin:/bin",
+      "artifact_root": "/path/to/multiagents/artifacts/demo"
     }
   },
   "workers": {
-    "codex": {"engine": "codex", "home": "/home/noone/work/multiagents/workspaces/codex-home", "roles": ["engineer", "reviewer"]},
-    "claude": {"engine": "claude", "home": "/home/noone/work/multiagents/workspaces/claude-home", "roles": ["engineer", "reviewer"]}
+    "codex": {"engine": "codex", "home": "/path/to/multiagents/workspaces/codex-home", "roles": ["engineer", "reviewer"]},
+    "claude": {"engine": "claude", "home": "/path/to/multiagents/workspaces/claude-home", "roles": ["engineer", "reviewer"]}
   },
   "project_tools": {
     "demo": {
       "browser:demo": {
-        "root": "/home/noone/work/multiagents/browser_profiles",
-        "chrome": "/home/noone/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome",
-        "site": "/home/noone/work/multiagents/projects/browser-demo",
+        "root": "/path/to/multiagents/browser_profiles",
+        "chrome": "/home/DEPLOY_USER/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome",
+        "site": "/path/to/multiagents/projects/browser-demo",
         "persistent": true
       },
       "desktop:10": {
-        "root": "/home/noone/work/multiagents/desktops",
-        "grant_file": "/home/noone/work/multiagents/secrets/desktop10.grant"
+        "root": "/path/to/multiagents/desktops",
+        "grant_file": "/path/to/multiagents/secrets/desktop10.grant"
       }
     }
   }
@@ -126,7 +126,7 @@ AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" AIOS_BROWSER_EVIDENCE="$PWD/art
 
 ## 第 47–48 步 · 模型、委派与协作
 
-`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后填写本机参数。此阶段的兼容性复验使用 Gemini CLI 0.71.1。仅启用 Codex 和 Claude 的部署可以使用自己的两个引擎；复现 Gemini 用例时才需安装相应 CLI。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
+`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后，将每个 Worker 的 `home` 改成已为该实例准备的绝对路径，再填写模型等本机参数。此阶段的兼容性复验使用 Gemini CLI 0.71.1。仅启用 Codex 和 Claude 的部署可以使用自己的两个引擎；复现 Gemini 用例时才需安装相应 CLI。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
 
 ```bash
 .venv/bin/python -B -m tools.team_skills --policy secrets/team.json \

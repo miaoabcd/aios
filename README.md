@@ -147,9 +147,9 @@ flowchart TD
 
 ## 本地运行 / Getting started
 
-在 Linux 仓库根目录用 Python 3.10 创建项目环境，安装锁定依赖，查看本地 CLI 并运行单元测试。
+以下命令用于首次安装，在新检出的 Linux 仓库中创建 Python 3.10 环境并构建控制台。锁定的 Vite 版本要求 Node.js 20.19 及以上的 20.x，或 22.12 及以上。日常在部署机验收改动时，使用[隔离的全量回归](doc/Local_Acceptance_and_Deployment.md#full-regression)。
 
-From the repository root on Linux, create the Python 3.10 environment, install the pinned dependencies, inspect the local CLI, and run the unit tests.
+For a first installation, run these commands in a fresh Linux checkout to create the Python 3.10 environment and build the dashboard. The pinned Vite version requires Node.js 20.x from 20.19, or 22.12 and later. For routine testing on a deployment host, use the [isolated regression suite (Chinese)](doc/Local_Acceptance_and_Deployment.md#full-regression).
 
 ```bash
 python3.10 -m venv .venv

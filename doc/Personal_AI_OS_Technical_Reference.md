@@ -249,7 +249,7 @@ chmod 700 "$HOME/aios" "$HOME/.config/aios"
 
 #### Git 忽略敏感文件
 
-平台的 [.gitignore](../.gitignore) 涵盖本地环境文件、`/secrets/`、`/data/`、`/artifacts/`、`/backups/`、`/workspaces/` 和其他运行目录。新建业务项目位于部署用户的 `~/work/agentWorks/<实际目录>/`，独立 Git 根目录是 `workspace/`。项目的凭证及本地文件若放入工作树，需要项目自身的忽略规则；已被跟踪的文件仍由 Git 跟踪。成员关系、项目设置和运行状态还需数据库备份。[项目文件与 Git 检查](User_Manual.md#projects)
+平台的 [.gitignore](../.gitignore) 涵盖本地环境文件、`/secrets/`、`/data/`、`/artifacts/`、`/backups/`、`/workspaces/` 和其他运行目录。常见私钥名、令牌文件及下载的 Google OAuth 客户端文件按文件名忽略，部署凭证统一存放在 `secrets/local/`。新建业务项目位于部署用户的 `~/work/agentWorks/<实际目录>/`，独立 Git 根目录是 `workspace/`。项目的凭证及本地文件若放入工作树，需要项目自身的忽略规则；已被跟踪的文件仍由 Git 跟踪。成员关系、项目设置和运行状态还需数据库备份。[项目文件与 Git 检查](User_Manual.md#projects)
 
 <a id="ref-1-5"></a>
 
@@ -1629,6 +1629,7 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | GET | /approvals/{ref}、/approvals/{ref}/attachments/{index} | 查看冻结快照及对应附件 |
 | POST | /approvals/{id}/approve | 批准 |
 | POST | /approvals/{id}/reject | 拒绝 |
+| POST | /approvals/{ref}/invalidate | 人工身份在原审批作用域作废未过期的 `task:` 或 `platform:` 动作。传 `?project=项目ID`，请求体的 `action_hash` 原样使用审批详情中的指纹（64 个小写十六进制字符）。`WAITING_APPROVAL` 和 `APPROVED` 可转为 `INVALIDATED`。网站 `site:` 首访申请可拒绝；撤销已允许的站点通过项目权限操作 |
 | GET | /events、/events/stream | 当前作用域的事件及 SSE 推送。`/events` 支持 `run`、`offset` 和 `limit`。先按任务过滤，再按创建时间从新到旧合并各来源，默认取 100 条，每页最多 500 条。旧审批由过期时间和有效期推算创建时间，缺时间的旧阶段优先按所属任务的创建时间和数据库记录顺序排列 |
 | POST | /admin/stop、/admin/resume | 人工管理员全局急停或恢复 |
 | GET | /health | 健康检查，并返回当前身份及其是否为管理员 |

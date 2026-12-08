@@ -124,7 +124,7 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
             import json,os,pathlib,sys,time
             if '--version' in sys.argv: print('local acceptance 1'); sys.exit()
             assert 'AIOS_MONGO_URI' not in os.environ
-            assert not pathlib.Path("/home/noone/.hermes").exists()
+            assert not pathlib.Path(CONTROLLER_HERMES_HOME).exists()
             assert not pathlib.Path(CONTROLLER_SENTINEL).exists()
             engine=pathlib.Path(sys.argv[0]).name
             task=sys.stdin.read()
@@ -161,6 +161,7 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
         """)
         sentinel = self.root / "master-private"
         _ = sentinel.write_text("fixture")
+        body = body.replace("CONTROLLER_HERMES_HOME", repr(str(Path.home() / ".hermes")))
         body = body.replace("CONTROLLER_SENTINEL", repr(str(sentinel)))
         for exe in ("codex", "claude", "gemini"):
             file = self.root / "bin" / exe

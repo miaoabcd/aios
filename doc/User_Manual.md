@@ -87,7 +87,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 USER@HOST
   desktops/                 配置项目桌面后的默认数据目录
 ```
 
-**版本控制的边界。** 新建仓库只覆盖 `workspace/`，不会自动生成项目级 `.gitignore`。若需要在里面保存本地环境文件，请先为这个项目写忽略规则，再暂存代码。下例在项目目录下只读检查。最后一条有匹配时显示来自哪个文件、哪一行，没有匹配时退出码为 1。
+**版本控制的边界。** 新建仓库只覆盖 `workspace/`，不会自动生成项目级 `.gitignore`。部署凭证保存在平台仓库的 `secrets/local/`。平台规则也覆盖误放在其他目录的 `*.token`、Google OAuth 下载文件和常见 SSH 私钥名。业务工作区独立使用自己的忽略规则；如需在里面保存本地环境文件，请在该项目的 `.gitignore` 加入 `.env`、`.env.*`、`!.env.example` 及相应的凭证文件名，再暂存代码。可从[平台凭证忽略规则](../.gitignore)复制适用部分。下例在项目目录下只读检查。最后一条有匹配时显示来自哪个文件、哪一行，没有匹配时退出码为 1。
 
 ```bash
 cd ~/work/agentWorks/weekly-reports/workspace
@@ -248,6 +248,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6157:127.0.0.1:6157 USER@HOST
 
 控制台导航显示当前可见的待审批数量，超过 100 项显示 `100+`。进入「审批」查看分页摘要，点开某一项才会载入完整快照。有附件时查看冻结版本，再选择批准或拒绝。Telegram 发 `/approvals` 或 `/approval 引用`，等 Bot 成功发出待审内容后再发 `/approve 引用` 或 `/reject 引用`。复制完整引用和前缀。同一操作若已经被别人处理、已过期、正文或附件变更，应重新读取当前记录。需要再次授权时只批准新快照。
 
+要撤回尚未执行的普通任务动作或发布动作，可用有权查看该审批的人工身份调用 `POST /approvals/{ref}/invalidate?project=PROJECT`。将 `{ref}` 替换为完整的 `task:…` 或 `platform:…` 引用，请求体的 `action_hash` 原样填入审批详情中的快照指纹（64 个小写十六进制字符）。处于 `WAITING_APPROVAL` 或 `APPROVED` 且仍在有效期内的动作可转为 `INVALIDATED`。网站首访待批时用「拒绝」，已允许的来源到项目权限中撤销。
+
 管理员在审批队列中可能看到其他项目或其他发起人的网站申请。普通用户只处理自己有权查看的记录。允许访问网站、授权某个外部账号、批准具体发布分别生效。Telegram 的 `/permissions allow` 和 `deny` 是管理员直接编辑项目配置的入口，普通用户申请首访走上面的 `site:` 流程。
 
 <a id="results"></a>
@@ -273,7 +275,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6157:127.0.0.1:6157 USER@HOST
 | `completed`、`changes_required` | 协作流程完成，或审核/QA 仍要求修改 | 查看成果、阶段意见和测试记录，带上具体反馈安排后续工作 |
 | `review_received`、`baseline_failed_to_reproduce`、`tests_failed`、`verifier_error` 等 | 固定修复流程的审核、基线、复测或验证状态 | 查看实际原始测试与验证器日志，见[工程修复](#fix) |
 
-Telegram 收到协作请求后立即返回任务 ID。Worker 在后台规划。规划器超时后，系统依次在约 5 秒、10 秒后重试，连续三次超时会留下 `waiting_master`。处理模型故障后发送 `/resume RUN_ID` 可继续原请求。后台调度先寻找有待办任务的项目和主体，在同一主体与项目内按优先级、创建时间领取任务。
+Telegram 受理协作请求后保存任务 ID，Worker 在后台规划。Bot 按本私聊的命令顺序发送含 ID 的回执。遇到限流或前一条命令仍在安装技能时，回执可能晚于任务受理。等待期间可在绑定同一主体的控制台「任务」页查询，避免重复提交。规划器超时后，系统依次在约 5 秒、10 秒后重试，连续三次超时会留下 `waiting_master`。处理模型故障后发送 `/resume RUN_ID` 可继续原请求。后台调度先寻找有待办任务的项目和主体，在同一主体与项目内按优先级、创建时间领取任务。
 
 Telegram 的执行状态与附件投递分别记录。收到「核验暂缓」时，请保存运行 ID。Bot 会重新检查证据，初次约 2 秒，连续失败后逐次延长至最多 5 分钟。证据补齐且核验通过后，Bot 向原私聊交付成果。也可用 `/result RUN_ID` 手动核对。证据仍缺失时，回复会包含该 ID，部署者可据此找回或核对原件。Telegram 明确返回限流时按其指定时间重试。长结果在补发前会复核成果与执行证据；仅 Drive 上传状态或网盘文件回执更新时，Bot 仍可交付该成果，附件会显示最新交付状态。若附件发送后连接中断，投递状态记为 `UNKNOWN`，请先查看原对话，再决定是否手动取回。
 
@@ -385,7 +387,7 @@ Bot 先受理命令并保存回执，后台按同一私聊中的命令顺序发�
 
 ## 15. 自动化调用、可信 CLI、项目记忆
 
-**从 API 提交。** Web 与 Telegram 共用控制层的主体和项目授权。FastAPI 用 `Authorization: Bearer …`。下面的 Python 示例在能访问本机 8080 的终端运行，隐藏输入令牌，先列出有权访问的项目，再提交一个无需外部资源的任务。输入与你想使用的项目完全一致的 ID，保留返回的 JSON。示例每次运行都会生成一个新请求号。业务客户端重试同一次提交时应保留原来的 `request` 和正文。
+**从 API 提交。** Web 与 Telegram 共用控制层的主体和项目授权。FastAPI 用 `Authorization: Bearer …`。下面的 Python 示例在能访问本机 8080 的终端运行，隐藏输入令牌，先列出有权访问的项目，再提交一个无需外部资源的任务。输入与你想使用的项目完全一致的 ID，保留返回的 JSON。示例每次运行都会生成一个新请求号。业务客户端重试同一次提交时应保留原来的 `request` 和正文。这个例子只使用提示中的公开数字，省略 `data_class` 以使用默认的 `public`。
 
 ```python
 from getpass import getpass
@@ -409,7 +411,6 @@ body = {
         "objective": "库存从 27 件增至 35 件。计算净增加数并说明计算方法。",
         "mode": "single",
         "single_role": "researcher",
-        "data_class": "internal",
     },
 }
 req = Request(base + "/tasks", data=json.dumps(body).encode(),
@@ -476,7 +477,7 @@ set +a
 .venv/bin/python -B -m tools.operations health
 ```
 
-部署了 Telegram 时另查 `systemctl --user status aios-telegram --no-pager`。Web 前端由 API 提供构建后的静态文件。更新界面时在固定仓库执行 `npm --prefix dashboard run build`，根据改动让实际消费新代码的服务加载更新。涉及运行中的服务时，先确认空闲队列、无人接管、审批及外部动作状态，再按维护窗口操作。
+部署了 Telegram 时另查 `systemctl --user status aios-telegram --no-pager`。Web 前端由 API 提供构建后的静态文件。运行验收时按[隔离的全量回归](Local_Acceptance_and_Deployment.md#full-regression)构建候选界面。正式上线时先确认队列、桌面接管、审批和外部动作状态，在维护窗口按[控制台发布步骤](Local_Acceptance_and_Deployment.md#dashboard-release)切换。
 
 **急停和恢复。** 超级用户用控制台全局急停、Telegram `/stopall` 或可信终端的 `.venv/bin/python -B -m tools.operations stop`。停止标记跨服务重启保留。检查运行中任务、已领取的外部动作及是否需要人工核对。具备恢复条件后由管理员在 Web 恢复调度，或由部署者执行 `.venv/bin/python -B -m tools.operations resume`，再检查健康和原运行 ID。全局恢复不会重新创建已取消的任务。
 

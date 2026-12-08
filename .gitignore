@@ -11,6 +11,24 @@ __pycache__/
 !.env.example
 /secrets/
 *.key
+*.token
+client_secret_*.apps.googleusercontent.com.json
+drive-desktop.json
+id_rsa
+id_*_rsa
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk
+identity.pem
+key.pem
+private.pem
+*-key.pem
+*_key.pem
+privkey*.pem
+*.p12
+*.pfx
 **/.config/aios/vault/
 /routes.json
 

@@ -6,7 +6,7 @@
 
 本地部署使用本仓库的固定 Python 环境、Dashboard 构建以及一个独立的 MongoDB standalone。数据库只监听项目私有的 Unix socket。系统安装的 mongod 服务可以继续使用自己的数据目录、端口和账号。
 
-在仓库根目录运行下列命令。首次初始化生成数据库账号和控制台令牌。重复执行保留已有数据、令牌和人工调整的配置。初始化和离线复验需要项目专用数据库已停止。
+首次部署时，在独立仓库或停服的部署目录运行下列命令。这里的前端构建写入 API 提供的 `dashboard/dist/`。在已运行服务的主机上复验代码时，使用[隔离的全量回归](#full-regression)。首次初始化生成数据库账号和控制台令牌。重复执行保留已有数据、令牌和人工调整的配置。初始化和离线复验需要项目专用数据库已停止。
 
 ```bash
 uv venv --allow-existing --python 3.10 .venv
@@ -121,18 +121,30 @@ set +a
 
 **第 16 项全仓验收于 2026-12-07 通过。** 共运行 128 个测试，全部通过，跳过 0 项，用时 234.499 秒。验收使用仓库的 Python 3.10.12 环境，覆盖带认证的 MongoDB、已安装的 Hermes、Chromium、XFCE/noVNC、Telegram 回环传输、任务恢复和成果校验。回环 Bot 和测试模型用于复现工作流。真实 Telegram 与模型交付的记录见第 5–9、12、13 项。Zed 使用的 Ruff 0.17.6 检查通过，BasedPyright 1.40.2 报告 0 错误、0 告警。Dashboard 通过 TypeScript 检查和 Vite 生产构建。完整测试日志保存在本机 `artifacts/deployment/acceptance/final-16/20261207-6QPLwqzB/unittest.log`。
 
-完整回归从仓库根目录执行。测试自行创建带认证的 MongoDB、项目副本和私有桌面。通配符 `*.py` 也会收集 `browser_runtime.py` 等文件中的集成测试。本机使用以下命令，其他部署可将 Chromium 路径改为本机安装位置。若装有多个 Hermes，在测试环境中用 `AIOS_HERMES_EXECUTABLE` 指定选定 Python 环境的 `bin/hermes`。
+<a id="full-regression"></a>
+
+**隔离的全量回归。** 从仓库根目录执行下列命令。验收入口复用仓库已有的 `.venv` 和 `dashboard/node_modules`，将当前工作树的前端构建写入本次测试的临时目录，供浏览器用例访问。测试使用独立状态目录、带认证的测试 MongoDB、项目副本和虚拟桌面。入口按 `*.py` 收集集成测试，退出时清理临时构建和状态目录。按本机安装位置填写 Chromium 路径。若装有多个 Hermes，可先将 `AIOS_HERMES_EXECUTABLE` 设为所选环境的绝对可执行路径。
 
 ```bash
 ruff check .
 basedpyright --warnings --pythonpath .venv/bin/python
-npm --prefix dashboard run build
 env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
-  AIOS_STATE_DIR="$(mktemp -d)" \
   AIOS_HERMES_EXECUTABLE="${AIOS_HERMES_EXECUTABLE:-}" \
   AIOS_CHROME="$HOME/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome" \
-  xvfb-run -a .venv/bin/python -B -m unittest discover -v -s tests -t . -p '*.py'
+  xvfb-run -a .venv/bin/python -B -m tests
 ```
+
+<a id="dashboard-release"></a>
+
+**正式更新控制台。** 在已通过验收的同一版本上，用独立目录准备发布包。以下命令只生成候选文件。
+
+```bash
+mkdir -p artifacts/deployment
+release_dir=$(mktemp -d "$PWD/artifacts/deployment/release-XXXXXXXX")
+npm --prefix dashboard run build -- --outDir "$release_dir/dist"
+```
+
+在约定的维护窗口核对队列、桌面接管和在途外部动作。保留当前 `dashboard/dist/index.html` 及它引用的资源。先将候选包的哈希资源复制到线上 `dashboard/dist/assets/`，保留旧资源供已打开的页面使用。让受本次改动影响的服务加载新代码，验证鉴权 `/health` 和本次涉及的接口。最后在 `dashboard/dist/` 内用临时文件和同一文件系统的重命名原子替换 `index.html`，通过线上 URL 核对首页和新资源与候选文件一致。首页切换失败时可用保留的首页恢复原前端入口。
 
 | 设计清单 | 本地实际检查 | 真实环境复验 |
 |---|---|---|
@@ -200,7 +212,7 @@ Web 超级用户在同日创建了独立项目 `web-policy-acceptance`，目录�
 以下步骤供需要重新验收成员权限或项目设置时使用。
 
 1. 在可信主机核对队列、活动 GUI 会话和应保留的静态项目名单，确认有一名普通成员可参与双入口验证。记录一个该成员应能访问的项目和一个未分配的项目。
-2. 核对固定环境，构建控制台（`npm --prefix dashboard run build`）。在约定窗口让 `aios-api`、`aios-worker`、`aios-telegram` 加载新代码，检查三个服务状态并用已登记令牌访问 `/health`。
+2. 按[控制台发布步骤](#dashboard-release)准备候选构建。在约定窗口让 `aios-api`、`aios-worker`、`aios-telegram` 加载新代码，检查三个服务状态并用已登记令牌访问 `/health`。
 3. 超级用户在 Web 分配项目，普通成员在 Telegram 用 `/projects`、`/use` 验证，核对未分配项目无法选择或直接请求。测试收回后原会话也应失去访问权，再按原意恢复分配。
 4. 普通成员用[手册示例](User_Manual.md#skills)安装技能，同项目另一成员核对可见性，另一个项目核对隔离。从新 Worker 回合验证指南，在已知公开 GitHub 技能目录复验固定版本安装。复验后由安装人或超级用户清理测试技能。
 5. 在验收项目的「模型与数据权限」只允许公开资料。普通成员用同一公开样例分别提交 `/task internal <目标>` 和普通文本，核对显式内部任务被拒、默认公开任务可受理。用两个项目设置不同的 Telegram 协作模式，切回第一个确认恢复其设置。用另一身份核对偏好独立。将临时验收设置恢复到原值。
@@ -421,10 +433,10 @@ systemctl --user start aios-desktop.service
 连接按项目名和实际工作目录绑定，适用于绑定后受理的协作任务。Worker 在最终交付中标明文件。控制器从本次任务的桌面、浏览器输出或结构化响应取得原件，核对执行记录中的 SHA-256，再将原件上传到 `AIOS 交付/<项目名>/`。首次连接时，AIOS 在该 Google 账号的「我的云端硬盘」中创建总目录「AIOS 交付」。如需自定义总目录名称，可在首次 `connect` 命令后加 `--folder-name "交付成果"`。每个项目首次启用交付时创建自己的子目录，后续按目录 ID 复用，在 Drive 中改名也能继续交付。纯文字报告以 UTF-8 保存为 `<运行ID>.md`，本地副本在该次运行的 `deliverables/final/` 下。代码修复专用的 `/fix` 流程仍通过原入口交付补丁与测试回执。
 
 1. 在自己的 Google Cloud 项目中启用 Google Drive API，配置 OAuth 同意屏幕，申请 `https://www.googleapis.com/auth/drive.file`。选 **Desktop app** 创建 OAuth 客户端。若应用处于 Testing，先把自己的 Google 账号加入测试用户。将下载的客户端 JSON 放到部署主机的 `secrets/local/drive-desktop.json`，并设置 `chmod 600 secrets/local/drive-desktop.json`。Google 对外部 Testing 应用的此类刷新令牌通常设置七天有效期；长期运行时应按 Google 的要求配置发布状态。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [刷新令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
-2. 如果浏览器和 AIOS 在不同机器上，在浏览器所在机器打开 SSH 转发，保持到部署终端显示目录链接即可。
+2. 如果浏览器和 AIOS 在不同机器上，在浏览器所在机器打开 SSH 转发，将 `USER@HOST` 替换为部署用户和 SSH 主机。保持连接，直到部署终端显示目录链接。
 
    ```bash
-   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 noone@192.168.1.200
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 USER@HOST
    ```
 
 3. 在部署主机的仓库根目录运行以下命令。将 `PROJECT_ID` 替换为控制台显示的实际项目名。有同名项目时，在 `connect` 前加上 `--workspace /绝对路径/workspace`。程序在终端给出 Google 授权地址。在自己的浏览器打开该地址，登录并同意授权。终端会显示该项目子目录的链接。用同一账号连接其他项目时，AIOS 会在同一个总目录下为它们分别创建子目录。授权码通过回环地址直接返回控制器。刷新令牌存入现有加密凭证库。

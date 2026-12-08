@@ -17,7 +17,7 @@
   "agents": {
     "codex": {
       "engine": "codex",
-      "home": "/home/noone/work/multiagents/workspaces/team-profiles/codex",
+      "home": "/path/to/multiagents/workspaces/team-profiles/codex",
       "roles": [
         "engineer",
         "researcher",
@@ -26,7 +26,7 @@
     },
     "claude": {
       "engine": "claude",
-      "home": "/home/noone/work/multiagents/workspaces/team-profiles/claude",
+      "home": "/path/to/multiagents/workspaces/team-profiles/claude",
       "roles": [
         "architect",
         "reviewer",
@@ -37,7 +37,7 @@
     },
     "gemini": {
       "engine": "gemini",
-      "home": "/home/noone/work/multiagents/workspaces/team-profiles/gemini",
+      "home": "/path/to/multiagents/workspaces/team-profiles/gemini",
       "roles": [
         "researcher",
         "reviewer"
