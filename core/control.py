@@ -31,7 +31,7 @@ from core.emergency import (
 from core.google_drive import delivery_access
 from core.history import BATCH, UsageHistoryPending
 from core.identifiers import Name
-from core.locks import locked
+from core.locks import ResourceBusy, locked
 from core.model_manager import PROBE, ModelManager
 from core.project_budget import ProjectBudget, ProjectLimits
 from core.project_models import ProjectModels
@@ -138,7 +138,9 @@ def _new_project_directory(
     raise ValueError("The project directory names are already in use")
 
 
-def _withdraw_work(db: Database[Document], principal: str, project: str, access: Access) -> None:
+def _withdraw_work(
+    db: Database[Document], principal: str, project: str, access: Access, *, wait: bool = True
+) -> None:
     """Finish unstarted work; a running stage acknowledges cancellation itself."""
     scope: Document = {"principal_id": principal, "project_id": project}
     with locked(private_state_dir() / "team-admission.lock"):
@@ -172,7 +174,7 @@ def _withdraw_work(db: Database[Document], principal: str, project: str, access:
             {"$set": {"queue.site.status": "INVALIDATED"}},
         )
     # An upload already at the provider finishes and records its receipt before withdrawal returns.
-    with delivery_access(principal, project, shared=False):
+    with delivery_access(principal, project, shared=False, wait=wait):
         _ = db.workflow_runs.update_many(
             {**scope, "drive_delivery.state": {"$in": ["pending", "retry", "needs_authorization"]}},
             {"$set": {"drive_delivery.state": "blocked", "drive_delivery.error": "Project membership revoked"}},
@@ -185,18 +187,26 @@ def _withdraw_work(db: Database[Document], principal: str, project: str, access:
         ]},
         {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}},
     )
+    _ = db.bot_commands.update_many(
+        {"bot_id": access.bot_id, "principal": principal, "project": project, "command": "/skill_install",
+         "$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]}}, {"send_after": {"$exists": True}}]},
+        {"$set": {"status": "WITHDRAWN"}, "$unset": {"send_after": ""}},
+    )
 
 
 def finish_withdrawal(db: Database[Document], access: Access) -> None:
     """Complete an interrupted withdrawal (including withdrawals made by older controllers)."""
     pending: Document = {"assigned": False, "work_closed": {"$ne": True}}
-    row = db.project_assignments.find_one(pending)
-    if row is None:
-        return
-    with locked(private_state_dir() / "create-project.lock"):
-        if db.project_assignments.find_one({**pending, "_id": row["_id"]}, {"_id": 1}):
-            _withdraw_work(db, string_field(row, "principal"), string_field(row, "name"), access)
-            _ = db.project_assignments.update_one({"_id": row["_id"]}, {"$set": {"work_closed": True}})
+    for row in db.project_assignments.find(pending):
+        key = string_field(row, "_id")
+        try:
+            with locked(private_state_dir() / f"membership-{key}.lock", wait=False):
+                if db.project_assignments.find_one({**pending, "_id": key}, {"_id": 1}):
+                    _withdraw_work(db, string_field(row, "principal"), string_field(row, "name"), access, wait=False)
+                    _ = db.project_assignments.update_one({**pending, "_id": key}, {"$set": {"work_closed": True}})
+                    return
+        except ResourceBusy:
+            continue
 
 
 class Control:
@@ -329,8 +339,10 @@ class Control:
         return private_state_dir() / "viewer-leases" / digest([principal, project])
 
     def assign(
-        self, project: str, principal: str, assigned: bool, access: Access
+        self, project: str, principal: str, assigned: bool, access: Access,
+        *, wait: bool = True,
     ) -> Document:
+        """Change access. A nonblocking withdrawal may leave in-flight delivery cleanup to the orchestrator."""
         self.admin()
         logins = access.ordinary_users().get(principal)
         if not logins:
@@ -341,50 +353,68 @@ class Control:
             "principal": principal,
             "assigned": assigned,
         }
-        with action_window(), locked(private_state_dir() / "create-project.lock"):
-            source = self._project_source(name)
-            owner = source["principal_id"] if source else None
-            key = digest([principal, name])
-            previous = self.db.project_assignments.find_one({"_id": key})
-            if (
-                not assigned
-                and previous is None
-                and (
-                    source is not None
-                    or all(name not in login.projects for login in logins)
+        key = digest([principal, name])
+        # Serialize grant changes for this membership throughout withdrawal. Other
+        # projects need the global lock only for the authorization change itself.
+        with locked(private_state_dir() / f"membership-{key}.lock", wait=wait):
+            unfinished = (
+                self.db.project_assignments.find_one(
+                    {"_id": key, "assigned": False, "work_closed": {"$ne": True}}, {"owner": 1}
                 )
-            ):
-                return receipt
-            # Task history is keyed by principal and project name. Keep that identity bound to one workspace.
-            if (previous and previous["owner"] != owner) or (
-                source
-                and owner != principal
-                and self.db.control_projects.find_one(
-                    {"name": name, "principal_id": principal}, {"_id": 1}
-                )
-            ):
-                raise ValueError("This user has a different project with the same name")
-            if not assigned:
-                for lease in self.viewer_leases(principal, name).glob("*.lease"):
-                    lease.unlink(missing_ok=True)
-            if assigned and previous and not previous["assigned"] and not previous.get("work_closed"):
-                # Finish any withdrawal interrupted before the grant becomes usable again.
-                _withdraw_work(self.db, principal, name, access)
-            _ = self.db.project_assignments.update_one(
-                {"_id": key},
-                {
-                    "$set": {
-                        "principal": principal,
-                        "name": name,
-                        "owner": owner,
-                        "assigned": assigned,
-                        "work_closed": False,
-                    }
-                },
-                upsert=True,
+                if assigned else None
             )
+            if unfinished:
+                with action_window():
+                    source = self._project_source(name)
+                    if unfinished["owner"] != (source["principal_id"] if source else None):
+                        raise ValueError("This user has a different project with the same name")
+                _withdraw_work(self.db, principal, name, access, wait=wait)
+            with action_window(), locked(private_state_dir() / "create-project.lock"):
+                source = self._project_source(name)
+                owner = source["principal_id"] if source else None
+                previous = self.db.project_assignments.find_one({"_id": key})
+                if (
+                    not assigned
+                    and previous is None
+                    and (
+                        source is not None
+                        or all(name not in login.projects for login in logins)
+                    )
+                ):
+                    return receipt
+                # Task history is keyed by principal and project name. Keep that identity bound to one workspace.
+                if (previous and previous["owner"] != owner) or (
+                    source
+                    and owner != principal
+                    and self.db.control_projects.find_one(
+                        {"name": name, "principal_id": principal}, {"_id": 1}
+                    )
+                ):
+                    raise ValueError("This user has a different project with the same name")
+                if not assigned:
+                    for lease in self.viewer_leases(principal, name).glob("*.lease"):
+                        lease.unlink(missing_ok=True)
+                _ = self.db.project_assignments.update_one(
+                    {"_id": key},
+                    {
+                        "$set": {
+                            "principal": principal,
+                            "name": name,
+                            "owner": owner,
+                            "assigned": assigned,
+                            "work_closed": False,
+                        }
+                    },
+                    upsert=True,
+                )
             if not assigned:
-                _withdraw_work(self.db, principal, name, access)
+                try:
+                    _withdraw_work(self.db, principal, name, access, wait=wait)
+                except ResourceBusy:
+                    # The revoked grant is durable. The orchestrator finishes the
+                    # withdrawal after the in-flight upload records its outcome.
+                    receipt["cleanup_pending"] = True
+                    return receipt
                 _ = self.db.project_assignments.update_one({"_id": key}, {"$set": {"work_closed": True}})
         return receipt
 

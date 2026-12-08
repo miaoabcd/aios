@@ -53,6 +53,45 @@ def serve(app: FastAPI) -> Generator[str, None, None]:
 
 
 class DashboardTests(CollaborationFixture):
+    def test_ended_site_tasks_and_blocked_dependency_in_console(self):
+        token = "terminal-filter" * 4
+        principal = "terminal-filter-member"
+        cfg = self.cfg.model_copy(update={"principal_id": principal})
+        access = Access(tokens={hashlib.sha256(token.encode()).hexdigest():
+                                Identity(principal=principal, projects=frozenset({"p"}))})
+        labels = {"site_access_revoked": "网站授权已撤销", "site_access_unavailable": "项目浏览器不可用",
+                  "dependency_failed": "前置任务未成功", "future_outcome": "future_outcome"}
+        for outcome in labels:
+            ctx = cfg.context("p", outcome)
+            _ = self.db.workflow_runs.insert_one({
+                "_id": ctx.run_id, "request_id": ctx.request_id, "principal_id": principal, "project_id": "p",
+                "kind": "team", "mode": "single", "team_roles": {}, "queue_binding": ctx.model_dump(mode="json"),
+                "queue": {"state": "done", "outcome": outcome, "created": 1, "failed_dependency": "parent-1"},
+            })
+        with (patch.dict(os.environ, {"AIOS_STATE_DIR": str(self.root / "state")}),
+              serve(application(self.db, cfg, self.policy(), access)) as url, sync_playwright() as pw):
+            browser = pw.chromium.launch(executable_path=str(chrome_executable()))
+            try:
+                page = browser.new_page()
+                _ = page.goto(url)
+                page.get_by_label("访问令牌").fill(token)
+                page.get_by_role("button", name="登录", exact=True).click()
+                page.get_by_role("button", name="任务", exact=True).click()
+                filters = page.get_by_role("group", name="按状态筛选")
+                filters.get_by_role("button", name="已结束").click()
+                expect(page.locator("button.row")).to_have_count(4)
+                for request, label in labels.items():
+                    item = page.locator("button.row").filter(has_text=request)
+                    expect(item).to_contain_text(label)
+                    item.click()
+                    detail = page.get_by_role("region", name="任务详情")
+                    expect(detail).to_contain_text(label)
+                    expect(detail.get_by_role("button", name="取消任务")).to_have_count(0)
+                filters.get_by_role("button", name="进行中").click()
+                expect(page.locator("button.row")).to_have_count(0)
+            finally:
+                browser.close()
+
     def test_superuser_assigns_project_in_console(self):
         tokens = {role: role * 40 for role in ("admin", "reader")}
         access = Access.model_validate(

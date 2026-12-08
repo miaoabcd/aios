@@ -21,7 +21,7 @@ from core.google_drive import (
     drive_id,
 )
 from core.locks import ResourceBusy, locked
-from core.team_policy import Management
+from core.team_policy import Management, digest
 from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
 from workflows.verification import RecoveryError
@@ -60,7 +60,9 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
             project.lock(),
         ):
             current = db.workflow_runs.find_one({"_id": ctx.run_id, **pending})
-            if not current:
+            if not current or db.project_assignments.find_one(
+                {"_id": digest([cfg.principal_id, project_id]), "assigned": False}, {"_id": 1}
+            ):
                 return False
             delivery = document(current["drive_delivery"])
             outcome: Document

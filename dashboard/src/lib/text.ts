@@ -27,6 +27,9 @@ const STATUS: Record<string, [string, Tone]> = {
   completed: ["已完成", "good"],
   changes_required: ["需要修改", "serious"],
   site_access_rejected: ["网站授权被拒", "critical"],
+  site_access_revoked: ["网站授权已撤销", "critical"],
+  site_access_unavailable: ["项目浏览器不可用", "critical"],
+  dependency_failed: ["前置任务未成功", "serious"],
   conversation: ["已回复", "neutral"],
   // Fixed repair workflow
   prepare_started: ["实现中", "active"],
@@ -101,6 +104,9 @@ const SETTLED = new Set([
   "changes_required",
   "cancelled",
   "site_access_rejected",
+  "site_access_revoked",
+  "site_access_unavailable",
+  "dependency_failed",
   "conversation",
   "review_received",
   "baseline_failed_to_reproduce",
@@ -123,8 +129,8 @@ const ATTENTION = new Set([
 
 export type TaskGroup = "active" | "attention" | "settled";
 
-export function taskGroup(status: string): TaskGroup {
-  return SETTLED.has(status)
+export function taskGroup(status: string, queueState?: string): TaskGroup {
+  return queueState === "done" || SETTLED.has(status)
     ? "settled"
     : ATTENTION.has(status)
       ? "attention"

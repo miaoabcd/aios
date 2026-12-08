@@ -358,14 +358,28 @@ class Scheduler:
         if job is None:
             return None
         spec = QueueSpec.model_validate(job["queue_spec"])
-        if self.jobs.count_documents(
-            {
-                "_id": {"$in": list(spec.depends_on)},
-                "queue.state": "done",
-                "queue.outcome": {"$in": ["review_received", "completed"]},
-            }
-        ) != len(spec.depends_on):
-            return None
+        if spec.depends_on:
+            finished = self.jobs.find(
+                {
+                    "_id": {"$in": list(spec.depends_on)},
+                    "principal_id": context.principal_id,
+                    "project_id": context.project_id,
+                    "queue.state": "done",
+                },
+                {"queue.outcome": 1},
+            )
+            passed = 0
+            for predecessor in finished:
+                if document(predecessor["queue"]).get("outcome") not in ("review_received", "completed"):
+                    _ = self.jobs.update_one(
+                        {**scope, "decision": {"$exists": False}},
+                        {"$set": {"queue.state": "done", "queue.outcome": "dependency_failed",
+                                  "queue.failed_dependency": predecessor["_id"], "decision": "dependency_failed"}},
+                    )
+                    return None
+                passed += 1
+            if passed != len(spec.depends_on):
+                return None
         resources = list(spec.resources)
         assignments = (
             document(job["team_roles"])
@@ -569,15 +583,23 @@ class Scheduler:
             "principal_id": context.principal_id,
             "project_id": context.project_id,
         }
-        row = self.jobs.find_one_and_update(
-            {
-                **scope,
-                "queue.state": {"$in": ["needs_reconciliation", "closing"]},
-                "decision": {"$in": [None, "cancel_requested", "cancelled"]},
-            },
+        uncertain: Document = {
+            **scope,
+            "queue.state": {"$in": ["needs_reconciliation", "closing"]},
+            "decision": {"$in": [None, "cancel_requested", "cancelled"]},
+        }
+        row = self.jobs.find_one(uncertain, {"queue.fence": 1})
+        fence = document(row["queue"]).get("fence") if row and "queue" in row else None
+        prefix = "active." + context.run_id
+        if row and fence is None and (
+            self.db.executions.find_one({"run_id": context.run_id, "state": "started"}, {"_id": 1})
+            or self.gates.find_one({"_id": "local", prefix: {"$exists": True}}, {"_id": 1})
+        ):
+            raise ValueError("Missing scheduler fence for active execution evidence; reconcile the lease first")
+        if row is None or not self.jobs.update_one(
+            {**uncertain, "queue.fence": fence},
             {"$set": {"queue.state": "closing", "decision": "cancel_requested"}},
-        )
-        if row is None:
+        ).matched_count:
             if self.jobs.find_one(
                 {**scope, "queue.outcome": "cancelled", "decision": "cancelled"}
             ):
@@ -585,17 +607,12 @@ class Scheduler:
             raise ValueError(
                 "Requires an uncertain unfinished task and a confirmed stopped worker"
             )
-        fence = document(row["queue"])["fence"]
-        _ = self.db.executions.update_many(
-            {"run_id": context.run_id, "state": "started", "lease_fence": fence},
-            {
-                "$set": {
-                    "state": "finished",
-                    "result": {"status": "cancelled"},
-                    "operator_confirmed_stopped": True,
-                }
-            },
-        )
+        if fence is not None:
+            _ = self.db.executions.update_many(
+                {"run_id": context.run_id, "state": "started", "lease_fence": fence},
+                {"$set": {"state": "finished", "result": {"status": "cancelled"},
+                          "operator_confirmed_stopped": True}},
+            )
         _ = self.jobs.update_one(
             {**scope, "queue.fence": fence, "queue.state": "closing"},
             {
@@ -606,11 +623,11 @@ class Scheduler:
                 }
             },
         )
-        prefix = "active." + context.run_id
-        _ = self.gates.update_one(
-            {"_id": "local", prefix + ".fence": fence},
-            {"$unset": {prefix: ""}, "$inc": {"rev": 1}},
-        )
+        if fence is not None:
+            _ = self.gates.update_one(
+                {"_id": "local", prefix + ".fence": fence},
+                {"$unset": {prefix: ""}, "$inc": {"rev": 1}},
+            )
         return "cancelled"
 
     def control(

@@ -1674,9 +1674,9 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 |---|---|
 | 帮助与选择项目 | `/start`、`/help`、`/projects`、`/use` |
 | 创建和分配（超级用户） | `/new`、`/members`、`/assign`、`/unassign` |
-| 技能 | `/skills` 列出全局技能，有当前项目时另列项目技能。项目成员可用 `/skill_install`（文件说明或 GitHub URL）、`/skill_remove` |
+| 技能 | `/skills` 列出全局技能，有当前项目时另列项目技能。项目成员可用 `/skill_install`（文件说明或 GitHub URL）提交后台安装，Bot 按发起时的项目回执；`/skill_remove` 卸载 |
 | 协作与资源 | `/task <等级> <说明>` 声明单次任务资料等级，普通文本默认 `public`。用 `/mode <模式>` 设置本用户在当前项目的模式，`/mode auto` 恢复自动选择。`/agents`、`/agent <Worker ID> [角色]`、`/resource` |
-| 交办与跟进 | 普通私聊消息、`/fix`、`/status [任务ID]`、`/tasks`、`/logs`、`/result` |
+| 交办与跟进 | 普通私聊消息、`/fix`、`/status [任务ID]`、`/tasks`、`/logs`、`/result`。结果证据暂缺时通知程序退避复核；若投递后失联，保留未知回执，可用原 ID 手动取回 |
 | 干预执行 | `/pause`、`/resume`、`/stop`，全局急停为 `/stopall`（超级用户） |
 | 会话和 GUI | `/sessions`、`/desktop`、`/screenshot`、`/permissions`（超级用户） |
 | 审批及账号 | `/approvals`、`/approval`、`/approve`、`/reject`、`/accounts`、`/account_status`、`/drafts`、`/publications` |

@@ -83,8 +83,8 @@ class FolderBinding(PolicyModel):
     folder: str
 
 
-def delivery_access(principal: str, project: str, *, shared: bool):
-    return locked(private_state_dir() / ("drive-access-" + digest([principal, project]) + ".lock"), shared=shared)
+def delivery_access(principal: str, project: str, *, shared: bool, wait: bool = True):
+    return locked(private_state_dir() / ("drive-access-" + digest([principal, project]) + ".lock"), shared=shared, wait=wait)
 
 
 @final

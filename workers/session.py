@@ -18,20 +18,19 @@ class NativeSession:
     previous: str | None
     publish: Callable[[str], None]
 
-    def completed(self, output: Path, engine: str) -> None:
-        if engine == "codex":
-            with output.open("rb") as stream:
-                matches = {
-                    string_field(event, "thread_id")
-                    for line in stream
-                    if line.strip()
-                    if (event := load_document(line)).get("type") == "thread.started"
-                }
-            if len(matches) != 1:
-                raise ValueError("Missing or conflicting Codex thread identity")
-            received = matches.pop()
-        else:
-            received = string_field(load_document(output.read_bytes()), "session_id")
+    def completed_codex(self, output: Path) -> None:
+        with output.open("rb") as stream:
+            matches = {
+                string_field(event, "thread_id")
+                for line in stream
+                if line.strip()
+                if (event := load_document(line)).get("type") == "thread.started"
+            }
+        if len(matches) != 1:
+            raise ValueError("Missing or conflicting Codex thread identity")
+        self.record_id(matches.pop())
+
+    def record_id(self, received: str) -> None:
         session_id = str(UUID(received))
         if self.previous is not None and session_id != self.previous:
             raise ValueError("Worker returned a different session identity")

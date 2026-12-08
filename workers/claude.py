@@ -1,11 +1,12 @@
 """Run Claude Code edits and tool-free reviews inside configured Linux runtimes."""
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
-from core.documents import is_document, load_json
+from core.documents import is_document, load_json, string_field
 
 from ._process import CommandOutput, capture_command, engineering_runtime
 from .mcp import StdioTool, cli_tool_args
@@ -13,6 +14,7 @@ from .reply import WorkerReply, review_prompt
 from .session import NativeSession, turn_workspace
 
 ClaudeReview = WorkerReply
+MAX_CLAUDE_RECEIPT_BYTES = 40 * 1024 * 1024
 
 
 def parse_claude_review(output: CommandOutput) -> ClaudeReview:
@@ -22,15 +24,24 @@ def parse_claude_review(output: CommandOutput) -> ClaudeReview:
 
 def _parse_claude_reply(
     output: CommandOutput, success: Literal["completed", "review_received"],
-    *, structured: bool = False,
+    *, structured: bool = False, session: NativeSession | None = None,
 ) -> WorkerReply:
     if output.returncode != 0:
         return WorkerReply(output, "process_failed", error=f"Claude exited with code {output.returncode}")
-    raw = output.stdout_path.read_bytes()
-    if not raw.strip():
+    with output.stdout_path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > MAX_CLAUDE_RECEIPT_BYTES:
+            return WorkerReply(output, "invalid_output", error="Claude result envelope exceeds 40 MiB")
+        raw = stream.read(size + 1)
+    if len(raw) != size:
+        return WorkerReply(output, "invalid_output", error="Claude result changed while reading")
+    if not raw or raw.isspace():
         return WorkerReply(output, "empty_reply", error="Claude produced no output")
     try:
-        reply = load_json(raw.decode("utf-8"))
+        decoded = raw.decode("utf-8")
+        del raw
+        reply = load_json(decoded)
+        del decoded
     except (ValueError, RecursionError):
         return WorkerReply(output, "invalid_output", error="Invalid UTF-8 or JSON in Claude output")
 
@@ -48,11 +59,13 @@ def _parse_claude_reply(
         data = reply.get("structured_output")
         if not is_document(data):
             return WorkerReply(output, "invalid_output", error="Missing Claude structured output")
-        return WorkerReply(output, success, text=json.dumps(data, ensure_ascii=False))
+        text = json.dumps(data, ensure_ascii=False)
     if not isinstance(text, str):
         return WorkerReply(output, "invalid_output", error="Claude result must contain a string")
     if not text.strip():
         return WorkerReply(output, "empty_reply", error="Claude returned a blank reply")
+    if session is not None:
+        session.record_id(string_field(reply, "session_id"))
     return WorkerReply(output, success, text=text)
 
 
@@ -94,11 +107,8 @@ def run_claude(
             timeout=timeout,
             stdout_name="stdout.json",
         )
-    reply = _parse_claude_reply(output, "review_received" if read_only else "completed",
-                                structured=response_schema is not None)
-    if session is not None and reply.status in ("completed", "review_received"):
-        session.completed(output.stdout_path, "claude")
-    return reply
+    return _parse_claude_reply(output, "review_received" if read_only else "completed",
+                               structured=response_schema is not None, session=session)
 
 
 def run_claude_review(

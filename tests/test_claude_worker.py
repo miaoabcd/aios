@@ -6,7 +6,14 @@ from unittest.mock import patch
 
 from core.documents import load_document, string_field
 from tests.workspace import WorkspaceTest, override
-from workers.claude import run_claude, run_claude_review
+from workers._process import CommandOutput
+from workers.claude import (
+    MAX_CLAUDE_RECEIPT_BYTES,
+    parse_claude_review,
+    run_claude,
+    run_claude_review,
+)
+from workers.session import NativeSession
 
 
 class ClaudeReviewTest(WorkspaceTest):
@@ -77,6 +84,26 @@ sys.exit({exit_code})
         self.assertEqual(invocation["home"], str(self.home))
         self.assertFalse(invocation["has_control_env"])
         self.assertEqual(json.loads(result.output.stdout_path.read_text()), reply)
+
+    def test_reused_session_records_id_from_the_verified_envelope(self):
+        ident = "00000000-0000-4000-8000-000000000001"
+        self.install_reply(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                       "result": "ok", "session_id": ident}))
+        saved: list[str] = []
+        workspace = self.root / "work"
+        workspace.mkdir()
+        session = NativeSession(self.root / "session", ident, saved.append)
+        reply = run_claude("Check", workspace, self.root / "logs", worker_home=self.home,
+                           worker_path=str(self.bin_dir), session=session)
+        self.assertEqual((reply.text, saved), ("ok", [ident]))
+
+    def test_oversized_envelope_returns_invalid_output(self):
+        source = self.root / "result.json"
+        with source.open("wb") as output:
+            _ = output.truncate(MAX_CLAUDE_RECEIPT_BYTES + 1)
+        reply = parse_claude_review(CommandOutput(0, source, self.root / "stderr"))
+        self.assertEqual(reply.status, "invalid_output")
+        self.assertEqual(reply.error, "Claude result envelope exceeds 40 MiB")
 
     def test_process_failure_overrides_success_looking_reply(self):
         result = self.review('{"type":"result","subtype":"success","is_error":false,"result":"OK"}', 7)

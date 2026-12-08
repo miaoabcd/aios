@@ -25,7 +25,7 @@ from core.google_drive import (
     DriveProject,
     OAuthGrant,
 )
-from core.team_policy import TeamRequest
+from core.team_policy import TeamRequest, digest
 from core.vault_keys import VaultKeys
 from tests.team_runtime import CollaborationFixture
 from tests.workspace import WorkspaceTest
@@ -404,6 +404,12 @@ class DriveWorkflowTests(CollaborationFixture):
             _ = team.submit(task, {})
             self.assertFalse(deliver_next(self.db, self.cfg, "p"))
             self.assertEqual(self.dispatch(team), "completed")
+            # A dispatcher may already hold the old config when membership changes.
+            member = {"_id": digest([self.cfg.principal_id, "p"])}
+            _ = self.db.project_assignments.insert_one({**member, "assigned": False})
+            self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual((allocations, writes), ([], []))
+            _ = self.db.project_assignments.update_one(member, {"$set": {"assigned": True}})
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
             self.assertEqual(document(team.status()["google_drive"])["state"], "retry")
             _ = self.db.workflow_runs.update_one(

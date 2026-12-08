@@ -1,12 +1,14 @@
 """Durable Telegram planning and authorization-aware background dispatch regressions."""
 
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import patch
 
 from core.control import Access, Control, Identity, finish_withdrawal
 from core.documents import Document, document, string_field
+from core.google_drive import delivery_access
 from core.project_workers import ProjectWorkers
 from core.team_policy import TeamRequest
 from tests.control_runtime import ManagementFixture
@@ -130,6 +132,52 @@ class DispatchTests(ManagementFixture):
         finish_withdrawal(self.db, access)
         _ = admin.assign("p", "member", True, access)
         self.assertEqual(member.task("p", run, "resume")["status"], "cancelled")
+
+    def test_withdrawal_waits_for_its_transfer_without_blocking_other_projects(self):
+        admin = self.control()
+        _ = admin.create("independent-admission")
+        member = Identity(principal="transferring-member")
+        access = Access(tokens={}, telegram={"771": member})
+        _ = admin.assign("p", member.principal, True, access)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with delivery_access(member.principal, "p", shared=True):
+                withdrawal = pool.submit(admin.assign, "p", member.principal, False, access)
+                deadline = time.monotonic() + 4
+                while not self.db.project_assignments.find_one({"principal": member.principal, "assigned": False}):
+                    if time.monotonic() >= deadline:
+                        self.fail("Membership did not close before transfer completion")
+                    time.sleep(0.01)
+                grant = pool.submit(admin.assign, "p", member.principal, True, access)
+                independent = pool.submit(admin.submit, "independent-admission", "during-transfer",
+                                          TeamRequest(objective="Independent project"), telegram_chat=772)
+                self.assertEqual(independent.result(timeout=4)["status"], "received")
+                self.assertFalse(grant.done())
+            self.assertFalse(withdrawal.result(timeout=4)["assigned"])
+            self.assertTrue(grant.result(timeout=4)["assigned"])
+        self.assertIn("p", Control(self.db, admin.cfg, admin.policy, member).projects())
+
+    def test_telegram_withdrawal_returns_while_a_member_upload_is_finishing(self):
+        admin = self.control()
+        member = Identity(principal="uploading-member")
+        access = Access(tokens={}, bot_id=775, telegram={"771": member, "772": admin.actor})
+        _ = admin.assign("p", member.principal, True, access)
+        bot = Gateway(self.db, admin.cfg, admin.policy, access, Bot("fixture", "http://127.0.0.1:9091"))
+        with (
+            patch.object(bot.bot, "call", return_value={"message_id": 23}),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            delivery_access(member.principal, "p", shared=True),
+        ):
+            pool.submit(bot.message, message(772, 20, "/unassign p 771")).result(timeout=4)
+            pool.submit(bot.message, message(772, 21, "/assign p 771")).result(timeout=4)
+            pool.submit(bot.message, message(771, 22, "/projects")).result(timeout=4)
+            self.assertIsNotNone(self.db.project_assignments.find_one({
+                "principal": member.principal, "assigned": False, "work_closed": False,
+            }))
+            self.assertIsNotNone(self.db.bot_commands.find_one({"_id": "775/771/22", "status": "PREPARED"}))
+        finish_withdrawal(self.db, access)
+        self.assertIsNotNone(self.db.project_assignments.find_one({
+            "principal": member.principal, "assigned": False, "work_closed": True,
+        }))
 
     def test_idle_discovery_and_distinct_logins_and_dynamic_health(self):
         ctl = self.control()

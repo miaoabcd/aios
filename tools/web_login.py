@@ -3,11 +3,13 @@
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 
 from core.control import Control
 from core.documents import Document
-from core.emergency import check_running
+from core.emergency import check_running, private_state_dir
+from tools.accounts import dedicated_display
 
 
 class WebLogins:
@@ -22,41 +24,39 @@ class WebLogins:
         authority = os.environ.get("AIOS_LOGIN_AUTHORITY")
         if not display or not authority:
             raise ValueError("Configure the dedicated human login display")
-        # Use controller-selected config and project, never a path or DISPLAY from HTTP.
-        from pathlib import Path
-
-        from core.controller_config import Config
-
-        cfg = Config.model_validate_json(
-            Path(os.environ["AIOS_CONTROL_CONFIG"]).read_bytes()
-        )
-        if cfg.principal_id != ctl.actor.principal or project not in cfg.projects:
-            raise PermissionError("Configured enrollment identity required")
+        cfg = ctl.config(project)
+        dedicated_display(cfg, ctl.db, display)
         by = (ctl.actor.principal, project, account)
         with self.lock:
             if any(p.poll() is None for p in self.pending.values()):
                 raise ValueError("Administrator display already in use")
-            command = [
-                sys.executable,
-                "-B",
-                "-m",
-                "tools.accounts",
-                "--config",
-                os.environ["AIOS_CONTROL_CONFIG"],
-                "--policy",
-                os.environ["AIOS_TEAM_POLICY"],
-                "--project",
-                project,
-                "website-login",
-                account,
-            ]
-            self.pending[by] = subprocess.Popen(
-                command,
-                env={**os.environ, "DISPLAY": display, "XAUTHORITY": authority},
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            # Pass the authorized principal and concrete project binding to the child.
+            # An anonymous descriptor remains readable after the parent closes its copy.
+            with tempfile.TemporaryFile(dir=private_state_dir()) as snapshot:
+                _ = snapshot.write(cfg.model_dump_json().encode())
+                _ = snapshot.seek(0)
+                command = [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "tools.accounts",
+                    "--config",
+                    f"/proc/self/fd/{snapshot.fileno()}",
+                    "--policy",
+                    os.environ["AIOS_TEAM_POLICY"],
+                    "--project",
+                    project,
+                    "website-login",
+                    account,
+                ]
+                self.pending[by] = subprocess.Popen(
+                    command,
+                    pass_fds=(snapshot.fileno(),),
+                    env={**os.environ, "DISPLAY": display, "XAUTHORITY": authority},
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         return {"status": "WAITING_HUMAN_LOGIN", "display": display}
 
     def finish(self, ctl: Control, project: str, account: str) -> Document:

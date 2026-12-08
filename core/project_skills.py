@@ -87,6 +87,17 @@ class Package:
     executables: frozenset[str] = _NO_EXECUTABLES
     source: str = "upload"
 
+    def checksum(self) -> str:
+        digest = hashlib.sha256()
+        for path, data in sorted(self.files.items()):
+            digest.update(
+                path.encode()
+                + b"\x00"
+                + bytes([path in self.executables])
+                + hashlib.sha256(data).digest()
+            )
+        return digest.hexdigest()
+
     @classmethod
     def read(cls, data: bytes, *, archive: bool) -> "Package":
         if archive:
@@ -233,15 +244,7 @@ class ProjectSkills:
         existing_rows = self.installed()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         dest = self.root / (package.name + ".zip")
-        digest = hashlib.sha256()
-        for path, data in sorted(package.files.items()):
-            digest.update(
-                path.encode()
-                + b"\x00"
-                + bytes([path in package.executables])
-                + hashlib.sha256(data).digest()
-            )
-        checksum = digest.hexdigest()
+        checksum = package.checksum()
         if dest.exists():
             with _open_package(dest) as existing:
                 row = load_document(existing.comment)

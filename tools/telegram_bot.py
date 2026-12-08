@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,8 +21,8 @@ from core.browser_access import SitePermissionsBusy
 from core.control import Access, Control, private_file
 from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
-from core.emergency import private_state_dir
-from core.locks import locked
+from core.emergency import EmergencyStop, check_running, epoch, private_state_dir
+from core.locks import ResourceBusy, locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
 from core.project_permissions import SiteCapacity
@@ -41,7 +42,8 @@ from tools.skill_sources import download, github_package
 from tools.telegram_ingress import TelegramRoutes, receive_update
 from tools.telegram_permissions import manage_permissions
 from tools.telegram_reply import build_reply
-from workflows.verification import RecoveryError
+from workflows.plans import ResultVerificationError
+from workflows.verification import RecoveryError, VerifierError
 
 
 def _command_reply(address: Document, cmd: str, result: object) -> Document:
@@ -131,6 +133,16 @@ def _command_help(ctl: Control, chat: int) -> str:
     return "\n".join(lines)
 
 
+class BotRateLimited(ValueError):
+    def __init__(self, delay: int):
+        super().__init__("Bot API rate limit")
+        self.delay: int = delay
+
+
+class BotRefused(ValueError):
+    """Telegram explicitly confirmed this message was not accepted."""
+
+
 class Bot:
     def __init__(self, token: str, origin: str = "https://api.telegram.org"):
         u = urlsplit(origin)
@@ -209,6 +221,14 @@ class Bot:
                     )
                 else:
                     response = client.post(self.base + method, json=params)
+                if 400 <= response.status_code < 500:
+                    error = load_document(response.content)
+                    if error.get("ok") is False:
+                        if response.status_code == 429:
+                            params = error.get("parameters")
+                            delay = params.get("retry_after") if is_document(params) else None
+                            raise BotRateLimited(delay if type(delay) is int and delay > 0 else 5)
+                        raise BotRefused("Bot API rejected the request")
                 if response.status_code != 200:
                     raise ValueError("Bot API refused the request")
                 data = load_document(response.content)
@@ -234,6 +254,8 @@ class Gateway:
         self.access: Access = access
         self.bot: Bot = bot
         _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
+        _ = db.bot_commands.create_index([("bot_id", 1), ("status", 1), ("number", 1)])
+        _ = db.bot_commands.create_index([("bot_id", 1), ("send_after", 1)], partialFilterExpression={"send_after": {"$exists": True}})
 
     def delivery_id(self, key: str) -> str:
         return f"{self.access.bot_id}/{key}"
@@ -253,13 +275,26 @@ class Gateway:
                 }
             )
         except DuplicateKeyError:
-            row = self.db.bot_deliveries.find_one({"_id": ident}, {"status": 1})
-            return string_field(row, "status") if row else "UNKNOWN"
+            claimed = self.db.bot_deliveries.update_one(
+                {"_id": ident, "status": "RETRY", "retry_at": {"$lte": time.time()}},
+                {"$set": {"status": "SENDING"}, "$unset": {"retry_at": ""}},
+            )
+            if not claimed.matched_count:
+                row = self.db.bot_deliveries.find_one({"_id": ident}, {"status": 1})
+                return string_field(row, "status") if row else "UNKNOWN"
         fields = dict(payload)
         method = string_field(fields, "method")
         del fields["method"]
         try:
             result = self.bot.call(method, fields)
+        except BotRateLimited as exc:
+            _ = self.db.bot_deliveries.update_one(
+                {"_id": ident}, {"$set": {"status": "RETRY", "retry_at": time.time() + exc.delay}}
+            )
+            return "RETRY"
+        except BotRefused:
+            _ = self.db.bot_deliveries.update_one({"_id": ident}, {"$set": {"status": "REFUSED"}})
+            return "REFUSED"
         except ValueError:
             _ = self.db.bot_deliveries.update_one(
                 {"_id": ident}, {"$set": {"status": "UNKNOWN"}}
@@ -353,49 +388,44 @@ class Gateway:
             "chat_id": chat,
             "reply_parameters": {"message_id": number},
         }
-        try:
-            _ = self.db.bot_commands.insert_one(
-                {
-                    "_id": source,
-                    "hash": signature,
-                    "status": "STARTED",
-                    "project": project,
-                    "prefs": prefs,
-                }
+        install = cmd == "/skill_install" and bool(project) and (bool(args) or is_document(attachment))
+        rejected_install: str | None = None
+        record: Document = {
+            "_id": source, "hash": signature, "status": "STARTED", "project": project,
+            "prefs": prefs, "bot_id": self.access.bot_id, "chat": chat, "number": number,
+            "principal": control.actor.principal, "command": cmd if cmd.startswith("/") else "",
+            "target": args if cmd == "/use" else "",
+        }
+        if install:
+            record.update(
+                status="INSTALL_QUEUED", install_epoch=epoch(), url=args,
+                attachment={k: attachment[k] for k in ("file_name", "file_size", "file_id") if k in attachment}
+                if is_document(attachment) else None,
             )
+        try:
+            with locked(private_state_dir() / "create-project.lock", shared=True) if install else nullcontext():
+                if install:
+                    try:
+                        check_running()
+                        _ = control.skill_library(project)
+                    except (EmergencyStop, PermissionError):
+                        install = False
+                        rejected_install = "安装未受理，请核对项目权限及控制器状态。"
+                        record["status"] = "STARTED"
+                _ = self.db.bot_commands.insert_one(record)
+            if install:
+                return
         except DuplicateKeyError:
             row = self.db.bot_commands.find_one({"_id": source, "hash": signature})
-            if not row:
+            if not row or row["status"] in ("RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING"):
                 return
+            if "bot_id" not in row:
+                _ = self.db.bot_commands.update_one(
+                    {"_id": source, "bot_id": {"$exists": False}},
+                    {"$set": {key: record[key] for key in ("bot_id", "chat", "number", "principal", "command", "target")}},
+                )
             if row["status"] == "PREPARED":
-                reply = document(row["reply"])
-                if cmd in ("/help", "/start"):
-                    reply["text"] = _command_help(control, chat)
-                elif cmd == "/projects":
-                    # A pending reply may contain a list from before a membership change.
-                    reply = _command_reply(address, cmd, _project_list(control, projects))
-                elif cmd == "/skills":
-                    previous = string_field(row, "project")
-                    reply = _command_reply(address, cmd, _skill_list(control, previous if previous in projects else ""))
-                else:
-                    try:
-                        if cmd in (
-                            "/new",
-                            "/members",
-                            "/assign",
-                            "/unassign",
-                            "/stopall",
-                        ):
-                            control.admin()
-                        else:
-                            if cmd == "/permissions":
-                                control.admin()
-                            _ = control.config(
-                                args if cmd == "/use" else string_field(row, "project")
-                            )
-                    except (PermissionError, ValueError):
-                        return
-                _ = self.deliver(source, reply)
+                self.replay(row, chat, cmd, args)
                 return
             if cmd.startswith("/") and cmd not in ("/fix", "/task"):
                 reply = {
@@ -405,12 +435,13 @@ class Gateway:
                 }
                 if cmd == "/permissions":
                     reply["text"] = "此指令已被领取，请发送 /permissions 核对当前权限。"
-                _ = self.deliver(source, reply, receipt_only=True)
+                self.prepare(source, reply, receipt_only=True)
+                self.send_command(source, reply, receipt_only=True)
                 return
             project = string_field(row, "project")
             prefs = document(row["prefs"])
         try:
-            result = self.command(
+            result = rejected_install or self.command(
                 control, chat, number, project, prefs, cmd, args, update
             )
             reply = _command_reply(address, cmd, result)
@@ -424,10 +455,8 @@ class Gateway:
                 "method": "sendMessage",
                 "text": "请求未获受理，请核对权限、项目和当前状态。发送 /help 查看用法。",
             }
-        _ = self.db.bot_commands.update_one(
-            {"_id": source}, {"$set": {"status": "PREPARED", "reply": reply}}
-        )
-        _ = self.deliver(source, reply)
+        self.prepare(source, reply)
+        self.send_command(source, reply)
         is_task = cmd in ("/fix", "/task") or not cmd.startswith("/")
         if is_task and self.db.bot_jobs.find_one(
             {"_id": f"tg-{self.access.bot_id}-{chat}-{number}"}, {"_id": 1}
@@ -441,6 +470,105 @@ class Gateway:
                     "text": "正在核对任务状态。",
                 },
             )
+
+    def prepare(self, source: str, reply: Document, *, receipt_only: bool = False) -> None:
+        _ = self.db.bot_commands.update_one(
+            {"_id": source, "status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+            {"$set": {"status": "PREPARED", "reply": reply, "send_after": time.time(), "receipt_only": receipt_only}},
+        )
+
+    def send_command(self, source: str, reply: Document, *, receipt_only: bool = False) -> None:
+        delivered = self.deliver(source, reply, receipt_only=receipt_only)
+        if delivered == "SENDING":
+            return
+        update: Document = {"$unset": {"send_after": ""}}
+        if delivered == "RETRY":
+            receipt = self.db.bot_deliveries.find_one({"_id": self.delivery_id(source)}, {"retry_at": 1}) or {}
+            update = {"$set": {"send_after": receipt.get("retry_at", time.time() + 2)}}
+        _ = self.db.bot_commands.update_one({"_id": source, "status": "PREPARED"}, update)
+
+    def replay(self, row: Document, chat: int, cmd: str, args: str) -> None:
+        source = string_field(row, "_id")
+        with locked(private_state_dir() / "create-project.lock", shared=True):
+            try:
+                control = self.control(chat)
+                if row.get("principal", control.actor.principal) != control.actor.principal:
+                    raise PermissionError("Chat identity changed")
+                project = string_field(row, "project")
+                reply = document(row["reply"])
+                address: Document = {"chat_id": chat, "reply_parameters": reply.get("reply_parameters", {})}
+                if cmd in ("/help", "/start"):
+                    reply = _command_reply(address, cmd, _command_help(control, chat))
+                elif cmd == "/projects":
+                    reply = _command_reply(address, cmd, _project_list(control, control.projects()))
+                elif cmd == "/skills":
+                    reply = _command_reply(address, cmd, _skill_list(control, project if project in control.projects() else ""))
+                elif cmd in ("/new", "/members", "/assign", "/unassign", "/stopall"):
+                    control.admin()
+                elif project or cmd == "/use":
+                    if cmd == "/permissions":
+                        control.admin()
+                    _ = control.config(args if cmd == "/use" else project)
+            except (ValueError, PermissionError):
+                _ = self.db.bot_deliveries.update_one(
+                    {"_id": self.delivery_id(source), "status": "RETRY"}, {"$set": {"status": "WITHHELD"}}
+                )
+                _ = self.db.bot_commands.update_one({"_id": source}, {"$unset": {"send_after": ""}})
+                return
+            self.send_command(source, reply, receipt_only=row.get("receipt_only") is True)
+
+    def install_next(self) -> bool:
+        """One process under the exclusive bot lock runs a single installer."""
+        row = self.db.bot_commands.find_one(
+            {"bot_id": self.access.bot_id, "status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]},
+             "$or": [{"install_after": {"$exists": False}}, {"install_after": {"$lte": time.time()}}]},
+            sort=[("number", 1), ("_id", 1)],
+        )
+        if row is None:
+            return False
+        source = string_field(row, "_id")
+        project = string_field(row, "project")
+        chat = TypeAdapter(int).validate_python(row["chat"])
+        try:
+            check_running()
+            ctl = self.control(chat)
+            if row["principal"] != ctl.actor.principal or row["install_epoch"] != epoch():
+                raise PermissionError("Install request no longer valid")
+            library = ctl.skill_library(project)
+            if row["status"] == "INSTALL_APPLYING":
+                # A crash after committing a package must not reinstall it after an intentional removal.
+                name = string_field(row, "install_name")
+                installed = next((r for r in library.installed() if r["name"] == name), None)
+                if not installed or installed["sha256"] != row["install_sha256"]:
+                    raise SkillError("安装过程曾中断，请用 /skills 核对当前项目后重新提交安装。")
+            else:
+                upload = row.get("attachment")
+                package = self.bot.skill_file(upload) if is_document(upload) else github_package(string_field(row, "url"))
+                name = package.name
+                membership = digest([ctl.actor.principal, project])
+                with locked(private_state_dir() / f"membership-{membership}.lock"):
+                    claimed = self.db.bot_commands.update_one(
+                        {"_id": source, "status": "INSTALL_QUEUED"},
+                        {"$set": {"status": "INSTALL_APPLYING", "install_name": name, "install_sha256": package.checksum()}},
+                    )
+                    if not claimed.matched_count:
+                        return True
+                    if row["install_epoch"] != epoch():
+                        raise PermissionError("Install request interrupted by emergency stop")
+                    _ = ctl.install_skill(project, package)
+            text = f"已为项目 {project} 安装技能 {name}。"
+        except BotRateLimited as exc:
+            _ = self.db.bot_commands.update_one(
+                {"_id": source, "status": "INSTALL_QUEUED"}, {"$set": {"install_after": time.time() + exc.delay}}
+            )
+            return True
+        except SkillError as exc:
+            text = str(exc)
+        except (ValueError, PermissionError, KeyError, OSError):
+            text = "安装未完成，请核对项目权限及当前状态。"
+        reply: Document = {"chat_id": chat, "reply_parameters": {"message_id": row["number"]}, "method": "sendMessage", "text": text}
+        self.prepare(source, reply)
+        return True
 
     def command(
         self,
@@ -483,7 +611,12 @@ class Gateway:
             identity = self.access.telegram.get(recipient)
             principal = identity.principal if identity else recipient
             assigned = cmd == "/assign"
-            _ = ctl.assign(name, principal, assigned, self.access)
+            try:
+                change = ctl.assign(name, principal, assigned, self.access, wait=False)
+            except ResourceBusy:
+                return f"项目 {name} 正在处理此成员的权限变更，请稍后重试。"
+            if change.get("cleanup_pending"):
+                return f"已收回 {principal} 对项目 {name} 的访问权限。正在等待在途交付完成。"
             return f"已将项目 {name} 分配给 {principal}。" if assigned else f"已收回 {principal} 对项目 {name} 的访问权限。"
         if cmd == "/use":
             _ = ctl.config(args)
@@ -503,18 +636,7 @@ class Gateway:
                 return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
             return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
         if cmd == "/skill_install":
-            _ = ctl.skill_library(project)
-            upload = document(update["message"]).get("document")
-            if is_document(upload):
-                package = self.bot.skill_file(upload)
-            elif args:
-                package = github_package(args)
-            else:
-                raise SkillError(
-                    "请提供 GitHub 地址，或发送带 /skill_install 说明的 SKILL.md、ZIP 附件。"
-                )
-            _ = ctl.install_skill(project, package)
-            return f"已为项目 {project} 安装技能 {package.name}。"
+            return "请提供 GitHub 地址，或发送带 /skill_install 说明的 SKILL.md、ZIP 附件并填写说明 /skill_install。"
         if cmd == "/skill_remove":
             ctl.remove_skill(project, args)
             return f"已从项目 {project} 卸载技能 {args}。"
@@ -605,7 +727,13 @@ class Gateway:
                     _ = self.db.bot_jobs.update_one({"_id": request}, {"$set": {"admission_refused": True}})
                 return "已收到任务请求。\n任务 " + receipt["run_id"]
         if cmd in ("/pause", "/resume", "/stop", "/result"):
-            return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]), telegram_chat=chat)
+            try:
+                return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]), telegram_chat=chat)
+            except (RecoveryError, ResultVerificationError, VerifierError, OSError):
+                if cmd != "/result":
+                    raise
+                _ = ctl.config(project)
+                return f"成果未通过核验。请核对执行证据后重新获取结果。\n任务 {args}"
         if cmd == "/status" and not args:
             from core.emergency import stopped
 
@@ -681,7 +809,7 @@ class Gateway:
                 {"_id": str(pref["_id"]) + "/" + project + "/" + args}
             )
             if not reviewed or not self.db.bot_deliveries.find_one(
-                {"_id": reviewed["delivery"], "status": "SENT"}
+                {"_id": reviewed["delivery"], "status": "SENT", "receipt_only": {"$ne": True}}
             ):
                 raise ValueError("Review the snapshot first")
             return ctl.approval(project, args).decide(
@@ -762,8 +890,14 @@ class Gateway:
         )
 
     def refresh(self) -> None:
+        for command in self.db.bot_commands.find(
+            {"bot_id": self.access.bot_id, "status": "PREPARED", "send_after": {"$lte": time.time()}}
+        ).limit(32):
+            self.replay(command, TypeAdapter(int).validate_python(command["chat"]), string_field(command, "command"),
+                        string_field(command, "target"))
         for row in self.db.bot_jobs.find(
-            {"bot_id": self.access.bot_id, "done": {"$in": [False, None]}}
+            {"bot_id": self.access.bot_id, "done": {"$in": [False, None]},
+             "$or": [{"next_check": {"$exists": False}}, {"next_check": {"$lte": time.time()}}]}
         ):
             chat = TypeAdapter(int).validate_python(row["chat"])
             req = string_field(row, "_id")
@@ -772,10 +906,29 @@ class Gateway:
                 "chat_id": chat,
                 "reply_parameters": {"message_id": row["number"]},
             }
+            first = f"{self.access.bot_id}/{chat}/{row['number']}"
+            sent = self.db.bot_deliveries.find_one({"_id": self.delivery_id(first)})
+            if not sent or sent["status"] in ("SENDING", "RETRY"):
+                continue
+            if sent["status"] != "SENT":
+                state = "INITIAL_DELIVERY_REFUSED" if sent["status"] == "REFUSED" else "RECONCILE_INITIAL_DELIVERY"
+                _ = self.db.bot_jobs.update_one(
+                    {"_id": req}, {"$set": {"done": True, "delivery_status": state}}
+                )
+                continue
             terminal = False
+            verification_pending = False
             try:
                 ctl = self.control(chat)
+                if row.get("principal", ctl.actor.principal) != ctl.actor.principal:
+                    raise PermissionError("Chat identity changed")
                 ctx = ctl.context(project, req)
+            except PermissionError:
+                _ = self.db.bot_jobs.update_one(
+                    {"_id": req}, {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}}
+                )
+                continue
+            try:
                 terminal = self.db.workflow_runs.find_one(
                     {"_id": ctx.run_id, "queue.state": "done"}, {"_id": 1}
                 ) is not None
@@ -812,33 +965,19 @@ class Gateway:
                             "text": "任务状态 " + string_field(report, "status"),
                         }
                 else:
-                    reply = build_reply(self.db, self.routes(ctl, chat, project), req)
+                    reply = build_reply(self.db, self.routes(ctl, chat, project), req, raise_verification=True)
                     if row.get("admission_refused") and not self.db.workflow_runs.find_one({"_id": ctx.run_id}, {"_id": 1}):
                         terminal = True
                         if not self.db.user_requests.find_one({"_id": req, "worker_blocker": {"$exists": True}}, {"_id": 1}):
                             reply = {**address, "method": "sendMessage", "text": f"计划未受理，请核对项目和 Worker 设置。\n任务 {ctx.run_id}"}
-            except PermissionError:
-                _ = self.db.bot_jobs.update_one(
-                    {"_id": req}, {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}}
-                )
-                continue
-            except (RecoveryError, ValueError, KeyError, OSError):
+            except (RecoveryError, VerifierError, ValueError, KeyError, OSError) as exc:
+                terminal = False
+                verification_pending = True
+                text = "成果验证器运行异常" if isinstance(exc, VerifierError) else "任务或成果未能通过核验"
                 reply = {
-                    **address,
-                    "method": "sendMessage",
-                    "text": "任务或成果未能通过核验，已暂缓交付。",
+                    **address, "method": "sendMessage",
+                    "text": text + "，已暂缓交付，将自动复核。",
                 }
-            first = f"{self.access.bot_id}/{chat}/{row['number']}"
-            sent = self.db.bot_deliveries.find_one(
-                {"_id": self.delivery_id(first)}
-            )
-            if not sent or sent["status"] == "SENDING":
-                continue
-            if sent["status"] != "SENT":
-                _ = self.db.bot_jobs.update_one(
-                    {"_id": req}, {"$set": {"done": True, "delivery_status": "RECONCILE_INITIAL_DELIVERY"}}
-                )
-                continue
             if reply["method"] == "sendMessage" and isinstance(
                 sent.get("message_id"), int
             ):
@@ -854,24 +993,92 @@ class Gateway:
                     continue
                 if not self.db.bot_jobs.find_one({"_id": req, "done": {"$ne": True}}, {"_id": 1}):
                     continue
-                delivered = self.deliver(
-                    req
-                    + "/"
-                    + hashlib.sha256(
-                        json.dumps(reply, sort_keys=True).encode()
-                    ).hexdigest(),
-                    reply,
-                )
-            if terminal or reply["method"] == "sendDocument" or delivered in ("UNKNOWN", "SENDING"):
+                fingerprint = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
+                attachment = reply["method"] == "sendDocument"
+                version = int(str(row.get("notice_version", 0)))
+                key = req + "/result" if attachment else f"{req}/notice/{version + 1}/{fingerprint}"
+                if attachment:
+                    # Preserve receipts from the content-addressed implementation across upgrades.
+                    legacy = self.db.bot_deliveries.find_one({"_id": self.delivery_id(req + "/" + fingerprint)})
+                    delivered = string_field(legacy, "status") if legacy else self.deliver(key, reply)
+                elif row.get("last_notice") == fingerprint:
+                    delivered = str(row.get("notice_delivery", "SENT"))
+                else:
+                    delivered = self.deliver(key, reply)
+
+                changes: Document = {"delivery_status": delivered}
+                unset: Document = {}
+                if delivered == "RETRY":
+                    receipt = self.db.bot_deliveries.find_one({"_id": self.delivery_id(key)}, {"retry_at": 1}) or {}
+                    _ = self.db.bot_jobs.update_one(
+                        {"_id": req, "done": {"$ne": True}},
+                        {"$set": {**changes, "next_check": receipt.get("retry_at", time.time() + 2)}},
+                    )
+                    continue
+                if delivered == "SENDING":
+                    continue
+                if attachment or terminal:
+                    changes["done"] = True
+                elif row.get("last_notice") != fingerprint:
+                    changes.update(last_notice=fingerprint, notice_version=version + 1, notice_delivery=delivered)
+                if verification_pending:
+                    failures = min(9, int(str(row.get("verification_failures", 0))) + 1)
+                    changes.update(delivery_status="WAITING_VERIFICATION", verification_failures=failures,
+                                   next_check=time.time() + min(300, 1 << failures))
+                else:
+                    unset = {"verification_failures": "", "next_check": ""}
                 _ = self.db.bot_jobs.update_one(
-                    {"_id": req},
-                    {
-                        "$set": {
-                            "done": True,
-                            "delivery_status": delivered,
-                        }
-                    },
+                    {"_id": req, "done": {"$ne": True}},
+                    {"$set": changes, **({"$unset": unset} if unset else {})},
                 )
+
+    def recover_notifications(self) -> None:
+        """Reopen old successful runs when every sent update was an edit to the same initial message."""
+        marker = {"_id": f"bot-verification-retry-v1/{self.access.bot_id}"}
+        if self.db.controller_upgrades.find_one(marker) or self.db.restore_control.find_one({"_id": "activation"}, {"_id": 1}):
+            return
+        for row in self.db.bot_jobs.find({"bot_id": self.access.bot_id, "delivery_status": "SENT", "done": True}):
+            req = string_field(row, "_id")
+            first = f"{self.access.bot_id}/{row['chat']}/{row['number']}"
+            sent = self.db.bot_deliveries.find_one({"_id": self.delivery_id(first), "status": "SENT"})
+            if not sent or type(sent.get("message_id")) is not int:
+                continue
+            try:
+                chat = TypeAdapter(int).validate_python(row["chat"])
+                control = self.control(chat)
+                if row.get("principal", control.actor.principal) != control.actor.principal:
+                    continue
+                run = control.context(string_field(row, "project"), req).run_id
+            except (ValueError, PermissionError):
+                continue
+            if not self.db.workflow_runs.find_one(
+                {"_id": run, "queue.state": "done", "queue.outcome": {"$in": ["completed", "review_received"]}}, {"_id": 1}
+            ):
+                continue
+            notices = (
+                "任务或成果未能通过核验，已暂缓交付。",
+                "成果材料未能通过校验，已暂缓交付。\n任务 " + run,
+                "成果验证器运行异常，已暂缓交付。\n任务 " + run,
+            )
+            prefix = self.delivery_id(req + "/")
+            legacy_ids = [
+                prefix + hashlib.sha256(json.dumps({"method": "editMessageText", "chat_id": chat,
+                    "message_id": sent["message_id"], "text": notice}, sort_keys=True).encode()).hexdigest()
+                for notice in notices
+            ]
+            if not self.db.bot_deliveries.find_one({"_id": {"$in": legacy_ids}, "status": "SENT"}):
+                continue
+            # A document would have its own message ID. Preserve any ambiguous receipt as well.
+            if self.db.bot_deliveries.find_one({
+                "_id": {"$regex": "^" + re.escape(prefix)},
+                "$or": [{"status": {"$ne": "SENT"}}, {"message_id": {"$ne": sent["message_id"]}}],
+            }):
+                continue
+            _ = self.db.bot_jobs.update_one(
+                {"_id": req, "done": True, "delivery_status": "SENT"},
+                {"$set": {"done": False, "delivery_status": "WAITING_VERIFICATION"}},
+            )
+        _ = self.db.controller_upgrades.update_one(marker, {"$set": {"completed": True}}, upsert=True)
 
     def poll(self) -> None:
         ident = str(self.access.bot_id)
@@ -935,17 +1142,29 @@ def main() -> None:
         finished = threading.Event()
 
         def notify() -> None:
+            gateway.recover_notifications()
             while not finished.is_set():
                 gateway.refresh()
                 _ = finished.wait(2)
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            notifications = pool.submit(notify)
+        def install() -> None:
+            while not finished.is_set():
+                if not gateway.install_next():
+                    _ = finished.wait(1)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            background = (pool.submit(notify), pool.submit(install))
             try:
-                while not notifications.done():
-                    gateway.poll()
-                    time.sleep(0.2)
-                notifications.result()
+                while not any(job.done() for job in background):
+                    try:
+                        gateway.poll()
+                    except BotRateLimited as exc:
+                        _ = finished.wait(exc.delay)
+                    else:
+                        time.sleep(0.2)
+                for job in background:
+                    if job.done():
+                        job.result()
             finally:
                 finished.set()
 

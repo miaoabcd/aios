@@ -226,6 +226,9 @@ class LocalPlanSubmission:
             if decision in ("cancel_requested", "cancelled"):
                 return {**progress, "status": str(decision)}, {}
             queue = run.get("queue")
+            if is_document(queue) and decision == "dependency_failed":
+                return {**progress, "status": "dependency_failed",
+                        "failed_dependency": string_field(queue, "failed_dependency")}, {}
             if is_document(queue) and queue.get("state") == "waiting_policy":
                 return {**progress, "status": "waiting_policy"}, {}
             if is_document(queue) and queue.get("state") == "waiting_budget":

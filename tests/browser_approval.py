@@ -232,7 +232,8 @@ class BrowserApprovalTests(CollaborationFixture):
             "p", PermissionEdit(revision=updated.revision, permissions=empty)
         )
         resume_site_requests(self.db, cfg, "p")
-        self.assertEqual(interrupted.status()["status"], "site_access_revoked")
+        progress = interrupted.status()
+        self.assertEqual((progress["status"], progress["scheduler"]), ("site_access_revoked", "done"))
         self.assertNotIn(
             replay_origin,
             admin.permissions("p").permissions.browsers["browser:alpha"].origins,

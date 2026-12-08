@@ -11,7 +11,7 @@ import struct
 import subprocess
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -158,6 +158,7 @@ def backup_sources(
         if project.parent != managed_projects_root() or not project.is_dir():
             raise ValueError("Invalid registered project backup source")
         sources["agentWorks/" + project.name] = project
+    locations: dict[Path, str] = {}
     for name, source in sources.items():
         if (
             source.resolve() != source
@@ -165,6 +166,9 @@ def backup_sources(
             or dest.is_relative_to(source)
         ):
             raise ValueError(f"Invalid or overlapping backup source: {name}")
+        if source in locations:
+            raise ValueError(f"Backup groups {locations[source]} and {name} share the same source: {source}")
+        locations[source] = name
     verify_project_bindings(db, sources)
     return sources
 
@@ -339,6 +343,11 @@ def quarantine_restored_work(db: Database[Document]) -> None:
         {"done": {"$ne": True}},
         {"$set": {"done": True, "delivery_status": "RECONCILE_AFTER_RESTORE"}},
     )
+    _ = db.bot_commands.update_many(
+        {"$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+                 {"send_after": {"$exists": True}}]},
+        {"$set": {"status": "RESTORED"}, "$unset": {"send_after": ""}},
+    )
     _ = db.account_leases.update_many(
         {},
         {
@@ -348,6 +357,16 @@ def quarantine_restored_work(db: Database[Document]) -> None:
     )
     _ = db.oauth_requests.update_many(
         {"status": "WAITING"}, {"$set": {"status": "INVALIDATED"}}
+    )
+    # IDs are persisted before any upload. A terminal unsuccessful task with a
+    # pristine admission-time placeholder has no remote write to reconcile.
+    _ = db.workflow_runs.update_many(
+        {"queue.state": {"$in": ["done", "needs_reconciliation", "closing"]},
+         "queue.outcome": {"$ne": "completed"},
+         "drive_delivery.state": {"$in": ["pending", "needs_reconciliation"]},
+         "drive_delivery.ids": {"$exists": False}, "drive_delivery.files": {"$exists": False},
+         "drive_delivery.attempts": {"$exists": False}},
+        {"$set": {"drive_delivery.state": "not_delivered"}, "$unset": {"drive_delivery.next": ""}},
     )
     _ = db.workflow_runs.update_many(
         {"drive_delivery.state": {"$in": ["pending", "retry", "needs_authorization"]}},
@@ -535,7 +554,15 @@ def activate_restore(db: Database[Document]) -> None:
         expected = {k: v for k, v in document(record["sha256"]).items() if k != ARCHIVE}
         hashes: dict[str, str] = {}
         groups: dict[str, Path] = {}
-        for name, item in document(ticket["paths"]).items():
+        staged = document(ticket["paths"])
+        # Old snapshots could contain several copies of one original location.
+        # Mount any one of those staged objects and verify it against every archived group.
+        identities: dict[Path, set[tuple[object, object]]] = {}
+        for item in staged.values():
+            proof = document(item)
+            path = Path(string_field(proof, "path"))
+            identities.setdefault(path, set()).add((proof["device"], proof["inode"]))
+        for name, item in staged.items():
             proof = document(item)
             path = Path(string_field(proof, "path"))
             if path.resolve() != path or not path.exists():
@@ -543,7 +570,7 @@ def activate_restore(db: Database[Document]) -> None:
                     f"Place the staged copy at its recorded absolute path: {path}"
                 )
             info = path.lstat()
-            if (info.st_dev, info.st_ino) != (proof["device"], proof["inode"]):
+            if (info.st_dev, info.st_ino) not in identities[path]:
                 raise ValueError(
                     f"Original binding does not identify the staged copy: {path}"
                 )
@@ -584,10 +611,14 @@ def reconcile_drive(db: Database[Document], run_id: str, decision: str) -> None:
     }
     if decision == "retry":
         fields["drive_delivery.next"] = 0
-    if not db.workflow_runs.update_one(
-        {"_id": run_id, "drive_delivery.state": "needs_reconciliation"},
-        {"$set": fields},
-    ).matched_count:
+    scope: Document = {"_id": run_id, "drive_delivery.state": "needs_reconciliation"}
+    if decision == "retry":
+        scope.update({"kind": "team", "queue.state": "done", "queue.outcome": "completed"})
+    if not db.workflow_runs.update_one(scope, {"$set": fields}).matched_count:
+        if decision == "retry" and db.workflow_runs.find_one(
+            {"_id": run_id, "drive_delivery.state": "needs_reconciliation"}, {"_id": 1}
+        ):
+            raise ValueError("Only a completed team task can retry Drive delivery; inspect the evidence or skip")
         raise ValueError("The run has no restored delivery awaiting reconciliation")
 
 
@@ -690,9 +721,11 @@ def main() -> None:
     if cmd == "stop":
         mark_stopped()
     uri = os.environ["AIOS_MONGO_URI"]
-    with MongoClient[Document](
-        uri, w=1, journal=True, serverSelectionTimeoutMS=5000
-    ) as client:
+    with (
+        locked(private_state_dir() / "writers.lock", shared=True)
+        if cmd in ("stop", "resume", "reconcile-drive") else nullcontext(),
+        MongoClient[Document](uri, w=1, journal=True, serverSelectionTimeoutMS=5000) as client,
+    ):
         db = client.get_default_database()
         if cmd == "stop":
             stop_jobs(db)

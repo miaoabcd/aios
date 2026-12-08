@@ -89,7 +89,7 @@ def _invalidate(db: Database[Document]) -> None:
     pending = ["received", "waiting_worker", "waiting_master", "waiting_budget", "waiting_policy"]
     # After admission the run owns cancellation; its original intake record is history.
     for request in db.team_requests.aggregate([
-        {"$match": {"status": {"$in": pending}}},
+        {"$match": {"admitted": {"$in": [False, None]}, "status": {"$in": pending}}},
         {"$lookup": {
             "from": "workflow_runs", "localField": "_id", "foreignField": "_id",
             "pipeline": [{"$project": {"_id": 1}}], "as": "run",
@@ -98,7 +98,7 @@ def _invalidate(db: Database[Document]) -> None:
         {"$project": {"_id": 1}},
     ]):
         _ = db.team_requests.update_one(
-            {"_id": request["_id"], "status": {"$in": pending}},
+            {"_id": request["_id"], "admitted": {"$in": [False, None]}, "status": {"$in": pending}},
             {"$set": {"status": "cancelled"}},
         )
     _ = db.workflow_runs.update_many(

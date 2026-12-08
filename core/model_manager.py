@@ -18,7 +18,12 @@ from pymongo.errors import DuplicateKeyError
 from core.documents import Document, document, is_document, load_document, string_field
 from core.emergency import private_state_dir
 from core.locks import ResourceBusy, locked
-from core.project_budget import ProjectBudget, ProjectLimitReached
+from core.project_budget import (
+    ProjectBudget,
+    ProjectLimitReached,
+    charge_id,
+    refund_model_charge,
+)
 from core.team_policy import DataClass, Management, ModelCallLimit, Profile, digest
 
 PROBE = "health probe"
@@ -40,26 +45,98 @@ def _reservation_lock(group: str, *, shared: bool = False):
     )
 
 
+def _refund_unsent(db: Database[Document], ident: str, hold: Document) -> None:
+    if "project_charge" in hold:
+        charge = hold["project_charge"]
+        if isinstance(charge, str):
+            refund_model_charge(db, charge)
+        return
+    # Older holds omitted the project. Its charge ID binds the project and call.
+    for key in cast(list[object], db.project_charges.distinct("project")):
+        if isinstance(key, str):
+            refund_model_charge(db, charge_id(key, _charge(ident)))
+
+
 def _settle(
     db: Database[Document],
     group: str,
     call: str,
     tokens: int | None,
     *,
-    unsent: bool = False,
+    unsent: Document | None = None,
 ) -> None:
     key = "holds." + call
+    if unsent is not None:
+        _refund_unsent(db, call, unsent)
+        _ = db.model_usage.update_one(
+            {"_id": call},
+            {
+                "$set": {
+                    "status": "NOT_SENT",
+                    "tokens": 0,
+                    "usage_source": "not_sent",
+                    "project_refund_checked": True,
+                    "reservation_group": group,
+                },
+                "$setOnInsert": {
+                    field: unsent[field]
+                    for field in ("run_id", "started", "profile")
+                    if field in unsent
+                },
+            },
+            # A denied project reservation has no call receipt to create.
+            upsert=unsent.get("state") == "reserved",
+        )
+    elif tokens is None:
+        # Persist the identifier before removing its hold, including on recovery.
+        _ = db.model_usage.update_one(
+            {"_id": call},
+            {"$set": {"metering": group, "reservation_group": group}},
+        )
     _ = db.model_budgets.update_one(
         {"_id": group, key: {"$exists": True}},
         {
             "$unset": {key: ""},
             "$inc": {
                 "pending": -1,
-                "calls": -int(unsent),
+                "calls": -int(unsent is not None),
                 "tokens": tokens or 0,
-                "unknown": int(not unsent and tokens is None),
+                "unknown": int(unsent is None and tokens is None),
             },
         },
+    )
+
+
+def _finish_meter_adjustment(
+    db: Database[Document], group: str, adjustment: Document
+) -> None:
+    # The aggregate increment and its receipt are in the same document. Replaying
+    # the remaining writes after interruption only finishes the individual receipt.
+    outcome = db.model_usage.update_one(
+        {"_id": adjustment["call"], "metering": group},
+        {
+            "$set": {
+                "tokens": adjustment["tokens"],
+                "usage_source": "operator",
+                "reservation_group": group,
+                "reconciled_at": time.time(),
+            },
+            "$unset": {"metering": ""},
+        },
+    )
+    if not outcome.matched_count and not db.model_usage.find_one(
+        {
+            "_id": adjustment["call"],
+            "reservation_group": group,
+            "usage_source": "operator",
+            "tokens": adjustment["tokens"],
+        },
+        {"_id": 1},
+    ):
+        raise ValueError("Missing receipt for an interrupted token settlement")
+    _ = db.model_budgets.update_one(
+        {"_id": group, "meter_adjustment": adjustment},
+        {"$unset": {"meter_adjustment": ""}},
     )
 
 
@@ -70,31 +147,22 @@ def reconcile_reservations(
     call: str | None = None,
     tokens: int | None = None,
     legacy_pending: int | None = None,
+    legacy_unknown: int | None = None,
+    list_unknown: bool = True,
 ) -> list[Document]:
-    """Recover provable outcomes. A possibly sent call needs an operator's token count."""
-    if (tokens is None) != (call is None and legacy_pending is None) or (
-        tokens is not None and tokens < 0
-    ):
+    """Recover provable outcomes and report or settle provider usage that is still unknown."""
+    targets = sum(x is not None for x in (call, legacy_pending, legacy_unknown))
+    if targets != int(tokens is not None) or (tokens is not None and tokens < 0):
         raise ValueError(
-            "Supply the verified token count for an individual or legacy reservation"
+            "Supply the verified token count for one individual or legacy reservation"
         )
-    if call is not None and legacy_pending is not None:
-        raise ValueError("Select one settlement")
     unresolved: list[Document] = []
     with _reservation_lock(group):
         budget = db.model_budgets.find_one({"_id": group}) or {}
+        if is_document(interrupted := budget.get("meter_adjustment")):
+            _finish_meter_adjustment(db, group, interrupted)
         holds = document(budget.get("holds", {}))
-        if call is not None and call not in holds:
-            if db.model_usage.find_one(
-                {
-                    "_id": call,
-                    "reservation_group": group,
-                    "usage_source": "operator",
-                    "tokens": tokens,
-                }
-            ):
-                return []
-            raise ValueError("Unknown reservation for this quota group")
+        legacy = int(str(budget.get("pending", 0))) - len(holds)
         for ident, value in holds.items():
             if call is not None and ident != call:
                 continue
@@ -103,11 +171,9 @@ def reconcile_reservations(
             if hold["state"] == "reserved":
                 if call == ident and tokens:
                     raise ValueError("This reservation was never sent to the provider")
-                _ = db.model_usage.update_one(
-                    {"_id": ident, "status": "started"},
-                    {"$set": {"status": "NOT_SENT"}},
-                )
-                _settle(db, group, ident, None, unsent=True)
+                _settle(db, group, ident, None, unsent=hold)
+                if call == ident:
+                    return []
             elif receipt.get("status") not in (None, "started", "NEEDS_RECONCILIATION"):
                 reported = receipt.get("tokens")
                 _settle(db, group, ident, reported if type(reported) is int else None)
@@ -132,35 +198,121 @@ def reconcile_reservations(
                     {"$set": {"status": "NEEDS_RECONCILIATION"}},
                 )
                 unresolved.append({"group": group, "call": ident, **hold})
-        legacy = int(str(budget.get("pending", 0))) - len(holds)
-        if legacy_pending is not None:
-            if legacy <= 0 or legacy_pending != legacy:
+        if call is not None:
+            receipt = (
+                db.model_usage.find_one({"_id": call, "reservation_group": group}) or {}
+            )
+            if (
+                receipt.get("usage_source") in ("operator", "not_sent")
+                and receipt.get("tokens") == tokens
+            ):
+                return []
+            if receipt.get("metering") != group:
                 raise ValueError(
-                    "Legacy pending count changed; inspect the group again"
+                    "Unknown reservation or conflicting verified token count for this quota group"
                 )
+            adjustment: Document = {"call": call, "tokens": tokens}
+            if not db.model_budgets.update_one(
+                {
+                    "_id": group,
+                    "unknown": {"$gt": 0},
+                    "meter_adjustment": {"$exists": False},
+                },
+                {
+                    "$inc": {"unknown": -1, "tokens": tokens},
+                    "$set": {"meter_adjustment": adjustment},
+                },
+            ).matched_count:
+                raise ValueError("Unknown usage counter differs from its receipts")
+            _finish_meter_adjustment(db, group, adjustment)
+            return []
+        old_unknown = 0
+        if list_unknown or legacy_unknown is not None:
+            current = db.model_budgets.find_one({"_id": group}, {"unknown": 1}) or {}
+            unknown = int(str(current.get("unknown", 0)))
+            if unknown:
+                usages = list(
+                    db.model_usage.find(
+                        {"metering": group}, {"run_id": 1, "profile": 1}
+                    )
+                )
+                old_unknown = unknown - len(usages)
+                if old_unknown < 0:
+                    raise ValueError("Unknown usage counter differs from its receipts")
+                for usage in usages:
+                    ident = usage.pop("_id")
+                    unresolved.append(
+                        {
+                            "group": group,
+                            "call": ident,
+                            "state": "unknown_usage",
+                            **usage,
+                        }
+                    )
+        for field, count, expected in (
+            ("pending", legacy, legacy_pending),
+            ("unknown", old_unknown, legacy_unknown),
+        ):
+            if expected is None:
+                if count:
+                    unresolved.append({"group": group, "legacy_" + field: count})
+                continue
+            record = {field: expected, "tokens": tokens}
+            if expected < 1 or count != expected:
+                if (
+                    expected > 0
+                    and count == 0
+                    and db.model_budgets.find_one(
+                        {"_id": group, "legacy_settlements": {"$elemMatch": record}},
+                        {"_id": 1},
+                    )
+                ):
+                    continue
+                raise ValueError("Legacy count changed; inspect the group again")
             _ = db.model_budgets.update_one(
                 {"_id": group},
                 {
-                    "$inc": {"tokens": tokens, "pending": -legacy},
-                    "$push": {
-                        "legacy_settlements": {
-                            "pending": legacy,
-                            "tokens": tokens,
-                            "at": time.time(),
-                        }
-                    },
+                    "$inc": {"tokens": tokens, field: -count},
+                    "$push": {"legacy_settlements": {**record, "at": time.time()}},
                 },
             )
-        elif legacy:
-            unresolved.append({"group": group, "legacy_pending": legacy})
     return unresolved
 
 
-def recover_model_budgets(db: Database[Document]) -> list[Document]:
+def recover_model_budgets(
+    db: Database[Document], *, list_unknown: bool = True
+) -> list[Document]:
     unresolved: list[Document] = []
-    for row in db.model_budgets.find({"pending": {"$gt": 0}}, {"_id": 1}):
+    # Old controllers could close a provably unsent hold before crediting its project.
+    for receipt in db.model_usage.find(
+        {"status": "NOT_SENT", "project_refund_checked": {"$ne": True}},
+        {"_id": 1},
+    ):
+        ident = string_field(receipt, "_id")
+        _refund_unsent(db, ident, {})
+        _ = db.model_usage.update_one(
+            {"_id": ident, "status": "NOT_SENT"},
+            {
+                "$set": {
+                    "project_refund_checked": True,
+                    "usage_source": "not_sent",
+                    "tokens": 0,
+                }
+            },
+        )
+    filters: list[Document] = [
+        {"pending": {"$gt": 0}},
+        {"meter_adjustment": {"$exists": True}},
+    ]
+    if list_unknown:
+        filters.append({"unknown": {"$gt": 0}})
+    for row in db.model_budgets.find({"$or": filters}, {"_id": 1}):
         try:
-            unresolved.extend(reconcile_reservations(db, string_field(row, "_id")))
+            unresolved.extend(
+                reconcile_reservations(
+                    db, string_field(row, "_id"), list_unknown=list_unknown
+                )
+            )
         except ResourceBusy:
             continue
     return unresolved
@@ -193,7 +345,8 @@ class ModelManager:
         db: Database[Document],
         policy: Management,
         budget: ProjectBudget | None = None,
-        *, principal: str | None = None,
+        *,
+        principal: str | None = None,
     ):
         self.db: Database[Document] = db
         self.policy: Management = policy
@@ -241,6 +394,13 @@ class ModelManager:
     def daily_group_key(group: str) -> str:
         return digest(["master", group, datetime.now(timezone.utc).date().isoformat()])
 
+    def _project_charge(self, call: str) -> str | None:
+        return (
+            charge_id(self.budget.key, _charge(call))
+            if self.budget is not None
+            else None
+        )
+
     def _reserve(self, p: Profile, group: str, call: str, run: str) -> str:
         budgets = self.db.model_budgets
         with suppress(DuplicateKeyError):
@@ -262,6 +422,7 @@ class ModelManager:
                 "$set": {
                     "holds." + call: {
                         "state": "reserved",
+                        "project_charge": self._project_charge(call),
                         "run_id": run,
                         "profile": p.model,
                         "started": time.time(),
@@ -405,12 +566,17 @@ class ModelManager:
                 }
                 if probe:
                     # A probe serves no task, so its record names the project budget it spends.
-                    meta["budget"] = self.budget.key if self.budget is not None else None
+                    meta["budget"] = (
+                        self.budget.key if self.budget is not None else None
+                    )
                 elif self.principal is not None and self.budget is not None:
-                    meta.update(principal_id=self.principal, project_id=self.budget.project)
+                    meta.update(
+                        principal_id=self.principal, project_id=self.budget.project
+                    )
                 answer: T | None = None
                 fault = ModelFault("INVALID_OUTPUT")
                 group = None
+                sent = False
                 tokens: int | None = None
                 actual: str | None = None
                 daily_group = self.daily_group_key(p.quota_group)
@@ -421,7 +587,15 @@ class ModelManager:
                             try:
                                 self.budget.reserve(_charge(call_id), call=True)
                             except ProjectLimitReached:
-                                _settle(self.db, group, call_id, None, unsent=True)
+                                _settle(
+                                    self.db,
+                                    group,
+                                    call_id,
+                                    None,
+                                    unsent={
+                                        "project_charge": self._project_charge(call_id)
+                                    },
+                                )
                                 group = None
                                 raise
                         _ = self.db.model_usage.insert_one(
@@ -475,9 +649,11 @@ class ModelManager:
                             ]
                         hold_state = f"holds.{call_id}.state"
                         if not self.db.model_budgets.update_one(
-                            {"_id": group, hold_state: "reserved"}, {"$set": {hold_state: "sent"}}
+                            {"_id": group, hold_state: "reserved"},
+                            {"$set": {hold_state: "sent"}},
                         ).matched_count:
                             raise ModelFault("RESERVATION_LOST")
+                        sent = True
                         body, tokens, actual = self._call(p, payload)
                         choices = body.get("choices")
                         if not isinstance(choices, list) or not choices:
@@ -496,7 +672,8 @@ class ModelManager:
                                 document(cast(list[object], actions)[0])["function"]
                             )
                             permitted = {
-                                string_field(document(t["function"]), "name") for t in tools
+                                string_field(document(t["function"]), "name")
+                                for t in tools
                             }
                             if tool.get("name") not in permitted:
                                 raise ModelFault("INVALID_OUTPUT")
@@ -550,7 +727,15 @@ class ModelManager:
                         upsert=True,
                     )
                     if group is not None:
-                        _settle(self.db, group, call_id, tokens)
+                        _settle(
+                            self.db,
+                            group,
+                            call_id,
+                            tokens,
+                            unsent=None
+                            if sent
+                            else {"project_charge": self._project_charge(call_id)},
+                        )
                 if answer is not None:
                     _ = self.db.model_health.update_one(
                         {"_id": self.health_key(name, p)},

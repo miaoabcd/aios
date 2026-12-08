@@ -88,7 +88,7 @@ def run_codex(
         status = "pending_verification" if has_output else "empty_output"
     capture = CodexCapture(status, output.returncode, output.stdout_path, output.stderr_path)
     if session is not None and capture.parse_turn().status == "completed":
-        session.completed(output.stdout_path, "codex")
+        session.completed_codex(output.stdout_path)
     return capture
 
 

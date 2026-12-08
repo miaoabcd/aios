@@ -308,6 +308,18 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
         self.assertEqual(self.cli("cancel", stopped)["status"], "cancelled")
         self.assertEqual(self.cli("result", stopped)["status"], "cancelled")
 
+    def test_terminal_predecessor_closes_dependent_without_running_workers(self):
+        first = self.submit("first")
+        second = self.submit("second", "--depends-on", first)
+        third = self.submit("third", "--depends-on", second)
+        self.assertEqual(self.cli("run", second)["status"], "queued")
+        self.assertEqual(self.cli("cancel", first)["status"], "cancelled")
+        for child, parent in ((second, first), (third, second)):
+            self.assertEqual(self.cli("run", child)["status"], "dependency_failed")
+            self.assertEqual(self.cli("status", child)["scheduler"], "done")
+            self.assertEqual(self.cli("result", child)["failed_dependency"], parent)
+            self.assertIsNone(self.db.executions.find_one({"run_id": child}))
+
     def test_scheduled_engineer_uses_bound_browser(self):
         site = self.root / "site"
         site.mkdir()

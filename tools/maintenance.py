@@ -21,16 +21,18 @@ def main() -> None:
     )
     _ = migrate.add_argument("--batches", type=int)
     _ = commands.add_parser(
-        "quota", help="Recover known outcomes and list held reservations"
+        "quota",
+        help="Recover known outcomes and list interrupted calls and unreported token usage",
     )
     settle = commands.add_parser(
         "settle",
-        help="Record the verified provider token count for an interrupted call",
+        help="Record verified token usage for a call or a legacy aggregate",
     )
     _ = settle.add_argument("--group", required=True)
     which = settle.add_mutually_exclusive_group(required=True)
     _ = which.add_argument("--call")
     _ = which.add_argument("--legacy-pending", type=int)
+    _ = which.add_argument("--legacy-unknown", type=int)
     _ = settle.add_argument("--tokens", type=int, required=True)
     args = cli.parse_args()
     with (
@@ -55,6 +57,7 @@ def main() -> None:
                         call=cast(str | None, args.call),
                         tokens=cast(int, args.tokens),
                         legacy_pending=cast(int | None, args.legacy_pending),
+                        legacy_unknown=cast(int | None, args.legacy_unknown),
                     )
                 )
             )

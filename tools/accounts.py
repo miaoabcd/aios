@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 
 from pymongo import MongoClient
+from pymongo.database import Database
 
 from core.accounts import Accounts, AccountSpec
 from core.controller_config import BrowserBinding, Config
-from core.documents import Document
+from core.documents import Document, document, is_document
 from core.emergency import writer_session
 from core.team_policy import Management, Role
 from workflows.publishing import Publishing
@@ -29,8 +30,8 @@ class Arguments(argparse.Namespace):
     confirmed_absent: bool = False
 
 
-def dedicated_display(cfg: Config) -> None:
-    display = os.environ.get("DISPLAY", "").split(".")[0]
+def dedicated_display(cfg: Config, db: Database[Document], display: str) -> None:
+    display = display.split(".")[0]
     if not display.startswith(":") or not display[1:].isdigit():
         raise ValueError("Login requires a dedicated local administrator display")
     number = int(display[1:])
@@ -42,6 +43,12 @@ def dedicated_display(cfg: Config) -> None:
         for key, item in bindings.items()
     ):
         raise ValueError("A worker-accessible display cannot be used for account login")
+    for row in db.control_projects.find({"project_tools": {"$exists": True}}, {"project_tools": 1}):
+        for key, settings in document(row["project_tools"]).items():
+            if key == f"desktop:{number}" or (
+                key.startswith("browser:") and is_document(settings) and str(settings.get("display")) == str(number)
+            ):
+                raise ValueError("A worker-accessible display cannot be used for account login")
 
 
 def main() -> None:
@@ -107,7 +114,7 @@ def main() -> None:
             row = handler.revoke(args.account)
         elif args.command in ("authorize", "website-login"):
             if args.command == "website-login":
-                dedicated_display(cfg)
+                dedicated_display(cfg, mongo.get_default_database(), os.environ.get("DISPLAY", ""))
             row = handler.authorize(args.account, login=args.command == "website-login")
         elif args.command == "publish":
             row = handler.publish(args.reference)

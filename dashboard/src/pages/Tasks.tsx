@@ -69,6 +69,7 @@ type TaskStatus = {
   text?: string;
   mode?: string;
   scheduler?: string;
+  failed_dependency?: string;
   assignments?: Record<string, unknown>;
   site?: { reference?: string; snapshot?: { origin?: string } };
   limit?: string;
@@ -180,9 +181,13 @@ function Composer({
   const single = mode === "single";
   // A worker is named for a role, so it counts only once a role is chosen.
   const worker = role ? agent.trim() : "";
-  const chosen = [mode, dataClass !== "public", resource, (single || worker) && role, worker].filter(
-    Boolean,
-  ).length;
+  const chosen = [
+    mode,
+    dataClass !== "public",
+    resource,
+    (single || worker) && role,
+    worker,
+  ].filter(Boolean).length;
 
   async function submit() {
     const sent = objective;
@@ -270,7 +275,10 @@ function Composer({
           </div>
           <label className="field content-start">
             资料等级
-            <select value={dataClass} onChange={(e) => setDataClass(e.target.value)}>
+            <select
+              value={dataClass}
+              onChange={(e) => setDataClass(e.target.value)}
+            >
               <option value="public">公开资料（public）</option>
               <option value="internal">内部资料（internal）</option>
               <option value="restricted">受限资料（restricted）</option>
@@ -591,7 +599,10 @@ function TaskDetail({
         undefined,
         signal,
       );
-      setSettled(taskGroup(data.status) === "settled");
+      setSettled(
+        taskGroup(data.status, data.scheduler ?? row?.queue?.state) ===
+          "settled",
+      );
       return data;
     },
     settled ? 15000 : 3000,
@@ -652,7 +663,7 @@ function TaskDetail({
       if (command === "pause") toast("已请求暂停");
       if (command === "cancel") {
         if (reply.status === "cancelled") toast("任务已取消");
-        else if (taskGroup(reply.status) === "settled")
+        else if (taskGroup(reply.status, reply.scheduler) === "settled")
           toast("任务在取消前已经结束", "warning");
         else {
           // A running stage only receives the request. Its worker stops some time later.
@@ -734,8 +745,24 @@ function TaskDetail({
         ，批准后会从该网站继续；拒绝会结束任务。
       </Notice>
     ),
+    dependency_failed: (
+      <Notice tone="serious">
+        前置任务未成功，下游任务已结束。
+        {data?.failed_dependency && <code>{data.failed_dependency}</code>}
+      </Notice>
+    ),
+    site_access_revoked: (
+      <Notice tone="critical">网站授权已撤销，本次任务已结束。</Notice>
+    ),
+    site_access_unavailable: (
+      <Notice tone="critical">
+        项目浏览器配置已变化，本次任务已结束。请核对浏览器资源后再提交。
+      </Notice>
+    ),
     waiting_policy: (
-      <Notice tone="warning">项目当前的数据策略不允许本任务继续调用模型。请联系项目管理员核对资料等级，策略调整后可恢复。</Notice>
+      <Notice tone="warning">
+        项目当前的数据策略不允许本任务继续调用模型。请联系项目管理员核对资料等级，策略调整后可恢复。
+      </Notice>
     ),
     waiting_budget: (
       <Notice
@@ -903,7 +930,14 @@ function TaskDetail({
             </Section>
           )}
           {stages.error && (
-            <Notice tone="warning" action={<Button small onClick={stages.reload}>重试</Button>}>
+            <Notice
+              tone="warning"
+              action={
+                <Button small onClick={stages.reload}>
+                  重试
+                </Button>
+              }
+            >
               阶段加载失败。{stages.error}
             </Notice>
           )}
@@ -984,7 +1018,8 @@ export function Tasks() {
     // are the newest work; those cancelled before planning are history.
     const all = listed ?? [];
     const unplanned = all.filter((row) => !row.queue);
-    const waiting = (row: TaskRow) => taskGroup(rowStatus(row)) !== "settled";
+    const waiting = (row: TaskRow) =>
+      taskGroup(rowStatus(row), row.queue?.state) !== "settled";
     return [
       ...unplanned.filter(waiting),
       ...all
@@ -996,7 +1031,7 @@ export function Tasks() {
   const counts = useMemo(() => {
     const total: Record<string, number> = { all: rows.length };
     for (const row of rows) {
-      const group = taskGroup(rowStatus(row));
+      const group = taskGroup(rowStatus(row), row.queue?.state);
       total[group] = (total[group] ?? 0) + 1;
     }
     return total;
@@ -1005,7 +1040,8 @@ export function Tasks() {
   const older = olderHistory(list.data?.older ?? "");
   const shown = rows.filter(
     (row) =>
-      (filter === "all" || taskGroup(rowStatus(row)) === filter) &&
+      (filter === "all" ||
+        taskGroup(rowStatus(row), row.queue?.state) === filter) &&
       (!needle ||
         [row.objective, row._id, row.request_id].some((text) =>
           text?.toLowerCase().includes(needle),

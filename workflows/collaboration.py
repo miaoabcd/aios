@@ -446,6 +446,7 @@ class Collaboration:
             "request_id": self.ctx.request_id,
             "run_id": self.ctx.run_id,
             "mode": row["mode"],
+            "scheduler": queue["state"],
             "status": queue.get("outcome")
             if queue["state"] == "done"
             else queue["state"],
@@ -455,6 +456,8 @@ class Collaboration:
             status["google_drive"] = {k: delivery[k] for k in ("state", "files", "error") if k in delivery}
         if status["status"] == "waiting_site":
             status["site"] = queue["site"]
+        if status["status"] == "dependency_failed":
+            status["failed_dependency"] = queue["failed_dependency"]
         if status["status"] == "waiting_budget":
             status["limit"] = queue.get("limit")
         if row["mode"] == "study":

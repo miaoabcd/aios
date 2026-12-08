@@ -18,7 +18,7 @@ class UsageHistoryPending(RuntimeError):
 
 
 def ensure_indexes(db: Database[Document]) -> None:
-    if db.controller_upgrades.find_one({"_id": "history-indexes-v1"}):
+    if db.controller_upgrades.find_one({"_id": "history-indexes-v2"}):
         return
     _ = db.workflow_runs.create_index(
         [*_SCOPE, ("queue.state", 1), ("queue.created", -1)]
@@ -35,6 +35,10 @@ def ensure_indexes(db: Database[Document]) -> None:
     _ = db.team_requests.create_index("admitted")
     _ = db.project_charges.create_index("project")
     _ = db.model_budgets.create_index("pending")
+    _ = db.model_budgets.create_index("unknown")
+    _ = db.model_budgets.create_index("meter_adjustment", sparse=True)
+    _ = db.model_usage.create_index("metering", sparse=True)
+    _ = db.model_usage.create_index("project_refund_checked", partialFilterExpression={"status": "NOT_SENT"})
     _ = db.model_usage.create_index(
         [("selection_reason", 1), ("budget", 1), ("legacy_budget_after", 1)]
     )
@@ -66,7 +70,7 @@ def ensure_indexes(db: Database[Document]) -> None:
             ]
         )
     _ = db.controller_upgrades.update_one(
-        {"_id": "history-indexes-v1"}, {"$set": {"installed": True}}, upsert=True
+        {"_id": "history-indexes-v2"}, {"$set": {"installed": True}}, upsert=True
     )
 
 

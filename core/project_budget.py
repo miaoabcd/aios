@@ -75,6 +75,50 @@ def charge_id(key: str, operation: str) -> str:
     return digest([key, operation])
 
 
+def _last_charge(db: Database[Document], key: str, day: str) -> tuple[int, int, int]:
+    row = db.project_charges.find_one(
+        {"project": key, "day": day},
+        {"calls": 1, "events": 1, "used_events": 1},
+        sort=[("events", -1)],
+    )
+    if not row:
+        return 0, 0, 0
+    sequence = int(str(row["events"]))
+    return sequence, int(str(row["calls"])), int(str(row.get("used_events", sequence)))
+
+
+def refund_model_charge(db: Database[Document], charge: str) -> None:
+    """Append an idempotent credit to the original UTC day, even after later charges."""
+    charges = db.project_charges
+    original = charges.find_one({"_id": charge}, {"project": 1, "day": 1})
+    if not original:
+        return
+    project = string_field(original, "project")
+    day = string_field(original, "day")
+    credit = charge_id(charge, "refund")
+    while True:
+        sequence, calls, used = _last_charge(db, project, day)
+        if charges.find_one({"_id": credit}, {"_id": 1}):
+            return
+        if calls < 1 or used < 1:
+            raise ValueError("Project charge counters cannot cover this refund")
+        try:
+            _ = charges.insert_one(
+                {
+                    "_id": credit,
+                    "project": project,
+                    "day": day,
+                    "refund_of": charge,
+                    "events": sequence + 1,
+                    "used_events": used - 1,
+                    "calls": calls - 1,
+                }
+            )
+            return
+        except DuplicateKeyError:
+            continue
+
+
 class ProjectBudget:
     def __init__(
         self,
@@ -90,7 +134,9 @@ class ProjectBudget:
         self.key: str = digest([project, str(self.workspace)])
 
     def model_policy(self) -> ProjectModels:
-        return ProjectModels.load(self.db, ProjectWorkers.key(self.project, self.workspace))
+        return ProjectModels.load(
+            self.db, ProjectWorkers.key(self.project, self.workspace)
+        )
 
     def configure(
         self, policy: ProjectLimits, extra_paths: tuple[Path, ...] = ()
@@ -150,7 +196,7 @@ class ProjectBudget:
         row = self.db.project_limits.find_one({"_id": self.key}) or {}
         policy = ProjectLimits.model_validate(row.get("limits", {}))
         day = utc_day()
-        calls, events = self._usage(day)
+        _, calls, events = _last_charge(self.db, self.key, day)
         try:
             disk = self._disk(row, policy)
         except (OSError, ProjectLimitReached):
@@ -164,18 +210,6 @@ class ProjectBudget:
             "disk": disk,
         }
 
-    def _usage(self, day: str) -> tuple[int, int]:
-        latest = self.db.project_charges.find_one(
-            {"project": self.key, "day": day},
-            {"calls": 1, "events": 1},
-            sort=[("events", -1)],
-        )
-        return (
-            (int(str(latest["calls"])), int(str(latest["events"])))
-            if latest
-            else (0, 0)
-        )
-
     def reserve(self, operation: str, *, call: bool = False) -> None:
         ident = charge_id(self.key, operation)
         charges = self.db.project_charges
@@ -183,7 +217,7 @@ class ProjectBudget:
             policy = ProjectLimits.model_validate(row["limits"])
             self._check_space(row, policy)
             day = utc_day()
-            calls, events = self._usage(day)
+            sequence, calls, events = _last_charge(self.db, self.key, day)
             if charges.find_one({"_id": ident}, {"_id": 1}):
                 return
             if call and policy.daily_calls is not None and calls >= policy.daily_calls:
@@ -198,7 +232,8 @@ class ProjectBudget:
                         "project": self.key,
                         "day": day,
                         "calls": calls + int(call),
-                        "events": events + 1,
+                        "events": sequence + 1,
+                        "used_events": events + 1,
                     }
                 )
                 return

@@ -218,6 +218,9 @@ class SkillControlTests(ManagementFixture):
                 send(673, 3, upload)
                 fetch.assert_not_called()
                 send(672, 4, upload)
+                fetch.assert_not_called()
+                self.assertTrue(gateway.install_next())
+                gateway.refresh()
                 fetch.assert_called_once_with(
                     origin + "/file/botfixture/documents/file_7.md", MAX_PACKAGE
                 )

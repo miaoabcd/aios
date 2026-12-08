@@ -36,6 +36,7 @@ from tools.operations import (
 from tools.operations import (
     main as operations_main,
 )
+from tools.web_login import WebLogins
 from workflows.drive_delivery import deliver_next, due_deliveries
 
 _CHROME = chrome_executable()
@@ -181,6 +182,40 @@ class AdministrationTests(control_runtime.ManagementFixture):
             self.assertEqual(grants[1]["grant_type"], ["refresh_token"])
             _ = handler.revoke(account)
             self.assertEqual(grants[-1]["token_type_hint"], ["access_token"])
+
+    def test_managed_project_enrolls_on_the_dedicated_display(self):
+        ctl = self.control()
+        project = "website-enrollment"
+        _ = ctl.create(project)
+        login = WebLogins()
+        self.addCleanup(login.close)
+        display = os.environ["DISPLAY"]
+        with (
+            service() as (origin, _),
+            patch.dict(os.environ, {
+                "AIOS_LOGIN_DISPLAY": display,
+                "AIOS_LOGIN_AUTHORITY": os.environ.get("XAUTHORITY", str(self.root / "authority")),
+                "AIOS_CHROMIUM": str(_CHROME),
+                "AIOS_MONGO_URI": uri(self),
+                "AIOS_TEAM_POLICY": str(self.root / "policy"),
+            }),
+        ):
+            spec = AccountSpec(id="managed-website", platform="generic_website", origin=origin,
+                               external_user_id="321", policy_version=ctl.policy.version, grants={"operator": ["read"]})
+            reg = ctl.team(project, "account-role").registry
+            _ = self.db.agents.update_one({"_id": reg.key("worker")}, {"$set": {
+                "probes.operator": {"state": "ready", "expires": time.time() + 90}
+            }}, upsert=True)
+            _ = ctl.publishing(project).accounts.register(spec)
+            self.assertEqual(login.start(ctl, project, spec.id)["status"], "WAITING_HUMAN_LOGIN")
+            self.assertEqual(login.finish(ctl, project, spec.id)["status"], "ACTIVE")
+            _ = ctl.create("worker-display-project")
+            number = int(display.split(".")[0][1:])
+            _ = self.db.control_projects.update_one(
+                {"name": "worker-display-project"}, {"$set": {"project_tools": {f"desktop:{number}": {}}}}
+            )
+            with self.assertRaisesRegex(ValueError, "worker-accessible"):
+                _ = login.start(ctl, project, spec.id)
 
     def test_website_identity_session_restart_and_expiry(self):
         with (

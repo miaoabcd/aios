@@ -21,7 +21,7 @@ from core.control import Access, finish_withdrawal, private_file
 from core.controller_config import Config
 from core.documents import Document, load_document, string_field
 from core.emergency import private_state_dir, stopped
-from core.locks import locked
+from core.locks import ResourceBusy, locked
 from core.team_policy import Management
 from tools.dispatch import (
     authorized_config,
@@ -239,7 +239,7 @@ def run(name: str) -> None:
                     access = Access.model_validate_json(private_file(Path(os.environ["AIOS_ACCESS_FILE"])))
                     db = mongo.get_default_database()
                     _ = maintain(db, batches=1)
-                    _ = recover_model_budgets(db)
+                    _ = recover_model_budgets(db, list_unknown=False)
                     for project_cfg, project in health_projects(db, cfg, policy, access):
                         result = team_execute(
                             db,
@@ -266,7 +266,8 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
     keep = int(os.environ.get("AIOS_BACKUP_KEEP", "7"))
     if keep < 1:
         raise ValueError("AIOS_BACKUP_KEEP must be at least one")
-    with locked(root / "backup-schedule.lock", wait=False):
+    # Drain any already-running health writer before marking maintenance or stopping services.
+    with locked(root / "backup-schedule.lock"):
         flag = root / "MAINTENANCE"
         managed = (
             "aios-worker",
@@ -355,7 +356,18 @@ def main() -> None:
     else:
         name = cast(str, args.name)
         with ExitStack() as resources:
-            if name not in ("backup", "health"):
+            if name == "health":
+                root = private_state_dir()
+                try:
+                    _ = resources.enter_context(locked(root / "backup-schedule.lock", shared=True, wait=False))
+                    _ = resources.enter_context(locked(root / "writers.lock", shared=True, wait=False))
+                except ResourceBusy:
+                    print(json.dumps({"skipped": "backup_or_restore"}))
+                    return
+                if (root / "MAINTENANCE").exists() or (root / "RESTORING").exists():
+                    print(json.dumps({"skipped": "backup_or_restore"}))
+                    return
+            elif name != "backup":
                 _ = resources.enter_context(
                     locked(private_state_dir() / "writers.lock", shared=True)
                 )

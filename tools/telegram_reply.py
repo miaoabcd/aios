@@ -45,7 +45,9 @@ _WORKER_REASONS = {
 }
 
 
-def build_reply(db: Database[Document], routes: TelegramRoutes, request_id: str) -> Document:
+def build_reply(
+    db: Database[Document], routes: TelegramRoutes, request_id: str, *, raise_verification: bool = False
+) -> Document:
     """Address the original private message and read the bound run with read-only access."""
     context, chat_id, message_id = bound_telegram_message(db, routes, request_id)
     address: Document = {"chat_id": chat_id, "reply_parameters": {"message_id": message_id}}
@@ -55,8 +57,12 @@ def build_reply(db: Database[Document], routes: TelegramRoutes, request_id: str)
     except TaskNotFound:
         text = _STATUS_TEXT["received"]
     except ResultVerificationError:
+        if raise_verification:
+            raise
         text = _STATUS_TEXT["evidence_unavailable"]
     except VerifierError:
+        if raise_verification:
+            raise
         text = "成果验证器运行异常，已暂缓交付。"
     else:
         status = string_field(result, "status")
@@ -66,7 +72,9 @@ def build_reply(db: Database[Document], routes: TelegramRoutes, request_id: str)
                       ("request_id", "run_id", "status", "patch", "patch_sha256", "tests", "review")}
             return {**address, "method": "sendDocument", "caption": f"已收到审核意见，成果材料已核验。\n任务 {context.run_id}",
                     "document": {"filename": "result.json", "content": json.dumps(report, ensure_ascii=False, indent=2)}}
-        if status == "worker_unavailable":
+        if status == "dependency_failed":
+            text = f"前置任务未成功：{string_field(result, 'failed_dependency')}。"
+        elif status == "worker_unavailable":
             role = _ROLE_NAMES[string_field(result, "role")]
             reason = _WORKER_REASONS[string_field(result, "reason")]
             text = f"计划未受理：指定的{role} Worker {reason}。"
