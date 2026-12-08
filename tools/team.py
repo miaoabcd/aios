@@ -231,8 +231,7 @@ def execute(
             "operator",
         )
     if command in ("submit", "mcp", "hermes"):
-        req = TeamRequest.model_validate_json(args.task_file.read_bytes())
-        team.intent(req)
+        req = team.intent(TeamRequest.model_validate_json(args.task_file.read_bytes()))
         if command != "mcp":
             if req.objective.strip() == "/status":
                 return team.status()

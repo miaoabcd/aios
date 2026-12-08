@@ -12,7 +12,7 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 ### 用 Telegram 管理任务
 
-例如，你可以在手机上交代“在项目报表网站选择上月，读取合计数并整理三项主要变化”，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
+例如，你可以在手机上发送 `/task internal 在项目报表网站选择上月，读取合计数并整理三项主要变化`，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
 
 在已登记源码、原始测试并绑定修复身份的项目中，可在授权私聊发送 `/fix 修复减法函数处理负数时的错误`。网关核对 Telegram 用户和项目，将消息绑定到一个请求。Telegram 重投同一条消息时，控制器沿用原请求。你先收到受理状态，随后可以查询执行情况，或用 `/stop <run_id>` 停止这次运行。补丁、原始测试结果和审核意见通过校验后，以附件发回原私聊。如果 Worker 不可用或校验失败，回复会说明任务停在哪里。
 
@@ -29,9 +29,9 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 只有超级用户可以创建项目，并在控制台「项目设置 → 项目成员」或 Telegram 分配给已登记的普通用户。普通用户通过项目选择器或 `/use` 选择已分配的项目。用 `/new <项目名>` 或控制台的「创建项目」会在部署用户的 `~/work/agentWorks/` 下新建独立目录。`workspace/` 存放项目文件和 Git 仓库，`artifacts/` 存放任务产物和执行日志。创建回执显示实际目录。项目设置和运行数据分布在 MongoDB 与项目目录中。新项目的 Git 只管理 `workspace/`，该仓库的忽略规则由项目自行添加。[项目目录与版本控制](doc/User_Manual.md#projects)
 
-项目成员可在控制台「团队 → 项目技能」上传技能文件或从公开 GitHub 安装。安装一次，同项目成员的后续 Worker 都可使用。安装人或超级用户可以卸载；全局技能继续按角色加载。
+项目成员可在控制台「团队 → 项目技能」上传技能文件或从公开 GitHub 安装。安装一次，同项目成员的后续 Worker 都可使用。安装人或超级用户可以卸载，全局技能按角色加载。白名单用户可用 `/skills` 查看全局技能，选中项目后还会列出该项目的技能。
 
-Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。超级用户可以为每个项目限定可用的主备规划模型，以及规划器和 Worker 可接收的任务资料等级。Telegram 为每位用户分别记住各项目的协作模式，发 `/mode auto` 可恢复自动选择。项目的每日调用、每日事件和磁盘限额默认不限。自动化客户端可用个人令牌通过 FastAPI 提交和查询任务。部署者也可在可信主机用本地 CLI 按控制器配置操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。超级用户可以为每个项目限定可用的主备规划模型，以及规划器和 Worker 可接收的任务资料等级。新协作任务默认按公开资料（`public`）处理。内部或受限任务可在 Web 显式选择等级，或在 Telegram 发送 `/task internal <说明>`、`/task restricted <说明>`。Telegram 为每位用户分别记住各项目的协作模式，发 `/mode auto` 可恢复自动选择。项目的每日调用、每日事件和磁盘限额默认不限。自动化客户端可用个人令牌通过 FastAPI 提交和查询任务。部署者也可在可信主机用本地 CLI 按控制器配置操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 部署者可在可信主机上为项目启用 Google Drive 交付。首次授权时，AIOS 在个人网盘根目录创建固定文件夹（默认名为「AIOS 交付」）。每个启用交付的项目都有以项目名命名的子目录。绑定后受理的协作任务成功完成时，工作流会把明确交付的 PDF、Word、表格等原文件上传到项目子目录，纯文字报告保存为 Markdown。用 `/status <任务ID>` 或控制台可查看上传状态和文件链接。[配置 Google Drive](doc/Local_Acceptance_and_Deployment.md#google-drive)
 
@@ -59,7 +59,7 @@ Personal AI OS turns a Linux host into a multi-agent workstation you can direct 
 
 ### Managing work from Telegram
 
-From your phone, for example, you can ask the team to read last month’s figures on a project website and summarize the three largest changes. Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
+From your phone, for example, send `/task internal Read last month’s figures on the project website and summarize the three largest changes.` Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
 
 On a project with registered source files, original tests, and a chat identity enabled for the repair workflow, send `/fix Correct the subtraction function for negative inputs` in an authorized private chat. The gateway checks the Telegram user and project and binds the message to one request. If Telegram delivers the same message again, the controller reuses the request. You receive an acknowledgment, can check progress, and can stop that run with `/stop <run_id>`. Once verified, the patch, original test results, and review are returned as an attachment to the originating chat. If a worker is unavailable or verification fails, the reply identifies the blocker.
 
@@ -76,9 +76,9 @@ Only superusers can create projects. In **Project settings → Project members**
 
 Each managed project’s Git repository covers only `workspace/`. Add ignore rules there for files specific to the project. MongoDB and sibling directories hold project settings and runtime data. [Project storage (Chinese)](doc/User_Manual.md#projects)
 
-Project members can install skills in **Team → Project skills** by uploading a `SKILL.md` or ZIP package, or by pasting a public GitHub repository or skill directory URL. On Telegram, use `/skills` and `/skill_install <GitHub URL>`, or send a file with the caption `/skill_install`. Workers on the same project share installed skills. The installer or a superuser can remove one with `/skill_remove <name>`. Global skills still load according to each worker’s role.
+Project members can install skills in **Team → Project skills** by uploading a `SKILL.md` or ZIP package, or by pasting a public GitHub repository or skill directory URL. On Telegram, use `/skills` and `/skill_install <GitHub URL>`, or send a file with the caption `/skill_install`. Workers on the same project share installed skills. The installer or a superuser can remove one with `/skill_remove <name>`. Allowlisted users can list global skills with `/skills`. The reply also lists project skills when a project is selected. Global skills load according to each worker’s role.
 
-The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Administrators can narrow the eligible planning profiles and the task data classes that planners and workers may receive for each project. Telegram remembers each user’s collaboration mode separately per project. Use `/mode auto` to return that project to automatic selection. Project limits on daily calls, daily events, and disk space default to unlimited. Automation clients submit and retrieve tasks through FastAPI using a personal bearer token. Operators use the local CLI with trusted host configuration. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
+The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Administrators can narrow the eligible planning profiles and the task data classes that planners and workers may receive for each project. New collaboration tasks default to the `public` data class. For internal or restricted material, select its class in the dashboard or send `/task internal <objective>` or `/task restricted <objective>` on Telegram. Telegram remembers each user’s collaboration mode separately per project. Use `/mode auto` to return that project to automatic selection. Project limits on daily calls, daily events, and disk space default to unlimited. Automation clients submit and retrieve tasks through FastAPI using a personal bearer token. Operators use the local CLI with trusted host configuration. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 A deployment operator can enable Google Drive delivery for a project from the trusted host. On first authorization, AIOS creates a fixed folder in My Drive named `AIOS 交付` by default. Each connected project gets its own subfolder named after the project. For collaborative tasks admitted after binding, a successful run uploads the requested PDFs, Word documents, spreadsheets, and other final files to that subfolder in their original formats. Text-only reports are saved as Markdown. Check the upload status and file links in the dashboard or with `/status <task_id>`. [Google Drive setup (Chinese)](doc/Local_Acceptance_and_Deployment.md#google-drive)
 

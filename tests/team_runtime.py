@@ -196,7 +196,7 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
                     "auth": "local",
                     "endpoint": endpoint,
                     "quota_group": self._testMethodName,
-                    "classes": ["internal"],
+                    "classes": ["public", "internal"],
                 }
             }
             if endpoint

@@ -153,14 +153,17 @@ class Collaboration:
         self.heartbeat: threading.Lock = threading.Lock()
 
     @action_window()
-    def intent(self, req: TeamRequest) -> None:
-        source = {
-            **self.scope,
-            "input": req.model_dump(mode="json"),
-            "binding": self.ctx.model_dump(mode="json"),
-        }
-        if self.db.team_requests.find_one(source, {"_id": 1}):
-            return
+    def intent(self, req: TeamRequest) -> TeamRequest:
+        source = {**self.scope, "binding": self.ctx.model_dump(mode="json")}
+        existing = self.db.team_requests.find_one(source, {"input": 1})
+        if existing:
+            saved = TeamRequest.from_record(existing["input"])
+            if "data_class" not in req.model_fields_set:
+                req = req.model_copy(update={"data_class": saved.data_class})
+            if req != saved:
+                raise ValueError("Request already binds different instructions")
+            return saved
+        source["input"] = req.model_dump(mode="json")
         self.budget.model_policy().check_data(req.data_class)
         self.budget.reserve(self.ctx.run_id + "/admission")
         try:
@@ -169,6 +172,7 @@ class Collaboration:
             )
         except DuplicateKeyError:
             raise ValueError("Request already binds different instructions") from None
+        return req
 
     def waiting(self, reason: str, *, limit: str | None = None) -> Document:
         details: Document = {"status": reason}
@@ -351,7 +355,8 @@ class Collaboration:
             "mode": mode,
         }
         if old:
-            if any(old[k] != v for k, v in immutable.items()):
+            if (TeamRequest.from_record(old["team_request"]) != req
+                    or old["queue_binding"] != binding or old["mode"] != mode):
                 raise ValueError("Request already has a different plan")
             return self.status()
         self.budget.model_policy().check_data(req.data_class)
@@ -360,7 +365,7 @@ class Collaboration:
             roles = self.assignments(req, mode, tools)
         except WorkerBlocked:
             if not self.db.team_requests.find_one(self.scope):
-                self.intent(req)
+                _ = self.intent(req)
             return self.waiting("waiting_worker")
         if "engineer" in roles:
             _ = self.ctx.regression_test()
@@ -543,7 +548,7 @@ class Collaboration:
                 document(final["hashes"]), report_stage + ".json"
             )
             checks = [review, qa]
-            if resources := TeamRequest.model_validate(row["team_request"]).resources:
+            if resources := TeamRequest.from_record(row["team_request"]).resources:
                 browser = self.proof("verify-browser-" + round_id)
                 server_names = {key.replace(":", "-") for key in resources}
                 if set(document(browser["gui_observations"])) != server_names:
@@ -973,7 +978,7 @@ class Collaboration:
         row = self.record()
         if row["policy_hash"] != self.policy.fingerprint():
             raise WorkerBlocked("Active run requires its admitted policy version")
-        req = TeamRequest.model_validate(row["team_request"])
+        req = TeamRequest.from_record(row["team_request"])
         mode = TypeAdapter(Mode).validate_python(row["mode"])
         self.budget.check_disk()
         rev = self.ws.initialize(self.ctx)

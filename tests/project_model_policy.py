@@ -52,7 +52,7 @@ class ProjectModelDispatchTests(CollaborationFixture):
                 team.manager.decide("second", "internal", {}, Proposal).mode, "single"
             )
             self.assertEqual((len(primary_calls), len(backup_calls)), (1, 1))
-            ProjectModels(profiles=None, data_classes=frozenset({"public"})).save(
+            ProjectModels(profiles=None, data_classes=frozenset({"public", "restricted"})).save(
                 self.db, key, policy
             )
             with self.assertRaises(ProjectDataDenied):
@@ -60,7 +60,7 @@ class ProjectModelDispatchTests(CollaborationFixture):
                     "probe", "internal", {}, Proposal, probe="backup"
                 )
             with self.assertRaises(WaitingMaster):
-                _ = team.manager.decide("outside-deployment", "public", {}, Proposal)
+                _ = team.manager.decide("outside-deployment", "restricted", {}, Proposal)
             ProjectModels(profiles=frozenset(), data_classes=None).save(
                 self.db, key, policy
             )
@@ -187,7 +187,7 @@ class ProjectModelControlTests(ManagementFixture):
             body = {
                 "project": "p",
                 "request": "member-request",
-                "task": {"objective": "Explain a term"},
+                "task": {"objective": "Explain a term", "data_class": "internal"},
             }
             rejected = http.post("/tasks", headers=headers["member"], json=body)
             self.assertEqual(rejected.status_code, 403)
@@ -197,7 +197,7 @@ class ProjectModelControlTests(ManagementFixture):
             self.assertIsNone(
                 self.db.team_requests.find_one({"request_id": "member-request"})
             )
-            body["task"] = {"objective": "Explain a term", "data_class": "public"}
+            body["task"] = {"objective": "Explain a term"}
             self.assertEqual(
                 http.post("/tasks", headers=headers["member"], json=body).status_code,
                 200,
@@ -276,7 +276,31 @@ class ProjectModelControlTests(ManagementFixture):
             row = self.db.team_requests.find_one({"request_id": "tg-9600-9601-6"}) or {}
             self.assertEqual(document(row["input"])["data_class"], "public")
             self.assertEqual(document(row["input"])["mode"], "single")
-            self.assertIn("internal", send(9601, 7, "Summarize our internal prices"))
+            self.assertIn("internal", send(9601, 7, "/task internal Summarize our internal prices"))
             self.assertIsNone(
                 self.db.team_requests.find_one({"request_id": "tg-9600-9601-7"})
             )
+            _ = send(9601, 8, "Summarize these two public prices")
+            row = self.db.team_requests.find_one({"request_id": "tg-9600-9601-8"}) or {}
+            self.assertEqual(document(row["input"])["data_class"], "public")
+            self.assertIn("restricted", send(9601, 9, "/task restricted Explain this term"))
+            # Simulate a plain message claimed before the default changed.
+            text = "Summarize the old request"
+            _ = self.db.bot_commands.insert_one({
+                "_id": "9600/9601/10", "hash": hashlib.sha256(text.encode()).hexdigest(),
+                "status": "STARTED", "project": other, "prefs": {},
+            })
+            self.assertIn("internal", send(9601, 10, text))
+
+    def test_retry_keeps_the_grade_of_a_stored_request(self):
+        ctl = self.control()
+        team = ctl.team("p", "old-default")
+        task = TeamRequest(objective="Summarize the old request")
+        _ = team.intent(task.model_copy(update={"data_class": "internal"}))
+        self.assertEqual(team.intent(task).data_class, "internal")
+        _ = self.db.team_requests.update_one(team.scope, {"$unset": {"input.data_class": ""}})
+        _ = ctl.planning_policy("p", ProjectModels(profiles=None, data_classes=frozenset({"public"})))
+        with self.assertRaises(ProjectDataDenied):
+            _ = ctl.task("p", team.ctx.run_id, "resume")
+        with self.assertRaisesRegex(ValueError, "different instructions"):
+            _ = team.intent(task.model_copy(update={"data_class": "public"}))

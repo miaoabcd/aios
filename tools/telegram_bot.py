@@ -23,7 +23,15 @@ from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
-from core.team_policy import DataClass, Management, Mode, Role, TeamRequest, digest
+from core.team_policy import (
+    DEFAULT_TASK_DATA_CLASS,
+    DataClass,
+    Management,
+    Mode,
+    Role,
+    TeamRequest,
+    digest,
+)
 from tools.local_tasks import Arguments, execute
 from tools.skill_sources import download, github_package
 from tools.telegram_ingress import TelegramRoutes, receive_update
@@ -63,18 +71,33 @@ def _project_list(ctl: Control, projects: list[str]) -> list[str] | str:
     return "暂无已分配项目，请联系超级用户。"
 
 
+def _skill_list(ctl: Control, project: str) -> str:
+    global_line = "全局技能：" + ("、".join(global_names()) or "暂无")
+    if project:
+        try:
+            installed = ctl.skill_library(project).installed()
+        except PermissionError:
+            pass  # Membership can change between selecting a project and reading it.
+        else:
+            names = "、".join(string_field(row, "name") for row in installed)
+            return global_line + "\n项目技能：" + (names or "暂无")
+    if ctl.projects():
+        return global_line + "\n当前未选择项目，可用 /use <项目> 查看该项目的技能。"
+    return global_line + ("\n当前没有可用项目。" if ctl.actor.admin else "\n当前没有已分配的项目。")
+
+
 def _command_help(ctl: Control, chat: int) -> str:
     lines = [
         "用 /projects 查看可用项目，用 /use <项目> 切换。普通用户可选择超级用户已分配的项目。",
         "选好项目后，直接发送任务描述即可，例如「整理上月报表并列出三项主要变化」。",
         "",
         "选择团队和工具",
-        "/skills 查看技能。/skill_install <GitHub 地址> 安装，或发送 SKILL.md、ZIP 附件并填写说明 /skill_install。/skill_remove <名称> 卸载。",
+        "/skills 查看全局技能，有当前项目时也列出项目技能。/skill_install <GitHub 地址> 安装，或发送 SKILL.md、ZIP 附件并填写说明 /skill_install。/skill_remove <名称> 卸载。",
         "/agents 查看 Worker 和角色，/agent <Worker> [角色] 指定执行者。",
         "/mode <模式> 选择 single、pipeline、parallel、debate、review_repair 或 study。偏好仅在当前项目生效，/mode auto 恢复按任务决定。",
         "/resource 查看浏览器和桌面资源，/resource <资源> 选择，/resource auto 恢复自动选择。",
         "",
-        "/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 internal。",
+        f"/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 {DEFAULT_TASK_DATA_CLASS}。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
         "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
@@ -318,6 +341,9 @@ class Gateway:
         project, prefs = self.chat_preferences(control, chat, projects)
         parts = text.strip().split(maxsplit=1)
         cmd, args = parts[0], parts[1].strip() if len(parts) > 1 else ""
+        if not cmd.startswith("/"):
+            # Pin the grade for retries of an interrupted plain-text message.
+            prefs["data_class"] = DEFAULT_TASK_DATA_CLASS
         address: Document = {
             "chat_id": chat,
             "reply_parameters": {"message_id": number},
@@ -343,6 +369,9 @@ class Gateway:
                 elif cmd == "/projects":
                     # A pending reply may contain a list from before a membership change.
                     reply = _command_reply(address, cmd, _project_list(control, projects))
+                elif cmd == "/skills":
+                    previous = string_field(row, "project")
+                    reply = _command_reply(address, cmd, _skill_list(control, previous if previous in projects else ""))
                 else:
                     try:
                         if cmd in (
@@ -434,6 +463,8 @@ class Gateway:
             )
         if cmd == "/projects":
             return _project_list(ctl, ctl.projects())
+        if cmd == "/skills":
+            return _skill_list(ctl, project)
         if cmd == "/new":
             return ctl.create(args)
         if cmd == "/members":
@@ -466,14 +497,6 @@ class Gateway:
             if ctl.actor.admin:
                 return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
             return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
-        if cmd == "/skills":
-            installed = ctl.skill_library(project).installed()
-            return (
-                "全局技能："
-                + "、".join(global_names())
-                + "\n项目技能："
-                + ("、".join(str(row["name"]) for row in installed) or "暂无")
-            )
         if cmd == "/skill_install":
             _ = ctl.skill_library(project)
             upload = document(update["message"]).get("document")
@@ -678,7 +701,10 @@ class Gateway:
         elif cmd.startswith("/"):
             return "未知命令。发送 /help 查看可用命令。"
         else:
-            task = {"objective": cmd + (" " + args if args else "")}
+            task = {
+                "objective": cmd + (" " + args if args else ""),
+                "data_class": prefs.get("data_class", "internal"),
+            }
         if isinstance(prefs.get("resource"), str):
             resource = string_field(prefs, "resource")
             task["resources"] = [resource]

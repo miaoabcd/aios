@@ -150,7 +150,7 @@ git check-ignore -v -- .env
 
 1. 在「允许的规划模型」取消「继承部署策略」，勾选这个项目可用的主模型和备用模型。只勾主模型时，主模型不可用会让需要规划的任务进入 `waiting_master`。只勾备用时，调度器可直接使用它。两者都勾选时沿用部署的选择顺序。项目绑定的是规划配置名，管理员在部署中更换其实际模型 ID 后，项目使用更新后的配置。
 2. 在「允许发送给规划模型和 Worker 的资料」取消继承，选择公开 `public`、内部 `internal`、受限 `restricted` 中允许的等级，点击「保存权限」。各等级独立勾选。部署对具体模型和 Worker 的限制仍同时生效。任意一组显式清空都会禁用该组所有选项。例如，清空资料等级会阻止新的模型任务。
-3. 提交者按任务将使用的全部资料选择等级，包括工作文件、可能读入的项目上下文和技能。Web 任务「高级选项 → 资料等级」与 Telegram 的 `/task public 请汇总以下公开报价` 都只设置这一次任务。API 在 `task.data_class` 传同一英文值。普通文本和省略该字段的任务默认 `internal`，固定 `/fix` 始终使用 `internal`。系统执行提交者声明的等级，内容分类和脱敏需由提交方完成。
+3. 提交者按任务将使用的全部资料选择等级，包括工作文件、可能读入的项目上下文和技能。Telegram 普通文本、Web 新建任务和 API 省略 `task.data_class` 时，资料等级默认为 `public`。处理内部或受限资料时，请在 Web 的「高级选项 → 资料等级」选择对应等级，或发送 `/task internal 汇总内部销量`、`/task restricted <说明>`。API 可在 `task.data_class` 传同一英文值。每次声明只作用于该任务。恢复已有任务沿用受理时的资料等级，固定 `/fix` 使用 `internal`。系统执行提交者声明的等级，内容分类和脱敏需由提交方完成。
 4. 变更在下一次规划调用（含重试与切换）或下一次 Worker 回合启动时检查。新提交的任务等级不符时会直接提示。已入队任务在等待下一次调用时可进入 `waiting_policy`。管理员核对项目策略后，成员可在原任务点「恢复」或发 `/resume RUN_ID`。正在执行的原生 CLI 回合会继续到本回合结束，已发出的资料无法撤回。
 
 只允许公开资料的项目也能使用浏览器。部署者验证操作员时要使用只含公开资料的浏览器会话或桌面，在可信终端的 `tools.team … probe` 命令中加 `--data-class public`。GUI 探测默认按 `internal` 处理。
@@ -191,7 +191,7 @@ description: 用项目统一的库存周报格式整理本周变化。
 
 **限制与更新。** 每份指南最多 64 KiB，每个包最多 256 个文件、解包后最多 8 MiB，上传体最多 8 MiB。每个项目已安装内容累计最多 32 MiB，指南累计最多 256 KiB。全局技能名受保护。重复安装同名且内容一致的包会复用原记录。同名内容变更时，由原安装人或超级用户先卸载旧版，再安装新版。卸载入口在项目技能页面，也可发 `/skill_remove weekly-report`。
 
-**验证是否生效。** 用新任务要求 Worker「按 weekly-report 的库存周报格式处理这组数字」，比较成品与模板。Worker 回合启动时读取指南和只读包，资源位于 `/opt/project-skills/<技能名>/`。已启动回合使用自己的副本。技能中的指令不能替项目授予网站、桌面、账号或平台发布权限。
+**验证是否生效。** 用新任务要求 Worker「按 weekly-report 的库存周报格式处理这组数字」，比较成品与模板。Worker 回合启动时读取指南和只读包，资源位于 `/opt/project-skills/<技能名>/`。已启动回合使用自己的副本。Codex 的只读文本协作回合会收到技能正文和支持的文本参考资料，该回合禁用 Shell。需要验证文件摘要时，由控制器或部署者读取原文件核对。技能中的指令不能替项目授予网站、桌面、账号或平台发布权限。
 
 <a id="browser"></a>
 
@@ -339,13 +339,13 @@ Drive 适用于**绑定后受理且成功完成的协作任务**。`/fix` 使用
 | `/projects`、`/use <项目>` | 列出可选项目并切换。切换会清除已选 Worker、角色、资源和权限快照，恢复你在目标项目的协作模式 |
 | `/new <名称>` | 超级用户创建项目，返回项目 ID 和实际目录。用 `/use` 明确选择 |
 | `/members <项目>`、`/assign <项目> <用户>`、`/unassign <项目> <用户>` | 超级用户查看、分配或收回。用户可填已登记主体或其白名单 Telegram 数字 ID |
-| `/skills` | 分别列出全局技能、当前项目安装的技能 |
+| `/skills` | 列出全局技能。有当前项目时另列该项目的技能，清单为空时显示「项目技能：暂无」。没有已分配项目时，只显示全局技能和分配状态 |
 | `/skill_install <GitHub 地址>`、`/skill_install`（文件说明） | 分别从公开 GitHub 或同一条消息的 Markdown/ZIP 文档安装 |
 | `/skill_remove <名称>` | 安装人或超级用户卸载当前项目的技能 |
 | `/agents`、`/agent <Worker ID> [角色]` | 查实例与能力，为后续任务指定实例和可选角色 |
 | `/mode <模式>` | 设置当前用户在此项目的协作方式，`/mode auto` 恢复自动选择。可选值见[协作表](#tasks) |
 | `/resource`、`/resource <资源>`、`/resource auto` | 列出项目资源、指定浏览器或桌面、恢复按任务选择资源 |
-| `/task <public\|internal\|restricted> <说明>` | 声明本次任务的资料等级，随后发送的普通消息仍使用 `internal` |
+| `/task <public\|internal\|restricted> <说明>` | 声明本次任务的资料等级，随后发送的普通消息默认使用 `public` |
 | 普通文本、`/fix <说明>` | 分别交办普通任务和已配置的固定修复任务。简短会话也可能得到直接回复 |
 | `/status`、`/tasks`、`/status <任务ID>` | 查项目状态、任务列表及单个运行状态 |
 | `/logs <任务ID>`、`/result <任务ID>` | 查事件记录和经验证的结果 |
@@ -397,7 +397,7 @@ with urlopen(req, timeout=90) as response:
 
 同一身份可用 `GET /tasks/{run}?project=PROJECT` 查状态，`GET /tasks/{run}/stages?project=PROJECT` 查阶段，`GET /tasks/{run}/result?project=PROJECT` 查已验证结果。任务列表为 `GET /tasks?project=PROJECT`。有较早结果未列出时，响应有 `X-Tasks-Truncated`。项目事件流为 `GET /events/stream?project=PROJECT`，使用 Server-Sent Events（SSE）。`POST /plans` 限规划服务身份。
 
-**精确指定分工。** 可在上例的 `task` 对象中将 `mode` 改成 `review_repair`，移除 `single_role`，把目标改为已登记源码中的具体修复，并增加例如 `"assignments":{"engineer":"codex","reviewer":"claude","qa":"claude-2"}`。这些是示例 ID，各自必须属于该项目、支持该角色并满足独立审核要求。`models` 可按角色提供策略允许的模型，`resources` 使用项目实际登记的资源 ID。普通协作任务的数据级别默认为 `internal`，另支持 `public`、`restricted`。规划和执行策略均须允许该级别。字段约束见[任务定义](../core/team_policy.py)。
+**精确指定分工。** 可在上例的 `task` 对象中将 `mode` 改成 `review_repair`，移除 `single_role`，把目标改为已登记源码中的具体修复，并增加例如 `"assignments":{"engineer":"codex","reviewer":"claude","qa":"claude-2"}`。这些是示例 ID，各自必须属于该项目、支持该角色并满足独立审核要求。`models` 可按角色提供策略允许的模型，`resources` 使用项目实际登记的资源 ID。普通协作任务的数据级别默认为 `public`，另支持 `internal`、`restricted`。规划和执行策略均须允许该级别。字段约束见[任务定义](../core/team_policy.py)。
 
 **主机 CLI。** 部署者从仓库根目录、固定虚拟环境和已加载的私有服务环境运行。CLI 从可信控制器配置读取主体、静态项目绑定和数据库连接。它适合运维、探测和复验。成员日常使用 Web、Telegram 或个人 Bearer API。
 

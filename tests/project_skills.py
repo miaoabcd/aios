@@ -189,10 +189,16 @@ class SkillControlTests(ManagementFixture):
 
             send(672, 1, {"text": "/skills"})
             self.assertIn("report-style", str(replies[-1]["text"]))
+            send(673, 1, {"text": "/skills"})
+            self.assertIn("browser-use", str(replies[-1]["text"]))
+            self.assertIn("当前没有已分配的项目", str(replies[-1]["text"]))
+            self.assertNotIn("report-style", str(replies[-1]["text"]))
             send(672, 2, {"text": "/skill_remove report-style"})
             self.assertNotIn(
                 "report-style", client.get(route, headers=headers(peer)).text
             )
+            send(672, 3, {"text": "/skills"})
+            self.assertIn("项目技能：暂无", str(replies[-1]["text"]))
             upload: Document = {
                 "document": {"file_id": "fixture", "file_name": "SKILL.md"},
                 "caption": "/skill_install",
@@ -228,6 +234,11 @@ class SkillControlTests(ManagementFixture):
                     200,
                 )
             _ = admin.assign("p", user.principal, False, access)
+            # Redeliver the pending response to the original /skills after revocation.
+            _ = self.db.bot_deliveries.delete_one({"_id": "9672/9672/672/1"})
+            send(672, 1, {"text": "/skills"})
+            self.assertIn("当前没有已分配的项目", str(replies[-1]["text"]))
+            self.assertNotIn("report-style", str(replies[-1]["text"]))
             self.assertEqual(client.get(route, headers=headers(user)).status_code, 403)
             self.assertEqual(
                 client.delete(

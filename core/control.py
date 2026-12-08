@@ -532,7 +532,7 @@ class Control:
             ]
             if len(matches) == 1:
                 task = task.model_copy(update={"resources": tuple(matches)})
-        team.intent(task)
+        task = team.intent(task)
         if not planned and self.policy.primary:
             from tools.hermes_team import plan_with_hermes
 
@@ -753,7 +753,7 @@ class Control:
                 return team.status()
             if command in ("run", "resume"):
                 return self.submit(
-                    project, request, TeamRequest.model_validate(pending["input"])
+                    project, request, TeamRequest.from_record(pending["input"])
                 )
             row = self.db.workflow_runs.find_one({**scope, "_id": run})
             if row is None:

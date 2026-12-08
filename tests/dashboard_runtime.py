@@ -370,6 +370,9 @@ class DashboardTests(CollaborationFixture):
                     )
                     # A single worker takes the chosen role even when no worker is named.
                     page.get_by_role("button", name="高级选项").click()
+                    grade = page.get_by_label("资料等级")
+                    expect(grade).to_have_value("public")
+                    _ = grade.select_option("internal")
                     _ = page.get_by_label("协作模式").select_option("single")
                     _ = page.get_by_label("指定角色").select_option("researcher")
                     expect(page.get_by_label("Worker ID")).to_have_value("")
@@ -378,6 +381,7 @@ class DashboardTests(CollaborationFixture):
                     detail = page.get_by_role("region", name="任务详情")
                     first = page.locator("button.row").first
                     expect(first).to_contain_text("summarize the admitted material")
+                    expect(grade).to_have_value("public")
                     expect(first).to_have_attribute("aria-current", "true")
                     page.get_by_role("button", name="立即运行", exact=True).click()
                     expect(first).to_contain_text("已完成", timeout=25000)
@@ -394,6 +398,7 @@ class DashboardTests(CollaborationFixture):
                         }
                     )
                     assert row
+                    self.assertEqual(document(row["team_request"])["data_class"], "internal")
                     self.assertEqual(
                         document(row["team_request"]).get("single_role"), "researcher"
                     )

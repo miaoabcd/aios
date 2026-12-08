@@ -151,22 +151,56 @@ Telegram 的 `/new <项目名>` 和 Web 的「创建项目」使用部署用户�
 
 ### 项目成员、项目技能和项目策略的上线检查
 
-本节对应仓库中的成员分配、项目技能、规划模型与资料权限，以及 Telegram 按项目保存协作模式的改动。线上复验须待部署窗口确认后记录。
+本节涵盖成员分配、项目技能、规划模型与资料权限，以及 Telegram 按项目保存协作模式的改动。
+
+2026-12-08 09:24 UTC，提交 `0c8d851` 在目标机上线。切换前执行队列为空，待规划任务数为零，桌面 77 空闲。API、Worker 和 Telegram 重启后均为 `active/running`，自动重启计数均为零。鉴权访问 `/health` 返回 HTTP 200 和 `ready`。线上成员、技能、模型策略三个查询接口在管理员身份下返回 200，匿名访问返回 401。已通过本机 Chromium 登录线上控制台，实际打开「项目成员」「项目技能」「模型与数据权限」。线上首页和引用的 JS、CSS 已逐字节比对发布构建。超级用户随后在 Telegram 私聊中发送 `/members telegram-acceptance`，确认普通成员显示为未分配。成员账号的私聊回执见[普通成员线上验收](#ordinary-member-acceptance)。
+
+Telegram 消息 732 将固定版本的 `brand-guidelines` 安装到当时选中的 `eth-btc-fix-12`。消息 734 已卸载，本机核对该项目回到原来的空技能列表。消息 736 通过 `/use telegram-acceptance` 切换项目，服务器保存的当前项目与回执一致。消息 738 在 `telegram-acceptance` 成功安装同一技能，来源固定为 `anthropics/skills@c82f95bc9d46711013adb11f692bcd915f559ce0` 的 `skills/brand-guidelines`。当时 `telegram-verifier` 和 `eth-btc-fix-12` 均未安装该技能。
 
 2026-12-08，7 项本地专项回归通过，随后全仓 156 项在 275.517 秒内全部通过。控制台生产构建和 Ruff 检查通过，BasedPyright 为 0 错误、0 告警。回环主备端点验证了项目禁止的备用模型不会收到请求。已受理的协作和固定修复任务在资料权限收紧后暂停，在恢复权限后以原任务 ID 完成。仅开放公开资料的项目使用 Chromium 读到了测试页校验码。测试还覆盖超级用户权限、两个项目的控制台设置，以及 Telegram 旧偏好迁移、用户隔离和单条任务资料等级。[项目策略](../tests/project_model_policy.py) · [固定修复](../tests/local_scheduler.py) · [控制台](../tests/dashboard_runtime.py)
+
+Telegram 消息 740 提交公开任务，运行 `local-99871636d9e50cb3f9e4833f5c11a9b38e61591bd744eb0ffa562d2aa3a14a71` 由 `codex-2` 以研究员角色完成，结果附件投递状态为 `SENT`。Worker 从项目技能指南提取的橙、蓝、绿三种色号分别为 `#d97757`、`#6a9bcc`、`#788c5d`，与已安装文件逐项一致。该只读文本回合禁用 Shell，Worker 明确报告未能独立计算文件摘要。控制器从已安装包中读取原始 `SKILL.md`，独立算得 SHA-256 为 `1120b3769e2985cefb3d25be981b1f914abeba57ae079b83c20c666c164fa9fe`。
+
+Telegram 消息 743 在 `telegram-acceptance` 设置 `study`，消息 745 切换到 `telegram-verifier`，该项目仍使用 `auto`。消息 747 切回后，`telegram-acceptance` 保留 `study`。消息 749 恢复原来的 `auto`，消息 751 卸载验收技能。随后核对了两个项目的模式与技能清单。管理员选择保留 Telegram 当前项目 `telegram-acceptance`。
+
+Web 超级用户在同日创建了独立项目 `web-policy-acceptance`，目录为 `~/work/agentWorks/web-policy-acceptance/`。本机 Chromium 使用线上控制台将其限制为 `public` 和 `codex-backup`。在当时的 `internal` 默认设置下，提交未声明资料等级的任务，API 返回 HTTP 403 和 `project_data_denied`。按请求 ID 核对，入站任务、工作流和规划调用记录数均为零。以 `public` 提交相同类型的公开样例，运行 `local-cdcaf8d80235f2fd7c67d1d095732aa086806348d483ba480e2ea3a3089f6da5` 成功完成。唯一的规划调用记录为 `codex-backup`，实际模型为 `gpt-6.2-sol`，研究员 `codex` 返回 `14 + 23 = 37（人）`。验收后该项目的两项设置均恢复为继承，`eth-btc` 和 `local` 的模型策略与操作前相同。新项目保留，普通成员分配数为零。
+
+以下步骤供需要重新验收成员权限或项目设置时使用。
 
 1. 在可信主机核对队列、活动 GUI 会话和应保留的静态项目名单，确认有一名普通成员可参与双入口验证。记录一个该成员应能访问的项目和一个未分配的项目。
 2. 核对固定环境，构建控制台（`npm --prefix dashboard run build`）。在约定窗口让 `aios-api`、`aios-worker`、`aios-telegram` 加载新代码，检查三个服务状态并用已登记令牌访问 `/health`。
 3. 超级用户在 Web 分配项目，普通成员在 Telegram 用 `/projects`、`/use` 验证，核对未分配项目无法选择或直接请求。测试收回后原会话也应失去访问权，再按原意恢复分配。
 4. 普通成员用[手册示例](User_Manual.md#skills)安装技能，同项目另一成员核对可见性，另一个项目核对隔离。从新 Worker 回合验证指南，在已知公开 GitHub 技能目录复验固定版本安装。复验后由安装人或超级用户清理测试技能。
-5. 在验收项目的「模型与数据权限」只允许公开资料。普通成员用公开样例分别提交普通文本和 `/task public <目标>`，核对前者被拒、后者可受理。用两个项目设置不同的 Telegram 协作模式，切回第一个确认恢复其设置。用另一身份核对偏好独立。将临时验收设置恢复到原值。
+5. 在验收项目的「模型与数据权限」只允许公开资料。普通成员用同一公开样例分别提交 `/task internal <目标>` 和普通文本，核对显式内部任务被拒、默认公开任务可受理。用两个项目设置不同的 Telegram 协作模式，切回第一个确认恢复其设置。用另一身份核对偏好独立。将临时验收设置恢复到原值。
 6. 记录时间、项目、运行 ID、线上反馈及测试结果。验证后把本节上线状态与下面清单一起更新。
+
+<a id="ordinary-member-acceptance"></a>
+
+### 普通成员线上验收（已完成）
+
+2026-12-08，一个测试账号登记为 Telegram 普通成员，API、Worker 和 Telegram 均已重新加载。成员发送 `/projects`（消息 754）。该成员确认收到空项目列表提示，Bot 回复 755 的投递状态为 `SENT`，当时该成员的项目分配数为零。随后 Web 超级用户分配了 `web-policy-acceptance`，管理接口返回 HTTP 200。再次读取成员名单及项目分配记录，确认这是该账号唯一获分配的项目。该成员再次发送 `/projects`（消息 756），回复 757 只列出 `web-policy-acceptance`，投递状态为 `SENT`，成员已确认看到该项目。该成员随后发送 `/use web-policy-acceptance`（消息 758），确认收到回复 759。投递状态为 `SENT`，服务端保存的当前项目为 `web-policy-acceptance`。消息 760 尝试用 `/use eth-btc` 切换到未分配项目。成员确认收到拒绝提示，回复 761 的投递状态为 `SENT`，服务端当前项目仍为 `web-policy-acceptance`。
+
+普通成员在 `web-policy-acceptance` 发送安装命令（消息 762），确认收到成功回复 763，投递状态为 `SENT`。安装前两个项目的技能列表均为空。安装后 Web 超级用户在验收项目中看到 `brand-guidelines`，安装者为该普通成员，来源为 `anthropics/skills` 的提交 `c82f95bc9d46711013adb11f692bcd915f559ce0`。对照项目 `eth-btc` 的项目技能列表仍为空，全局技能列表也没有该技能。
+
+测试前，普通成员在 `web-policy-acceptance` 和 Telegram 超级用户在 `telegram-acceptance` 的协作模式均为 `auto`。普通成员发送 `/mode study`（消息 764）并确认收到回复 765，投递状态为 `SENT`。服务端保存的普通成员项目偏好为 `study`，超级用户在其当前项目的模式仍为 `auto`。
+
+普通成员随后在同一私聊发送 `/mode auto`（消息 766），收到回复 767，投递状态为 `SENT`。服务端已清除该成员在验收项目的 `study` 偏好，当前选中的项目仍为 `web-policy-acceptance`。
+
+经部署者确认，Web 超级用户将 `web-policy-acceptance` 的资料等级从继承改为仅允许 `public`。管理接口返回 HTTP 200，回读结果为 `data_classes: ["public"]`、`profiles: null`。对照项目 `eth-btc` 的策略与调整前相同。在默认等级调整前，普通成员用普通文本询问 `brand-guidelines` 的三种强调色（消息 768），Bot 按当时的默认等级 `internal` 拒绝了该请求。成员确认收到提示，回复 769 的投递状态为 `SENT`。按该请求核对，任务受理、工作流和规划模型调用记录均为零。
+
+普通成员用 `/task public` 提交相同样例（消息 772）。受理记录的资料等级为 `public`，运行 `local-9a78ea04c670404ff2c52358b0624a3ea3e1026bad55cfa3f0ffb305c5fc1fa2` 已完成。按 `result.json` 附件内容重算投递记录标识，匹配到回复 774，状态为 `SENT`。研究员 `codex` 的答复位于附件的 `worker_results` 中。逐项比对本项目已安装包内的 `SKILL.md`，橙色 `#d97757`、蓝色 `#6a9bcc`、绿色 `#788c5d` 均一致。
+
+公开任务结束后，Web 超级用户已将验收项目的资料策略恢复为继承。回读确认 `data_classes` 和 `profiles` 均为 `null`。普通成员用消息 775 卸载了自己安装的 `brand-guidelines`，回复 776 的投递状态为 `SENT`，Web 管理端查到的项目技能列表为空。
+
+Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，管理接口返回 HTTP 200。该账号仍在 Telegram 白名单中，有效项目列表为空。以该成员身份读取原项目技能时，控制层拒绝访问。在 `/skills` 支持无项目查看全局技能之前，普通成员直接在原私聊中发送该命令（消息 777）。命令记录中仍保存着上次选中的项目名，但本次请求的有效项目为空。回复 778 提示先用 `/projects` 查看已分配项目，投递状态为 `SENT`，成员确认收到相同提示。收回权限后，原会话无法继续读取项目技能。
+
+2026-12-08 10:38 UTC，线上更新了 `/skills` 和普通任务的默认资料等级。未分配项目的账号可查看全局技能，已选项目的成员另可查看项目技能，项目清单为空时显示「项目技能：暂无」。Web、Telegram、API 和本地 CLI 的新协作任务默认使用 `public`。旧请求重试沿用原等级。全仓 157 项回归通过，另用本次构建和独立测试库通过 10 项专项测试，覆盖撤权后的重复消息、不同资料等级及 Chromium 表单提交与重置。Ruff 通过，BasedPyright 为 0 错误、0 告警。上线后 API、Worker、Telegram 均为 `active`，健康检查返回 `ready`。在 Chromium 打开线上任务表单，确认初始选项为「公开资料（public）」。未分配项目的普通成员在原私聊再次发送 `/skills`（消息 779），回复 780 列出全部 8 个全局技能，并提示当前没有已分配的项目。成员确认收到，投递状态为 `SENT`。
 
 <a id="remaining-work"></a>
 
 ### 剩余工作
 
-**下一项（新增，无原编号）** 为[项目成员、技能和项目策略上线复验](#membership-rollout)，需部署者确认短暂停顿窗口，并用普通成员和超级用户身份完成核对。
+当前单机版的必验项均已完成。第 10 项（外部账号登录与 MFA）和第 15 项（异机备份还原）列入未来升级，第 11 项（X 发布）为可选集成。
 
 以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级恢复演练与开机自启配置核验。第 14 项已完成隔离、清理、单任务容量及线上 Worker 的四核 CPU 限速验收。原第 11 项的 X 发布（OAuth 授权、真实发帖和回执对账）已改为可选集成，移出项目验收清单。
 

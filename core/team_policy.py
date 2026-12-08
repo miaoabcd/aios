@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from core.documents import document
 from core.identifiers import Name, Objective
 
 Mode = Literal["single", "pipeline", "parallel", "debate", "review_repair", "study"]
@@ -17,6 +18,7 @@ Role = Literal[
 ]
 Engine = Literal["codex", "claude", "gemini"]
 DataClass = Literal["public", "internal", "restricted"]
+DEFAULT_TASK_DATA_CLASS: DataClass = "public"
 Kind = Literal[
     "question",
     "small_change",
@@ -281,7 +283,7 @@ class TeamRequest(PolicyModel):
     single_role: Role | None = None
     account_reads: dict[Role, tuple[Name, ...]] = Field(default_factory=dict)
     mode: Mode | None = None
-    data_class: DataClass = "internal"
+    data_class: DataClass = DEFAULT_TASK_DATA_CLASS
     assignments: dict[Role, Name] = Field(default_factory=dict)
     models: dict[Role, Name] = Field(default_factory=dict)
     rounds: int = Field(default=2, ge=1, le=3)
@@ -292,6 +294,11 @@ class TeamRequest(PolicyModel):
         ],
         ...,
     ] = ()
+
+    @classmethod
+    def from_record(cls, value: object) -> "TeamRequest":
+        # Before the public default, a stored task without a grade meant internal.
+        return cls.model_validate({"data_class": "internal", **document(value)})
 
     def task_kind(self) -> Kind:
         if self.kind is not None:
