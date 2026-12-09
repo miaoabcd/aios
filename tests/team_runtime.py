@@ -22,7 +22,7 @@ from core.control import Control, Identity
 from core.documents import Document, document, load_document, string_field
 from core.model_manager import ModelManager, WaitingMaster
 from core.project_budget import ProjectLimitReached, ProjectLimits
-from core.project_workers import ProjectWorkers
+from core.project_workers import ProjectWorkers, WorkerOptions
 from core.team_policy import Management, Mode, Proposal, Role, TeamRequest
 from tests.gui import chrome_executable
 from tests.mongo_recovery import DB, AuthenticatedMongoTestCase
@@ -127,6 +127,10 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
             assert not pathlib.Path(CONTROLLER_HERMES_HOME).exists()
             assert not pathlib.Path(CONTROLLER_SENTINEL).exists()
             engine=pathlib.Path(sys.argv[0]).name
+            if engine=="codex" and "--model" in sys.argv and sys.argv[sys.argv.index("--model")+1] in ("pin-first","pin-second"):
+                args=sys.argv
+                level="high" if args[args.index("--model")+1]=="pin-first" else "low"
+                assert f'model_reasoning_effort="{level}"' in args
             task=sys.stdin.read()
             if task.startswith("Capability probe"):
                 probe=json.loads(task.removeprefix("Capability probe "))
@@ -377,18 +381,28 @@ class CollaborationTests(CollaborationFixture):
     def test_project_worker_model_is_pinned_across_dispatch(self):
         policy = self.policy()
         ctx = self.cfg.context("p", "pin-worker")
-        roster = ProjectWorkers(workers={"codex": "project-model"})
+        second_home = self.root / "second-codex"
+        second_home.mkdir()
+        policy = policy.model_copy(update={"agents": {
+            **policy.agents, "second-codex": policy.agents["codex"].model_copy(update={"home": second_home})
+        }})
+        roster = ProjectWorkers(workers={
+            "codex": WorkerOptions(model="pin-first", effort="high"),
+            "second-codex": WorkerOptions(model="pin-second", effort="low"),
+        })
         roster.save(self.db, "p", ctx.project, policy)
         team = Collaboration(self.db, ctx, policy)
         proof = team.registry.probe("codex", "researcher", self.root / "probe")
         self.assertEqual(proof["health"], "ready")
-        req = TeamRequest(objective="Summarize the evidence", mode="single", single_role="researcher")
+        self.assertEqual(team.registry.probe("second-codex", "researcher", self.root / "probe")["health"], "ready")
+        req = TeamRequest(objective="Summarize the evidence", mode="single", single_role="researcher", assignments={"researcher": "codex"})
         _ = team.submit(req, {})
         ProjectWorkers(workers={}).save(self.db, "p", ctx.project, policy)
         recovered = Collaboration(self.db, ctx, policy)
         self.assertEqual(recovered.registry.roster.workers, roster.workers)
         self.assertEqual(self.dispatch(recovered), "completed")
-        self.assertEqual(recovered.proof("researcher-1")["model"], "project-model")
+        evidence = recovered.proof("researcher-1")
+        self.assertEqual((evidence["model"], evidence["effort"]), ("pin-first", "high"))
         self.assertFalse(Collaboration(self.db, self.cfg.context("p", "next-task"), policy).registry.inventory("internal"))
 
     def test_cancel_request_is_reported_until_the_run_stops(self):

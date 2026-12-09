@@ -443,7 +443,7 @@ class SubmissionTests(AuthenticatedMongoTestCase):
         workers = {"codex": LocalWorker("codex", self.root, frozenset({"engineer"})),
                    "second": LocalWorker("codex", self.root, frozenset({"engineer"})),
                    "audit": LocalWorker("claude", self.root, frozenset({"reviewer"}))}
-        roster = {"second": "writer-model", "audit": "reader-model"}
+        roster = {"second": {"model": "writer-model", "effort": "high"}, "audit": "reader-model"}
         _ = self.db.project_workers.insert_one({"_id": key, "workers": roster})
         submission = LocalPlanSubmission(self.db, ctx, workers)
         receipt = submission.submit(**example_plan())

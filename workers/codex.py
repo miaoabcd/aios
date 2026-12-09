@@ -37,7 +37,7 @@ def run_codex(
     timeout: float = 1800,
     read_only: bool = False,
     session: NativeSession | None = None,
-    servers: Mapping[str, StdioTool] | None = None, model: str | None = None,
+    servers: Mapping[str, StdioTool] | None = None, model: str | None = None, effort: str | None = None,
 ) -> CodexCapture:
     """Run synchronously and save raw output in a private directory per attempt.
 
@@ -61,6 +61,7 @@ def run_codex(
             "--skip-git-repo-check",
             "--ignore-user-config",
             *(["--model", model] if model else []),
+            *(["-c", f'model_reasoning_effort="{effort}"'] if effort else []),
             *restrictions,
             *cli_tool_args("codex", bound),
             "--sandbox",
@@ -94,12 +95,12 @@ def run_codex(
 
 def run_codex_review(
     materials: str, log_root: Path, *, worker_home: Path, worker_path: str, timeout: float = 1800,
-    session: NativeSession | None = None, model: str | None = None,
+    session: NativeSession | None = None, model: str | None = None, effort: str | None = None,
 ) -> WorkerReply:
     """Review the evidence from stdin in a fresh directory with a read-only sandbox."""
     with turn_workspace(session) as directory:
         capture = run_codex(review_prompt(materials), Path(directory), log_root, worker_home=worker_home,
-                            worker_path=worker_path, timeout=timeout, read_only=True, session=session, model=model)
+                            worker_path=worker_path, timeout=timeout, read_only=True, session=session, model=model, effort=effort)
     turn = capture.parse_turn()
     output = CommandOutput(capture.returncode, capture.stdout_path, capture.stderr_path)
     return WorkerReply(output, "review_received" if turn.status == "completed" else turn.status,

@@ -353,7 +353,7 @@ class ApprovalPageTests(ManagementFixture):
                             "message_id": number,
                             "chat": {"id": 701, "type": "private"},
                             "from": {"id": 701, "is_bot": False},
-                            "text": command,
+                            "text": "/json " + command,
                         },
                     }
                 )
@@ -427,7 +427,7 @@ class ApprovalPageTests(ManagementFixture):
                         "message_id": 92,
                         "chat": {"id": 701, "type": "private"},
                         "from": {"id": 701, "is_bot": False},
-                        "text": "/approval " + ref,
+                        "text": "/json /approval " + ref,
                     },
                 }
             )

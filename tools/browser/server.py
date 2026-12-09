@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import AsyncExitStack, ExitStack
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,7 +41,7 @@ from core.tool_receipts import record
 from tools.linux_runtime import isolated_command, socket_directory
 from tools.orchestrator_mcp.server import serve
 
-from .inside import PROXY_URL, copy, origin_socket
+from .inside import PROXY_URL, PUBLIC_SOCKET, origin_socket, relay
 
 ALLOWED = frozenset(
     {
@@ -84,6 +85,7 @@ async def gateway(
     audit: Path | None = None,
     *,
     request_scope: str | None = None,
+    public_web: bool = False,
 ) -> None:
     started_epoch = epoch()
     registry = {
@@ -109,7 +111,7 @@ async def gateway(
             raise ValueError("Browser operation outside the allowed set")
         if name == "browser_navigate":
             url = arguments.get("url")
-            if not isinstance(url, str) or not allows_navigation(url, origins):
+            if not isinstance(url, str) or not await permitted_navigation(url, origins, public_web):
                 if isinstance(url, str):
                     record(audit, "browser_navigate_denied", url.encode())
                 if request_scope and audit is not None and isinstance(url, str):
@@ -139,7 +141,8 @@ async def gateway(
             or not re.fullmatch(r"[\w-]{1,90}\.(png|jpg|md)", filename)
         ):
             raise ValueError("Use a simple artifact filename")
-        result = await client.call_tool(name, dict(arguments))
+        timeout = timedelta(seconds=45) if public_web and name in {"browser_navigate", "browser_snapshot"} else None
+        result = await client.call_tool(name, dict(arguments), read_timeout_seconds=timeout)
         if not result.isError:
             record(audit, name, result.model_dump_json().encode())
         return result
@@ -154,7 +157,12 @@ async def public_addresses(
         asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), 8
     )
     values = [ipaddress.ip_address(str(row[4][0])) for row in addresses]
-    if any(not ip.is_global or ip.is_multicast for ip in values):
+    if any(
+        not ip.is_global or ip.is_multicast or ip.is_reserved or (
+            isinstance(ip, ipaddress.IPv6Address)
+            and (ip.is_site_local or ip.sixtofour is not None or ip.teredo is not None or ip.ipv4_mapped is not None)
+        ) for ip in values
+    ):
         return []
     return values
 
@@ -174,12 +182,32 @@ async def requestable_origin(url: str) -> str | None:
     return None
 
 
+async def permitted_navigation(url: str, origins: tuple[str, ...], public_web: bool) -> bool:
+    if allows_navigation(url, origins):
+        return True
+    origin = await requestable_origin(url) if public_web else None
+    return origin is not None
+
+
 async def upstream(
-    host: str, port: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    host: str, port: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, connect: bool = False
 ) -> None:
     """Resolve per connection and connect to the validated numeric address."""
     try:
         values = await public_addresses(host, port)
+        greeting = b""
+        if connect:
+            if not values:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            # This socket is for Chromium HTTPS requests. Wait for its TLS ClientHello
+            # before opening a connection to the resolved, public destination.
+            greeting = await asyncio.wait_for(reader.readexactly(6), 8)
+            if greeting[:2] != b"\x16\x03" or greeting[5] != 1:
+                return
         for address in dict.fromkeys(values):
             try:
                 peer, output = await asyncio.wait_for(
@@ -191,11 +219,32 @@ async def upstream(
         else:
             return
         try:
-            _ = await asyncio.gather(copy(reader, output), copy(peer, writer))
+            if greeting:
+                output.write(greeting)
+                await output.drain()
+            await relay(reader, writer, peer, output)
         finally:
             output.close()
-    except (OSError, ValueError, asyncio.TimeoutError):
+    except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
         pass
+    finally:
+        writer.close()
+
+
+async def public_tunnel(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Only Chromium's HTTPS CONNECT may cross this project-private socket."""
+    try:
+        header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 8)
+        method, target, version = header.split(b"\r\n", 1)[0].split()
+        if method != b"CONNECT" or version not in (b"HTTP/1.0", b"HTTP/1.1"):
+            raise ValueError("HTTPS required")
+        origin = https_origin("https://" + target.decode("ascii"))
+        parsed = urlsplit(origin)
+        if parsed.hostname is None:
+            raise ValueError("Missing hostname")
+        await upstream(parsed.hostname, parsed.port or 443, reader, writer, connect=True)
+    except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
     finally:
         writer.close()
 
@@ -207,7 +256,7 @@ def effective_sites(args: Arguments, permissions: Permissions) -> BrowserSites:
             local=args.site is not None, origins=(args.origin,) if args.origin else ()
         )
     return BrowserSites(
-        local=sites.local and args.site is not None, origins=sites.origins
+        local=sites.local and args.site is not None, origins=sites.origins, public_web=sites.public_web
     )
 
 
@@ -251,7 +300,7 @@ async def run(args: Arguments) -> None:
             if args.scheduler_run and args.permission_project and args.audit_file
             else None
         )
-        if not sites.allowed and not request_scope:
+        if not sites.allowed and not sites.public_web and not request_scope:
             raise ValueError("Browser access is disabled for this project")
         if args.persistent:
             _ = files.enter_context(locked(folder / "profile.lock", wait=False))
@@ -299,7 +348,7 @@ async def run(args: Arguments) -> None:
         if args.display is None:
             options += ["--headless"]
         if args.persistent:
-            scope = digest([args.permission_project, sorted(sites.allowed)])
+            scope = digest([args.permission_project, sorted(sites.allowed), "public"]) if sites.public_web else digest([args.permission_project, sorted(sites.allowed)])
             profile = folder / (
                 "profile-" + scope if args.permission_project else "profile"
             )
@@ -322,7 +371,16 @@ async def run(args: Arguments) -> None:
                     )
                 command += ["--ro-bind", str(site), "/site"]
             socket_dir = files.enter_context(socket_directory(session))
-            for index, origin in enumerate(sites.origins):
+            if sites.public_web:
+                routes.append("public")
+                config = Path(__file__).with_name("public-browser.json").resolve(strict=True)
+                command += ["--ro-bind", str(config), "/opt/public-browser.json"]
+                options += ["--config", "/opt/public-browser.json"]
+                sock = session / "public-browser.sock"
+                relay = await asyncio.start_unix_server(public_tunnel, path=socket_dir / sock.name, limit=16384)
+                _ = await services.enter_async_context(relay)
+                command += ["--ro-bind", str(sock), PUBLIC_SOCKET]
+            for index, origin in enumerate(() if sites.public_web else sites.origins):
                 url = urlsplit(origin)
                 assert url.hostname is not None
                 host, port = url.hostname, url.port or 443
@@ -333,7 +391,7 @@ async def run(args: Arguments) -> None:
                 )
                 _ = await services.enter_async_context(relay)
                 command += ["--ro-bind", str(sock), origin_socket(index)]
-            if sites.origins:
+            if sites.origins or sites.public_web:
                 options += [
                     "--proxy-server",
                     PROXY_URL,
@@ -350,21 +408,21 @@ async def run(args: Arguments) -> None:
                 "--",
                 "/opt/node",
                 "/opt/mcp/cli.js",
-                "--allowed-origins",
-                ";".join(sites.allowed),
+                *([] if sites.public_web else ["--allowed-origins", ";".join(sites.allowed)]),
                 *options,
             ]
             params = StdioServerParameters(command=command[0], args=command[1:])
             streams = await services.enter_async_context(stdio_client(params))
             client = await services.enter_async_context(ClientSession(*streams))
             _ = await client.initialize()
-            if request_scope:
+            if request_scope or sites.public_web:
                 await gateway(
                     client,
                     sites.allowed,
                     validate_owner,
                     args.audit_file,
                     request_scope=request_scope,
+                    public_web=sites.public_web,
                 )
             else:
                 await gateway(client, sites.allowed, validate_owner, args.audit_file)

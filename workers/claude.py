@@ -73,7 +73,7 @@ def run_claude(
     prompt: str, workspace: Path, log_root: Path, *, worker_home: Path,
     worker_path: str, timeout: float = 1800, read_only: bool = False, session: NativeSession | None = None,
     servers: Mapping[str, StdioTool] | None = None, model: str | None = None,
-    response_schema: dict[str, object] | None = None,
+    response_schema: dict[str, object] | None = None, effort: str | None = None,
 ) -> WorkerReply:
     """Edit existing task files or produce a tool-free reply in the supplied workspace."""
     tools = ["--tools", ""] if read_only else [
@@ -87,6 +87,7 @@ def run_claude(
             "claude",
             "-p",
             *(["--model", model] if model else []),
+            *(["--effort", effort] if effort else []),
             "--restricted" if servers else "--safe-mode",
             *tools,
             "--strict-mcp-config",
@@ -118,7 +119,7 @@ def run_claude_review(
     worker_home: Path,
     worker_path: str,
     timeout: float = 1800,
-    session: NativeSession | None = None, model: str | None = None,
+    session: NativeSession | None = None, model: str | None = None, effort: str | None = None,
 ) -> ClaudeReview:
     """Review supplied patch/test evidence on stdin in a pre-isolated Linux runtime.
 
@@ -128,4 +129,4 @@ def run_claude_review(
     """
     with turn_workspace(session) as directory:
         return run_claude(review_prompt(materials), Path(directory), log_root, worker_home=worker_home,
-                          worker_path=worker_path, timeout=timeout, read_only=True, session=session, model=model)
+                          worker_path=worker_path, timeout=timeout, read_only=True, session=session, model=model, effort=effort)

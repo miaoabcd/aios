@@ -210,7 +210,8 @@ def resume_site_requests(db: Database[Document], config: Config, project: str) -
                     view = project_permissions(
                         config.permission_root(project), namespace, defaults, None
                     )
-                    if origin not in view.permissions.browsers[key].origins:
+                    sites = view.permissions.browsers[key]
+                    if origin not in sites.origins and not sites.public_web:
                         continue
             except (ResourceBusy, EmergencyStop):
                 continue

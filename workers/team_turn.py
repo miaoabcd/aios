@@ -23,12 +23,13 @@ def run_turn(
     model: str | None = None,
     tools: Mapping[str, StdioTool] | None = None,
     *,
+    effort: str | None = None,
     response_schema: dict[str, object] | None = None,
 ) -> WorkerReply:
-    with native_runtime(agent, workspace, path, tools, timeout) as (wrap, bound):
+    with native_runtime(agent, workspace, path, tools, timeout, effort=effort) as (wrap, bound):
         token = command_wrapper.set(wrap)
         try:
-            return _turn(agent, prompt, workspace, logs, path, timeout, model, bound, response_schema)
+            return _turn(agent, prompt, workspace, logs, path, timeout, model, bound, response_schema, effort)
         finally:
             command_wrapper.reset(token)
 
@@ -43,6 +44,7 @@ def _turn(
     model: str | None = None,
     tools: Mapping[str, StdioTool] | None = None,
     response_schema: dict[str, object] | None = None,
+    effort: str | None = None,
 ) -> WorkerReply:
     if model and model not in agent.models:
         raise ValueError("Worker model is outside its allowlist")
@@ -56,6 +58,7 @@ def _turn(
             timeout=timeout,
             read_only=True,
             model=model,
+            effort=effort,
             servers=tools,
             response_schema=response_schema,
         )
@@ -69,6 +72,7 @@ def _turn(
             timeout=timeout,
             read_only=True,
             model=model,
+            effort=effort,
             servers=tools,
         )
         turn = capture.parse_turn()

@@ -30,7 +30,7 @@ from core.emergency import (
     stop_jobs,
     stopped,
 )
-from core.google_drive import LEGACY_DRIVE_401, UNFINISHED_DELIVERIES
+from core.google_drive import LEGACY_DRIVE_401, REJECTED_ARCHIVE, UNFINISHED_DELIVERIES
 from core.locks import locked
 from tools.backup_files import ModeObserver, inventory
 from workflows.plans import ProjectBinding
@@ -390,7 +390,7 @@ def quarantine_restored_work(db: Database[Document]) -> None:
         {"$set": {"done": True, "delivery_status": "RECONCILE_AFTER_RESTORE"}},
     )
     _ = db.bot_commands.update_many(
-        {"$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+        {"$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"]}},
                  {"send_after": {"$exists": True}}]},
         {"$set": {"status": "RESTORED"}, "$unset": {"send_after": ""}},
     )
@@ -408,7 +408,7 @@ def quarantine_restored_work(db: Database[Document]) -> None:
     # pristine admission-time placeholder has no remote write to reconcile.
     _ = db.workflow_runs.update_many(
         {"queue.state": {"$in": ["done", "needs_reconciliation", "closing"]},
-         "queue.outcome": {"$ne": "completed"},
+         "queue.outcome": {"$ne": "completed"}, "$nor": [REJECTED_ARCHIVE],
          "drive_delivery.state": {"$in": ["pending", "needs_reconciliation"]},
          "drive_delivery.ids": {"$exists": False}, "drive_delivery.files": {"$exists": False},
          "drive_delivery.attempts": {"$exists": False}},
@@ -733,15 +733,16 @@ def reconcile_drive(db: Database[Document], run_id: str, decision: str) -> None:
     update: Document = {"$set": fields}
     if decision == "retry":
         scope = {
-            "_id": run_id, "kind": "team", "queue.state": "done", "queue.outcome": "completed",
-            "$or": [awaiting_review, LEGACY_DRIVE_401],
+            "_id": run_id, "kind": "team", "queue.state": "done",
+            "$and": [{"$or": [{"queue.outcome": "completed"}, REJECTED_ARCHIVE]},
+                     {"$or": [awaiting_review, LEGACY_DRIVE_401]}],
         }
         update["$unset"] = {"drive_delivery.error": ""}
     if not db.workflow_runs.update_one(scope, update).matched_count:
         if decision == "retry" and db.workflow_runs.find_one(
             {"_id": run_id, "drive_delivery.state": "needs_reconciliation"}, {"_id": 1}
         ):
-            raise ValueError("Only a completed team task can retry Drive delivery; inspect the evidence or skip")
+            raise ValueError("Retry requires a completed team task or an opted-in final editorial rejection; inspect the evidence or skip")
         raise ValueError("No eligible Drive delivery for this decision")
 
 

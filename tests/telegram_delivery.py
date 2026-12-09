@@ -22,6 +22,7 @@ from tests.dispatch_runtime import message
 from tests.project_skills import GUIDE
 from tests.team_runtime import CollaborationFixture
 from tools.telegram_bot import Bot, BotRateLimited, Gateway
+from tools.telegram_text import raw_request
 from workflows.collaboration import Collaboration
 from workflows.verification import RecoveryError
 
@@ -61,8 +62,45 @@ class TelegramDeliveryTests(ManagementFixture):
             _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": 0}})
             gateway.refresh()
             gateway.refresh()
-            self.assertEqual([c.args[0] for c in send.call_args_list], ["editMessageText", "sendDocument"])
+            self.assertEqual([c.args[0] for c in send.call_args_list], ["editMessageText", "sendMessage"])
             self.assertIs((self.db.bot_jobs.find_one({"_id": req}) or {}).get("done"), True)
+
+    def test_project_question_is_local_and_defaults_to_text(self):
+        self.assertFalse(raw_request("为什么刚才返回 JSON？"))
+        self.assertFalse(raw_request("不要返回原始 JSON"))
+        gateway = self.gateway(843)
+        question = "请描述一下这个项目是干什么的，以及目前的详细设置是怎么样的"
+        with patch.object(gateway.bot, "call", return_value={"message_id": 11}) as send:
+            gateway.message(message(711, 1, "/use p"))
+            self.assertEqual(cast(Document, send.call_args.args[1])["text"], "已切换到项目 p。")
+            gateway.message(message(711, 2, "/purpose 本项目分析公共交通。"))
+            gateway.message(message(711, 3, question))
+            normal = string_field(cast(Document, send.call_args.args[1]), "text")
+            for value in ("本项目分析公共交通", "Worker", "worker", "定时任务", "Drive"):
+                self.assertIn(value, normal)
+            self.assertFalse(normal.startswith("{"))
+            gateway.message(message(711, 4, question + "，请返回原始 JSON"))
+            raw = load_document(string_field(cast(Document, send.call_args.args[1]), "text"))
+            self.assertEqual(raw["purpose"], "本项目分析公共交通。")
+            self.assertEqual(raw["project"], "p")
+            self.assertEqual(self.db.bot_jobs.count_documents({"bot_id": 843}), 0)
+            self.assertIsNone(self.db.team_requests.find_one({"request_id": "tg-843-711-3"}))
+            gateway.message(message(711, 5, "/deliver files 制作文件 report.csv"))
+            intake = self.db.team_requests.find_one({"request_id": "tg-843-711-5"})
+            assert intake is not None
+            self.assertEqual(document(intake["input"])["deliverable_kind"], "files")
+
+    def test_verified_text_result_and_continuation_in_chat(self):
+        gateway = self.gateway(844)
+        run = "local-" + "c" * 64
+        report = {"status": "completed", "worker_results": [{"text": "研究结论。" * 920 + "最终答案", "hashes": {"trace": "private-proof"}}]}
+        with patch("core.control.Control.task", return_value=report), patch.object(gateway.bot, "call", return_value={"message_id": 11}) as send:
+            gateway.message(message(711, 1, "/result " + run))
+            first = string_field(cast(Document, send.call_args.args[1]), "text")
+            self.assertIn("/result " + run + " 2", first)
+            self.assertNotIn("private-proof", first)
+            gateway.message(message(711, 2, "/result " + run + " 2"))
+            self.assertIn("最终答案", string_field(cast(Document, send.call_args.args[1]), "text"))
 
     def test_repeat_progress_reports_each_transition_once(self):
         gateway = self.gateway(812)
@@ -242,7 +280,7 @@ class TelegramDeliveryTests(ManagementFixture):
         source = "825/711/7"
         run = "local-" + "a" * 64
         report = {"review": "证" * (6 * 1024 * 1024), "status": "review_received"}
-        update = message(711, 7, "/result " + run)
+        update = message(711, 7, "/json /result " + run)
         with patch("core.control.Control.task", return_value=report) as read, patch.object(gateway.bot, "call", side_effect=BotRateLimited(15)):
             gateway.message(update)
             gateway.message(update)
@@ -313,7 +351,7 @@ class TelegramDeliveryTests(ManagementFixture):
         source = "832/711/1"
         report = {"status": "completed", "google_drive": {"state": "pending"}}
         with patch("core.control.Control.task", return_value=report), patch.object(gateway.bot, "call", side_effect=BotRateLimited(15)):
-            gateway.message(message(711, 1, "/result local-short"))
+            gateway.message(message(711, 1, "/json /result local-short"))
         row = self.db.bot_commands.find_one({"_id": source}) or {}
         self.assertNotIn("result_ref", row)
         _ = self.db.bot_commands.update_one({"_id": source}, {"$set": {"send_after": 0}})
@@ -438,7 +476,7 @@ class TelegramResultWorkflowTests(CollaborationFixture):
             self.assertEqual(self.dispatch(team), "completed")
             _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"report.summary": "研究记录" * 1000,
                                                                        "drive_delivery": {"state": "pending"}}})
-            command = "/result " + team.ctx.run_id
+            command = "/json /result " + team.ctx.run_id
             with patch.object(gateway.bot, "call", side_effect=BotRateLimited(60)) as limited:
                 for chat in (711, 712, 713):
                     gateway.message(message(chat, 1, command))

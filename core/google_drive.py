@@ -4,10 +4,13 @@ import mimetypes
 import os
 import re
 import tempfile
+import time
+from datetime import date, datetime
 from pathlib import Path
 from typing import final
 from urllib.parse import urlsplit
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import Field, SecretStr, TypeAdapter
@@ -36,6 +39,14 @@ WAITING_FOR_DRIVE = ("needs_authorization", "needs_permission")
 UNFINISHED_DELIVERIES = ("pending", "retry", *WAITING_FOR_DRIVE)
 # Earlier Workers marked a 401 from the files API as terminal.
 LEGACY_DRIVE_401 = {"drive_delivery.state": "blocked", "drive_delivery.error": "Google returned HTTP 401"}
+
+
+# A rejection can be archived only under the editorial product policy frozen at intake.
+REJECTED_ARCHIVE = {
+    "mode": "editorial",
+    "queue.outcome": "changes_required",
+    "drive_delivery.archive_rejected": True,
+}
 
 
 class DriveError(ValueError):
@@ -120,6 +131,28 @@ class DriveProject:
         )
         return FolderBinding.model_validate(row) if row else None
 
+    def pending_delivery(self, scope: Document) -> Document | None:
+        row = self.db.drive_projects.find_one({"_id": self.key}, {"connection": 1, "folder": 1, "date_timezone": 1})
+        if row is None:
+            return None
+        binding = FolderBinding(connection=string_field(row, "connection"), folder=string_field(row, "folder"))
+        delivery: Document = {"binding": binding.model_dump(), "state": "pending", "next": 0}
+        if "date_timezone" in row:
+            intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1}) or {}
+            if "schedule_day" in intake:
+                day = date.fromisoformat(string_field(intake, "schedule_day"))
+            else:
+                stamp = float(str(intake.get("received_at", time.time())))
+                day = datetime.fromtimestamp(stamp, ZoneInfo(string_field(row, "date_timezone"))).date()
+            delivery["day"] = day.isoformat()
+        return delivery
+
+    def day_folder(self, drive: "Drive", parent: str, day: str) -> str:
+        # deliver_next holds the project lock. Folder IDs survive an interrupted upload.
+        name = date.fromisoformat(day).isoformat()
+        key = "day:" + digest([self.key, parent, name])
+        return self._ensure_folder(drive, key, name, parent, verify_name=True)
+
     def lock(self):
         return locked(private_state_dir() / ("drive-" + self.key + ".lock"))
 
@@ -134,7 +167,7 @@ class DriveProject:
         )
 
     def connect_fixed(
-        self, drive: "Drive", grant: OAuthGrant, version: int, name: str
+        self, drive: "Drive", grant: OAuthGrant, version: int, name: str, *, date_timezone: str | None = None
     ) -> FolderBinding:
         # Enrollment is rare. Serialize it across projects that may use the same personal Drive.
         with locked(private_state_dir() / "drive-folder-setup.lock"):
@@ -162,7 +195,7 @@ class DriveProject:
                                     {"drive_delivery.state": {"$in": (*UNFINISHED_DELIVERIES, "needs_reconciliation")}},
                                     LEGACY_DRIVE_401,
                                 ]},
-                                {"$or": [{"queue.state": {"$ne": "done"}}, {"queue.outcome": "completed"}]},
+                                {"$or": [{"queue.state": {"$ne": "done"}}, {"queue.outcome": "completed"}, REJECTED_ARCHIVE]},
                             ],
                         },
                         {"_id": 1},
@@ -171,11 +204,11 @@ class DriveProject:
                         raise DriveError(
                             "Retry setup after pending deliveries to the original folder finish"
                         )
-                    return self.connect(child, grant, version)
-            return self.connect(child, grant, version)
+                    return self.connect(child, grant, version, date_timezone=date_timezone)
+            return self.connect(child, grant, version, date_timezone=date_timezone)
 
     def _ensure_folder(
-        self, drive: "Drive", key: str, name: str, parent: str | None = None
+        self, drive: "Drive", key: str, name: str, parent: str | None = None, *, verify_name: bool = False
     ) -> str:
         folders = self.db.drive_folders
         saved: Document | None = folders.find_one({"_id": key})
@@ -193,14 +226,17 @@ class DriveProject:
         folder = string_field(saved, "folder")
         if not saved["created"]:
             drive.create_folder(folder, string_field(saved, "name"), parent or "root")
-        _ = drive.folder_name(folder, parent)
+        remote_name = drive.folder_name(folder, parent)
+        if verify_name and remote_name != name:
+            raise DriveError("Restore the date folder's original name before delivering")
         if not saved["created"]:
             _ = folders.update_one(
                 {"_id": key, "folder": folder}, {"$set": {"created": True}}
             )
         return folder
 
-    def connect(self, folder: str, grant: OAuthGrant, version: int) -> FolderBinding:
+    def connect(self, folder: str, grant: OAuthGrant, version: int, *, date_timezone: str | None = None) -> FolderBinding:
+        layout = {"date_timezone": ZoneInfo(date_timezone).key} if date_timezone is not None else {}
         with self.lock():
             old = self.binding()
             # Reauthorizing the same folder also lets its interrupted deliveries resume.
@@ -209,6 +245,8 @@ class DriveProject:
                 vault.replace_secret(
                     SecretStr(grant.model_dump_json()), vault.for_handler()
                 )
+                if layout:
+                    _ = self.db.drive_projects.update_one({"_id": self.key}, {"$set": layout})
                 _ = self.db.workflow_runs.update_many(
                     {
                         "project_id": self.project,
@@ -227,8 +265,8 @@ class DriveProject:
             new = FolderBinding(connection=uuid4().hex, folder=drive_id(folder))
             vault = self.vault(new.connection)
             _ = vault.store(SecretStr(grant.model_dump_json()), version)
-            _ = self.db.drive_projects.replace_one(
-                {"_id": self.key}, new.model_dump(), upsert=True
+            _ = self.db.drive_projects.update_one(
+                {"_id": self.key}, {"$set": {**new.model_dump(), **layout}}, upsert=True
             )
             if old:
                 _ = self.vault(old.connection).revoke()

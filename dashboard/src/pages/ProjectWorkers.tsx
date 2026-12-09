@@ -3,7 +3,8 @@ import { message as describe, type Api } from "../lib/api";
 import { roleLabel } from "../lib/text";
 import { Button, Card, Loading } from "../ui";
 
-type Pool = Record<string, string | null>;
+type WorkerOptions = { model: string | null; effort: string | null };
+type Pool = Record<string, string | WorkerOptions | null>;
 type View = {
   workers: Pool | null;
   available: {
@@ -11,6 +12,7 @@ type View = {
     engine: string;
     roles: string[];
     models: string[];
+    efforts: string[];
   }[];
 };
 
@@ -82,16 +84,24 @@ export function ProjectWorkers({
                   checked={inherited}
                   onChange={(e) => setInherited(e.target.checked)}
                 />
-                使用部署默认 Worker 和模型
+                使用部署默认 Worker 配置
               </label>
               <p className="hint">
-                取消默认设置后，可选择本项目的 Worker。模型留空时使用 CLI
-                默认模型。
+                取消勾选后，可逐个启用 Worker，选择执行模型和推理强度。
               </p>
             </div>
             <div className="grid gap-3 lg:grid-cols-2">
               {view.available.map((w) => {
                 const selected = inherited || Object.hasOwn(pool, w.id);
+                const saved = inherited ? null : pool[w.id];
+                const options =
+                  typeof saved === "object" && saved
+                    ? saved
+                    : { model: saved ?? null, effort: null };
+                function update(changes: Partial<WorkerOptions>) {
+                  const next = { ...options, ...changes };
+                  setPool({ ...pool, [w.id]: next.effort ? next : next.model });
+                }
                 return (
                   <fieldset
                     key={w.id}
@@ -119,12 +129,12 @@ export function ProjectWorkers({
                       {w.models.length ? (
                         <select
                           disabled={!selected}
-                          value={inherited ? "" : (pool[w.id] ?? "")}
+                          value={options.model ?? ""}
                           onChange={(e) =>
-                            setPool({ ...pool, [w.id]: e.target.value || null })
+                            update({ model: e.target.value || null })
                           }
                         >
-                          <option value="">CLI 默认模型</option>
+                          <option value="">Worker 默认模型</option>
                           {w.models.map((m) => (
                             <option key={m}>{m}</option>
                           ))}
@@ -132,15 +142,30 @@ export function ProjectWorkers({
                       ) : (
                         <input
                           disabled={!selected}
-                          value={inherited ? "" : (pool[w.id] ?? "")}
-                          placeholder="CLI 默认模型"
+                          value={options.model ?? ""}
+                          placeholder="Worker 默认模型"
                           maxLength={128}
                           pattern="[a-zA-Z0-9_\-][a-zA-Z0-9_.\-]*"
                           onChange={(e) =>
-                            setPool({ ...pool, [w.id]: e.target.value || null })
+                            update({ model: e.target.value || null })
                           }
                         />
                       )}
+                    </label>
+                    <label className="field">
+                      推理强度（effort）
+                      <select
+                        disabled={!selected}
+                        value={options.effort ?? ""}
+                        onChange={(e) =>
+                          update({ effort: e.target.value || null })
+                        }
+                      >
+                        <option value="">Worker 默认强度</option>
+                        {w.efforts.map((level) => (
+                          <option key={level}>{level}</option>
+                        ))}
+                      </select>
                     </label>
                   </fieldset>
                 );

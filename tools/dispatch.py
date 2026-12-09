@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pymongo.database import Database
 
+from core.agent_registry import WorkerBlocked
 from core.control import Access, Control, Identity
 from core.controller_config import Config
 from core.documents import Document, document, string_field
@@ -137,7 +138,14 @@ def dispatch_plan(
             raise PermissionError("Planning binding changed")
         if attempts >= 3:
             raise TimeoutError("Planning attempts exhausted after interruption")
-        _ = ctl.submit(project, request, TeamRequest.from_record(row["input"]), dispatching=True)
+        task = TeamRequest.from_record(row["input"])
+        if "schedule_workspace" in planning or task.mode == "editorial":
+            ctl.refresh_browser_workers(project, request, task)
+        _ = ctl.submit(project, request, task, dispatching=True)
+    except WorkerBlocked:
+        fields.update(status="waiting_worker")
+        if attempts + 1 < 3:
+            fields.update({"planning.state": "queued", "planning.next": time.time() + 10 * (attempts + 1)})
     except ProjectDataDenied:
         fields.update(status="waiting_policy")
     except PermissionError:

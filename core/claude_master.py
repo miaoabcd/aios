@@ -1,12 +1,19 @@
 """Run the installed subscription CLI as a tool-free model for Hermes."""
 
 import asyncio
-import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 from core.documents import Document, document, is_document, load_document, string_field
-from core.native_login import login_path
-from core.planning_cli import CliFault, cli_process, planning_message, planning_prompt
+from core.planning_cli import (
+    PLANNING_EFFORT,
+    CliFault,
+    cli_process,
+    planning_login,
+    planning_message,
+    planning_prompt,
+)
 from core.team_policy import Profile
 
 # Native sign-in, token renewal and inference all stay in the official client.
@@ -18,25 +25,11 @@ HOSTS = (
 )
 
 
-def claude_login(_: Path) -> list[str]:
-    config = login_path("claude").parent
-    if (
-        not config.is_dir()
-        or config.resolve() != config
-        or config.stat().st_uid != os.getuid()
-    ):
-        raise CliFault("AUTH_REQUIRED")
-    return [
-        "--bind",
-        str(config),
-        "/home/desktop/.claude",
-        "--setenv",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-        "1",
-        "--setenv",
-        "NODE_USE_ENV_PROXY",
-        "1",
-    ]
+@contextmanager
+def claude_login(home: Path) -> Generator[list[str], None, None]:
+    with planning_login(home, "claude", renew=True) as mounts:
+        yield [*mounts, "--setenv", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1",
+               "--setenv", "NODE_USE_ENV_PROXY", "1"]
 
 
 async def run_cli(profile: Profile, prompt: str, instruction: str) -> Document:
@@ -44,6 +37,8 @@ async def run_cli(profile: Profile, prompt: str, instruction: str) -> Document:
         "-p",
         "--model",
         profile.model,
+        "--effort",
+        PLANNING_EFFORT,
         "--safe-mode",
         "--tools",
         "",

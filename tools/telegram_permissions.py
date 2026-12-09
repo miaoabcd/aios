@@ -47,7 +47,7 @@ def _change(view: PermissionView, args: str) -> PermissionEdit | str:
         if value == "local":
             if key not in view.local_sites:
                 return "这个浏览器没有登记本地站点。"
-            browsers[key] = BrowserSites(local=allow, origins=sites.origins)
+            browsers[key] = BrowserSites(local=allow, origins=sites.origins, public_web=sites.public_web)
         else:
             try:
                 origin = https_origin(value)
@@ -59,7 +59,7 @@ def _change(view: PermissionView, args: str) -> PermissionEdit | str:
             elif not allow and origin in origins:
                 origins.remove(origin)
             try:
-                browsers[key] = BrowserSites(local=sites.local, origins=tuple(origins))
+                browsers[key] = BrowserSites(local=sites.local, origins=tuple(origins), public_web=sites.public_web)
             except ValueError:
                 return "浏览器的网站数量已达到上限，可先移除一个来源。"
     else:
@@ -79,6 +79,8 @@ def _summary(project: str, view: PermissionView, *, edited: bool) -> str:
             ("允许" if sites.local else "关闭") if key in view.local_sites else "未登记"
         )
         lines.extend([f"{key}  本地站点  {local}", "允许的 HTTPS 网站"])
+        if sites.public_web:
+            lines.append("公网 HTTPS 自动放行")
         lines.extend(sites.origins or ("无",))
     if view.permissions.desktops or view.permissions.browsers:
         lines.extend(["", USAGE])

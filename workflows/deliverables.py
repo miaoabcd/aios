@@ -9,23 +9,22 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import Field, TypeAdapter
+from pydantic import AliasChoices, Field, TypeAdapter
 
 from core.attachments import attachment_bytes, file_sha256, open_attachment
 from core.documents import (
     Document,
     document,
-    is_string_list,
     load_document,
     string_field,
 )
-from core.team_policy import PolicyModel
+from core.team_policy import DeliverableKind, PolicyModel
 from workers.mcp import StdioTool
 from workflows.verification import RecoveryError
 
 
 class OutputFile(PolicyModel):
-    name: str = Field(min_length=1, max_length=180)
+    name: str = Field(validation_alias=AliasChoices("name", "filename"), min_length=1, max_length=180)
     source: str
     content: str = Field(default="", max_length=1024 * 1024)
 
@@ -33,9 +32,12 @@ class OutputFile(PolicyModel):
 class Delivery(PolicyModel):
     kind: Literal["files", "report", "none", "missing"]
     documents: list[OutputFile] = Field(default_factory=list, max_length=32)
+    report_markdown: str | None = Field(default=None, max_length=1024 * 1024)
 
 
 def producing_stage(mode: object, role: str, stage: str) -> bool:
+    if mode == "editorial":
+        return role == "operator" and stage.startswith("draft-")
     if mode == "study":
         return stage.startswith("report-")
     if mode == "single":
@@ -128,14 +130,17 @@ def freeze(
     return result
 
 
-def final_documents(root: Path, result: Document) -> dict[str, tuple[Path, str]]:
+def final_documents(root: Path, result: Document, requested: DeliverableKind) -> dict[str, tuple[Path, str]]:
     if result.get("status") != "completed":
         raise RecoveryError("Expected a successfully completed task")
     proofs = TypeAdapter(list[Document]).validate_python(result["worker_results"])
-    selected = next((p for p in reversed(proofs) if "delivery_kind" in p), None)
+    selected = next((proof for proof in reversed(proofs) if "delivery_kind" in proof
+                     and producing_stage(result.get("mode"), string_field(proof, "role"), string_field(proof, "task_id"))), None)
     if selected is None:
         raise RecoveryError("Missing final document declaration")
     stage = string_field(selected, "task_id")
+    if result.get("mode") == "editorial" and result.get("reviewed_draft") != stage:
+        raise RecoveryError("Selected editorial files lack a matching review")
     # Re-read the declaration covered by the same stage hash as its frozen files.
     hashes = document(selected["hashes"])
     filename = stage + ".json"
@@ -148,18 +153,14 @@ def final_documents(root: Path, result: Document) -> dict[str, tuple[Path, str]]
         raise RecoveryError("Final declaration differs from the worker answer")
     if delivery.kind == "missing":
         raise RecoveryError("Requested document was not produced")
-    if delivery.kind == "none":
+    if requested == "none":
         return {}
+    if delivery.kind != requested:
+        raise RecoveryError("Worker output does not match the requested project deliverable")
     if delivery.kind == "report":
-        summary = result.get("summary") or string_field(answer, "text")
-        if not isinstance(summary, str) or not summary.strip():
-            raise RecoveryError("Missing final report")
-        if result.get("mode") == "debate" and (
-            disagreements := result.get("disagreements")
-        ):
-            if not is_string_list(disagreements):
-                raise RecoveryError("Invalid debate conclusion")
-            summary += "\n\n" + "\n".join("- " + point for point in disagreements)
+        summary = delivery.report_markdown
+        if not summary or not summary.strip():
+            raise RecoveryError("Missing standalone project report")
         name = string_field(result, "run_id") + ".md"
         folder = root / "deliverables" / "final"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -176,4 +177,10 @@ def final_documents(root: Path, result: Document) -> dict[str, tuple[Path, str]]
         files[item.name] = (path, string_field(hashes, key))
     if not files:
         raise RecoveryError("Missing declared files")
+    if result.get("mode") == "editorial":
+        for name, item in document(result.get("editorial_artwork", {})).items():
+            asset = document(item)
+            if valid_name(name) in files:
+                raise RecoveryError("Editorial image name collides with a draft")
+            files[name] = (root / string_field(asset, "path"), string_field(asset, "sha256"))
     return files

@@ -30,13 +30,51 @@ from core.team_policy import TeamRequest, digest
 from core.vault_keys import VaultKeys
 from tests.team_runtime import CollaborationFixture
 from tests.workspace import WorkspaceTest
-from tools.google_drive import authorize
+from tools.google_drive import Arguments, authorize, connect_from
 from workers.mcp import StdioTool
-from workflows.deliverables import Delivery, OutputFile, freeze, output_folders
+from workflows.collaboration import DeliveryAnswer
+from workflows.deliverables import (
+    Delivery,
+    OutputFile,
+    final_documents,
+    freeze,
+    output_folders,
+)
 from workflows.drive_delivery import deliver_next
+from workflows.verification import RecoveryError
 
 
 class DocumentTests(WorkspaceTest):
+    def test_report_cannot_be_created_from_an_answer_or_run_summary(self):
+        raw = json.dumps({"text": "private chat response", "delivery": {"kind": "report", "documents": []}}).encode()
+        _ = (self.root / "report-1.json").write_bytes(raw)
+        result: Document = {"status": "completed", "mode": "study", "summary": "private runtime summary", "worker_results": [
+            {"delivery_kind": "report", "role": "architect", "task_id": "report-1",
+             "hashes": {"report-1.json": hashlib.sha256(raw).hexdigest()}}
+        ]}
+        with self.assertRaisesRegex(RecoveryError, "standalone project report"):
+            _ = final_documents(self.root, result, "report")
+        self.assertFalse((self.root / "deliverables").exists())
+
+    def test_native_markdown_filename_is_canonicalized(self):
+        file = {"filename": "draft.md", "source": "utf8", "content": "Sample"}
+        self.assertEqual(OutputFile.model_validate(file).model_dump(), {"name": "draft.md", "source": "utf8", "content": "Sample"})
+        with self.assertRaises(ValueError):
+            _ = OutputFile.model_validate({**file, "name": "other.md"})
+
+    def test_draft_echo_does_not_request_workspace_edits(self):
+        files = {"draft.md": "Checked draft"}
+        reply = DeliveryAnswer(text="finished", files=files, delivery=Delivery(
+            kind="files", documents=[OutputFile(name="draft.md", source="utf8", content="Checked draft")],
+        ))
+        self.assertEqual(reply.separate_documents("engineer").files, files)
+        normalized = reply.separate_documents("operator")
+        self.assertEqual(normalized.files, {})
+        self.assertEqual(normalized.delivery.documents[0].content, "Checked draft")
+        for replacements in ({"draft.md": "different"}, {"unrelated.py": "edit"}):
+            other = reply.model_copy(update={"files": replacements})
+            self.assertEqual(other.separate_documents("operator").files, replacements)
+
     def test_only_recognized_transient_drive_errors_retry(self):
         for code, reasons, retry in (
             (403, ["userRateLimitExceeded"], True),
@@ -254,6 +292,8 @@ class DriveWorkflowTests(CollaborationFixture):
 
         def network(req: httpx.Request) -> httpx.Response:
             url = str(req.url).split("?")[0]
+            if url == TOKEN:
+                return httpx.Response(200, json={"access_token": "fixture"})
             if url.endswith("/about"):
                 return httpx.Response(200, json={"user": {"permissionId": owner}})
             if url == API + "/generateIds":
@@ -329,7 +369,9 @@ class DriveWorkflowTests(CollaborationFixture):
                 {"_id": "original"}, {"$set": {"drive_delivery.state": "uploaded"}}
             )
             first = project.connect_fixed(drive, grant, 1, "重试")
-            other = second.connect_fixed(drive, grant, 1, "其他项目")
+            connect_from(project, second, client, Arguments(date_timezone="America/Los_Angeles"))
+            other = second.binding()
+            assert other is not None
             self.assertNotEqual(first.folder, other.folder)
             self.assertEqual(
                 (folders[first.folder]["name"], folders[first.folder]["parents"]),
@@ -353,6 +395,15 @@ class DriveWorkflowTests(CollaborationFixture):
                 _ = project.connect_fixed(drive, grant, 1, "重试")
             self.assertEqual(project.binding(), restored)
             self.assertEqual(len(allocated), 3)
+            self.assertNotIn("day", project.pending_delivery({"_id": "manual"}) or {})
+            _ = self.db.team_requests.insert_one({"_id": "manual", "received_at": 3600})
+            self.assertEqual((second.pending_delivery({"_id": "manual"}) or {})["day"], "1969-12-31")
+            _ = self.db.team_requests.insert_one({"_id": "late", "received_at": 3600, "schedule_day": "1969-12-29"})
+            day = string_field(second.pending_delivery({"_id": "late"}) or {}, "day")
+            self.assertEqual(day, "1969-12-29")
+            ident = second.day_folder(drive, other.folder, day)
+            self.assertEqual(ident, second.day_folder(drive, other.folder, day))
+            self.assertEqual((folders[ident]["parents"], folders[ident]["name"]), ([other.folder], day))
 
     def test_delivery_after_completion_and_lost_upload_receipt(self):
         store = self.root / "keys"
@@ -420,7 +471,7 @@ class DriveWorkflowTests(CollaborationFixture):
         team = self.setup_team(policy, "files")
         history = self.setup_team(policy, "prior")
         task = TeamRequest(
-            objective="交付 PDF 和 CSV", mode="single", single_role="researcher"
+            objective="交付 PDF 和 CSV", deliverable_kind="files", mode="single", single_role="researcher"
         )
         _ = history.submit(task, {})
         self.assertNotIn("drive_delivery", history.record())
@@ -444,7 +495,7 @@ class DriveWorkflowTests(CollaborationFixture):
                 "    answer=json.dumps(answer)",
                 "    if 'delivery' in material: answer['delivery']="
                 + repr(answer)
-                + " if 'PDF' in material['objective'] else {'kind':'report','documents':[]}\n    answer=json.dumps(answer)",
+                + " if 'PDF' in material['objective'] else {'kind':'report','documents':[],'report_markdown':'# Standalone project report'}\n    answer=json.dumps(answer)",
             )
             _ = exe.write_text(fixture)
         local_client = httpx.Client
@@ -473,6 +524,12 @@ class DriveWorkflowTests(CollaborationFixture):
             _ = self.db.project_assignments.update_one(
                 member, {"$set": {"assigned": True}}
             )
+            _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"drive_delivery.product_files": ["draft.md"]}})
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(document(team.status()["google_drive"])["state"], "blocked")
+            self.assertEqual((allocations, writes), ([], []))
+            _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"drive_delivery.product_files": ["最终报告.pdf", "数据.csv"],
+                                                                      "drive_delivery.state": "pending"}})
             for expected in ("retry", "needs_permission", "needs_authorization"):
                 self.assertTrue(deliver_next(self.db, self.cfg, "p"))
                 self.assertEqual(
@@ -508,13 +565,33 @@ class DriveWorkflowTests(CollaborationFixture):
             )
             report = self.setup_team(policy, "markdown")
             _ = report.submit(
-                TeamRequest(objective="请交付纯文字报告", mode="single"), {}
+                TeamRequest(objective="请交付纯文字报告", deliverable_kind="report", mode="single"), {}
             )
             self.assertEqual(self.dispatch(report), "completed")
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
             md = report.ws.root / "deliverables" / "final" / (report.ctx.run_id + ".md")
             self.assertEqual(md.read_bytes(), uploaded["id-2"])
-            self.assertIn("observed by", md.read_text())
+            self.assertEqual(md.read_text(), "# Standalone project report")
+            # A project with Drive enabled still keeps ordinary answers and previously queued
+            # pre-policy receipts local. No provider allocation or upload is made.
+            chat = self.setup_team(policy, "chat-question")
+            _ = chat.submit(TeamRequest(objective="返还原始 JSON。如何上传报告？", mode="single"), {})
+            self.assertNotIn("drive_delivery", chat.record())
+            self.assertEqual(self.dispatch(chat), "completed")
+            active_binding = project.binding()
+            assert active_binding is not None
+            pending = {"state": "pending", "next": 0, "binding": active_binding.model_dump()}
+            _ = self.db.workflow_runs.update_one(chat.scope, {"$set": {"drive_delivery": pending}})
+            previous_writes = writes.copy()
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(document(chat.status()["google_drive"])["state"], "no_documents")
+            self.assertEqual(writes, previous_writes)
+            # A file task cannot fall back to uploading the worker's chat text as Markdown.
+            _ = self.db.workflow_runs.update_one(report.scope, {"$set": {"drive_delivery": pending, "team_request.deliverable_kind": "files"}})
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(document(report.status()["google_drive"])["state"], "blocked")
+            self.assertEqual(writes, previous_writes)
+
             another = self.setup_team(policy, "destination-changed")
             _ = another.submit(task, {})
             self.assertEqual(self.dispatch(another), "completed")

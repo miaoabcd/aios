@@ -371,15 +371,18 @@ class RecoveryEdgeTests(ManagementFixture):
             ("failed", "changes_required", False),
             ("sent", "cancelled", True),
             ("eligible", "completed", False),
+            ("rejected-edition", "changes_required", False),
         ):
             _ = self.db.workflow_runs.insert_one(
                 {
                     "_id": name,
                     "kind": "team",
                     "queue": {"state": "done", "outcome": outcome},
+                    **({"mode": "editorial"} if name == "rejected-edition" else {}),
                     "drive_delivery": {
                         "state": "pending",
                         "next": 0,
+                        **({"archive_rejected": True} if name == "rejected-edition" else {}),
                         **({"ids": [{"id": "a"}]} if attempted else {}),
                     },
                 }
@@ -407,6 +410,8 @@ class RecoveryEdgeTests(ManagementFixture):
         )
         with self.assertRaisesRegex(ValueError, "completed team"):
             reconcile_drive(self.db, "sent", "retry")
+        reconcile_drive(self.db, "rejected-edition", "retry")
+        self.assertIsNotNone(self.db.workflow_runs.find_one({"_id": "rejected-edition", "drive_delivery.state": "pending"}))
         reconcile_drive(self.db, "sent", "skip")
         reconcile_drive(self.db, "eligible", "retry")
         self.assertIsNotNone(

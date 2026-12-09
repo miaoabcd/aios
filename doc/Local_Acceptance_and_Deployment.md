@@ -240,13 +240,13 @@ Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，
 
 2026-12-08 10:38 UTC，线上更新了 `/skills` 和普通任务的默认资料等级。未分配项目的账号可查看全局技能，已选项目的成员另可查看项目技能，项目清单为空时显示「项目技能：暂无」。Web、Telegram、API 和本地 CLI 的新协作任务默认使用 `public`。旧请求重试沿用原等级。全仓 157 项回归通过，另用本次构建和独立测试库通过 10 项专项测试，覆盖撤权后的重复消息、不同资料等级及 Chromium 表单提交与重置。Ruff 通过，BasedPyright 为 0 错误、0 告警。上线后 API、Worker、Telegram 均为 `active`，健康检查返回 `ready`。在 Chromium 打开线上任务表单，确认初始选项为「公开资料（public）」。未分配项目的普通成员在原私聊再次发送 `/skills`（消息 779），回复 780 列出全部 8 个全局技能，并提示当前没有已分配的项目。成员确认收到，投递状态为 `SENT`。
 
-### 部署与复验项目每日计划
+### 部署与复验项目定时计划
 
-沿用现有 MongoDB 和 Linux 时区数据库。启用新版时按[发布步骤](#dashboard-release)更新前端，使 API、Telegram、调度服务 `aios-orchestrator` 和 `aios-worker` 加载同一版本。调度和 Worker 启动时建立索引。部署定时器仍负责健康检查和备份；业务计划由常驻调度服务直接查询数据库。
+沿用现有 MongoDB 和 Linux 时区数据库。启用新版时按[发布步骤](#dashboard-release)更新前端，使 API、Telegram、调度服务 `aios-orchestrator` 和 `aios-worker` 加载同一版本。调度和 Worker 启动时建立索引。部署定时器仍负责健康检查和备份；业务计划由常驻调度服务直接查询数据库。安装按星期运行的长文计划时，选定一个有该项目权限的计划创建者，以其身份在项目工作区预设最多三个空主题位。已分配该项目的普通成员和可管理该项目的超级用户随后可在 Telegram 私聊中共同选题。计划继续按创建者的身份触发。项目权限、Worker 和按日期交付的 Drive 绑定在任务运行时分别生效。[选题设置与 API 字段](User_Manual.md#daily-schedules)
 
 2026-12-09 的隔离实测使用独立认证 MongoDB、真实调度与 Worker 服务入口，以及本地测试 Worker。通过普通成员的 API 把公开任务定在 00:11 UTC。到点只登记了一次运行，00:11:03 UTC 已通过普通成果接口取回带 Worker 证据的已完成结果。
 
-可用已分配项目的普通成员建一份几分钟后到期的公开资料计划，核对下次时间、上次记录中的运行 ID 与该主体的任务列表；结束后暂停或删除测试计划。恢复备份时所有原先启用的计划会暂停，激活恢复并重开服务后，由创建者逐项恢复。[用户操作](User_Manual.md#daily-schedules) · [自动化验收](../tests/project_schedules.py)
+可用已分配项目的普通成员建一份几分钟后到期的公开资料计划，核对下次时间、上次记录中的运行 ID 与该主体的任务列表；结束后暂停或删除测试计划。恢复备份时所有原先启用的计划会暂停，激活恢复并重开服务后，由创建者逐项恢复，项目超管也可恢复共享计划。[用户操作](User_Manual.md#daily-schedules) · [自动化验收](../tests/project_schedules.py)
 
 时区数据库更新后，如果某份到期计划引用的时区已从主机移除，调度器将该计划标为 `invalid_schedule` 并继续处理其他计划。由创建者在控制台修改时区、保存、恢复计划，再核对下次时间。遇到项目锁时，调度器继续向后扫描，下一轮重新尝试仍到期的计划。
 
@@ -258,11 +258,17 @@ Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，
 
 原 16 项排期中保留为单机版必验的项目均已完成。第 10 项（外部账号登录与 MFA）和第 15 项（异机备份还原）列入未来升级，第 11 项（X 发布）为可选集成。
 
+2026-12-09，项目配置管理和成品目录已上线。244 项全仓测试通过，另从私聊入口复核了项目说明、生产任务回执及共享计划权限。真实主控模型的一次只读演练正确提出单字段时间调整。上线后通过鉴权 API 回读三类成品，核对四份线上计划的所有者、分工、下次时间及启停状态。API、调度、Worker 和 Telegram 四个服务均在运行。每日短帖计划已启用，三个长文位均为 `awaiting_topic`。[项目回归](../tests/project_schedules.py) · [交付回归](../tests/drive_delivery.py)
+
+2026-12-09，`x-materials` 已启用独立审核。线上四份计划保留原来的时间和启停状态，每日短帖由 `claude` 撰稿、`codex` 浏览器复核。三个长文位在复核通过后还由 `claude-2` 制作封面及可选的数据图。隔离验收中，真实审核员指出两项超出来源的推断，原作者修改，复审通过后生成 1600 × 640 PNG 封面。另用虚构数据验证了设计 Worker 的柱状图和图中来源信息。248 项全仓测试通过，线上鉴权 API 已回读成品配置，API、Worker、调度和 Telegram 四项服务运行正常。[审核与交付回归](../tests/editorial_runtime.py)
+
+**业务项目 `x-materials` 第 3 步。** 项目成员可在 Telegram 用 `/topic 1` 填写第一个长文主题。该位启用后，核对首次长文、来源说明及封面是否交付到项目的日期目录；若审核员确认有适合绘图的数据，一并核对数据图与来源。其余两个主题位可继续留空。[选题和交付操作](User_Manual.md#daily-schedules)
+
 2026-12-09 的后续审查在隔离环境跑通当时的 226 项回归，并复现了调度遇到失效时区、最早的 16 份计划全部遇锁、Drive 认证与权限错误分类这三个问题。对应修复和回归用例已纳入每日计划与 Drive 工作流。上线时按上述发布步骤让控制台和相关服务加载同一版本。[调度回归](../tests/project_schedules.py) · [Drive 交付回归](../tests/drive_delivery.py)
 
 以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级恢复演练与开机自启配置核验。第 14 项已完成隔离、清理、单任务容量及线上 Worker 的四核 CPU 限速验收。原第 11 项的 X 发布（OAuth 授权、真实发帖和回执对账）已改为可选集成，移出项目验收清单。
 
-单机版的浏览器验收覆盖智能体按任务需要申请并访问公开 HTTPS 网站。项目须已有浏览器资源和通过该资源验证的操作员。首次导航至新的来源时，任务进入 `waiting_site` 并释放执行名额。任务发起人和管理员可在 Telegram 用 `/approval <引用>` 查看，再用 `/approve <引用>` 或 `/reject <引用>` 决定，也可在 Web 控制台「审批」操作。批准后原任务自动继续，此项目浏览器可复用该授权。管理员可在「项目权限」或用 `/permissions deny <浏览器资源> <HTTPS 来源>` 撤销。第 16 项的本地回归结果见[验收证据](#验收证据)。
+单机版的浏览器验收覆盖智能体按任务需要申请并访问公开 HTTPS 网站。项目须已有浏览器资源和通过该资源验证的操作员。在默认白名单模式下，首次导航至新的来源时，任务进入 `waiting_site` 并释放执行名额。任务发起人和管理员可在 Telegram 用 `/approval <引用>` 查看，再用 `/approve <引用>` 或 `/reject <引用>` 决定，也可在 Web 控制台「审批」操作。批准后原任务自动继续，此项目浏览器可复用该授权。管理员可在「项目权限」或用 `/permissions deny <浏览器资源> <HTTPS 来源>` 撤销。第 16 项的本地回归结果见[验收证据](#验收证据)。
 
 2026-12-07，在独立的临时项目中为浏览器授权 `https://example.org` 和 `https://doc.rust-lang.org`。使用 Worker 的 Browser Use MCP 入口驱动已安装的 Chromium，在同一会话中导航到两个不同站点并读取页面快照，分别核对了标题 `Example Domain` 和 Cargo 测试文档中的 `--frozen`。两个页面均无需登录，回执为 `artifacts/deployment/acceptance/browser-use/20261207T223540Z/allowlist.json`。
 
@@ -318,6 +324,8 @@ systemd-analyze --user verify "$PWD"/artifacts/deployment/units/aios*
 
 **第 14 项线上配额验收，2026-12-07。** 在 `/etc/systemd/system/user@1000.service.d/60-aios-cpu-delegation.conf` 的 `[Service]` 中设置 `Delegate=cpu memory pids`。宿主机重载配置，在部署账号的 slice 内运行短时 CPU 限额探针，随后重新执行用户 systemd 管理器。五个常驻服务的 PID 均与操作前一致。Worker 的 `cpu.max` 为 `400000 100000`。每 100 毫秒内，该服务及全部子进程合计最多使用 400 毫秒 CPU 时间，相当于 4 个逻辑 CPU，占这台主机总逻辑 CPU 时间的约 16.7%。
 
+2026-12-09，公开新闻页的嵌入内容在独立服务触及 512 个进程和线程的上限，浏览器快照失败。同页在上限 1024 时成功，采样峰值 877。已将本机共享 Worker 服务的 `TasksMax` 更新为 1024，并从内核回读确认；`CPUQuota=400%` 和 `MemoryMax=8G` 继续生效。
+
 一次性测试在实际 Worker 服务的 cgroup 内启动了 8 个计算进程。4.006 秒内合计使用 15.930 CPU 秒，平均 3.977 个逻辑 CPU，`nr_throttled` 从 0 增至 40。测试入口已清理，API 返回 `ready`，队列中原有 12 个任务均为 `done`，执行名额占用为 0。API、调度和 Telegram 单元原已分别配置 `CPUQuota=400%`，三者各自的内核配额也同步生效。MongoDB 单元的 `cpu.max` 为 `max 100000`。验收回执位于 `artifacts/deployment/acceptance/capacity-14/20261207T222650Z-online-quota/receipt.json`。
 
 ### 部署前准备
@@ -361,6 +369,8 @@ Web 管理员已登记项目 `eth-btc`，绑定 `~/work/eth-btc`。两个 Codex 
 4. **Browser Use**。用尚未授权的公开 HTTPS 网站验证申请、审批和内容读取，再用第二个任务访问同一来源，确认可复用授权。
 
 ### Hermes 主模型
+
+Hermes 启动 Claude 规划进程时传入 `--effort medium`，创建 Codex 规划线程时传入 `model_reasoning_effort = "medium"`。两个设置也适用于验证模型和故障切换后的规划调用。规划进程在私有临时 HOME 中运行，只使用原生登录材料。原生客户端需要续期时，在临时目录中更新登录文件；控制器仅在宿主凭据仍为先前版本时写回新凭据。终端独立启动 CLI 时继续使用用户自己的配置。项目级执行模型和推理强度在控制台「项目设置 → 项目 Worker」逐实例设置。
 
 本机部署首选 Claude CLI 的 `claude-opus-5-5`。主模型不可用时，Hermes 可使用 Codex CLI 的 `gpt-6.2-sol` 继续规划。两者均获授权处理 `public` 和 `internal` 资料，额度组分别为 `claude-max` 和 `codex-subscription`，初始每日调用次数均不限。两个原生客户端各自管理登录，并在独立文件系统视图中处理规划请求。Hermes 向控制器提交工具调用，控制器验证工具名和参数后调度 Worker。
 
@@ -412,7 +422,7 @@ Hermes 的主模型负责理解任务、提出计划和分工。控制器根据�
 
 项目 `local` 的 `desktop:77` 绑定使用 `"applications": ["editor", "writer"]`。Worker 获得限时授权后，可用 Writer 打开和保存桌面目录中的 Word 文档。管理员登录 Web 控制台，选择项目并打开「项目权限」，即可勾选 Worker 能操作的应用，或按浏览器资源编辑允许访问的 HTTPS 来源。每行填写一个来源，如 `https://example.org`，非默认端口须写明。只有已登记本地站点的资源会显示本地站点开关。清空来源并关闭本地站点后，已绑定该浏览器的 Worker 仍可针对任务所需的公开 HTTPS 来源提交首访申请；浏览器须取得授权后才能打开页面。网站依赖的子域、登录页和内容服务需要分别授权。
 
-点击「保存权限」后，新启动的 Worker 和桌面接管浏览器读取同一份设置。项目有正在使用的 GUI 会话时，先结束会话再保存。若另一位管理员已修改设置，点击「重新加载」后再编辑。静态项目在控制器配置的 `project_tools` 中登记资源。Web 创建的项目从其所属主体的 `control_projects` 记录读取 `project_tools`，浏览器和桌面使用相同的绑定格式。新项目的权限保存在项目目录内的 `settings/permissions/`，旧项目按原配置从 `resource_root/permissions/` 读取。不同主体创建的同名项目分别保存设置。启用持久 Profile 的 Worker 在首次升级或更改允许站点集合后会使用独立 Profile，可能需要重新登录。
+点击「保存权限」后，新启动的 Worker 和桌面接管浏览器读取同一份设置。项目有正在使用的 GUI 会话时，先结束会话再保存。若另一位管理员已修改设置，点击「重新加载」后再编辑。浏览器可在「项目权限」按资源开放公网 HTTPS 网站。公开资料定时任务可在非持久浏览器绑定中配置 `"schedule_probe": {"origin": "https://example.org", "title": "Example Domain"}`，使用该资源已获准访问且标题可验证的页面。指定操作员在能力到期后随计划复验。静态项目在控制器配置的 `project_tools` 中登记资源。Web 创建的项目从其所属主体的 `control_projects` 记录读取 `project_tools`，浏览器和桌面使用相同的绑定格式。新项目的权限保存在项目目录内的 `settings/permissions/`，旧项目按原配置从 `resource_root/permissions/` 读取。不同主体创建的同名项目分别保存设置。启用持久 Profile 的 Worker 在首次升级或更改允许站点集合后会使用独立 Profile，可能需要重新登录。
 
 新部署的备份清单用 `gui_permissions` 收录该目录。升级已有部署时，将此字段添加到 `secrets/local/backup-files.json`，值为权限目录的绝对路径。恢复时将该目录放回配置的资源根目录。
 
@@ -444,7 +454,9 @@ systemctl --user start aios-desktop.service
 
 ### 将项目的最终文档交付到个人 Google Drive
 
-连接按项目名和实际工作目录绑定，适用于绑定后受理的协作任务。Worker 在最终交付中标明文件。控制器从本次任务的桌面、浏览器输出或结构化响应取得原件，核对执行记录中的 SHA-256，再将原件上传到 `AIOS 交付/<项目名>/`。首次连接时，AIOS 在该 Google 账号的「我的云端硬盘」中创建总目录「AIOS 交付」。如需自定义总目录名称，可在首次 `connect` 命令后加 `--folder-name "交付成果"`。每个项目首次启用交付时创建自己的子目录，后续按目录 ID 复用，在 Drive 中改名也能继续交付。纯文字报告以 UTF-8 保存为 `<运行ID>.md`，本地副本在该次运行的 `deliverables/final/` 下。代码修复专用的 `/fix` 流程仍通过原入口交付补丁与测试回执。
+同一 Google 账号已有有效授权时，可在可信部署终端使用 `connect --from-project 已绑定项目` 复用固定总目录。可选参数 `--date-timezone UTC` 为目标项目启用日期目录。授权由各项目的凭证库独立保存，在 Google 端撤销共用的授权会影响使用它的项目。[两种绑定方式和日期规则](User_Manual.md#delivery)
+
+连接按项目名和实际工作目录绑定，适用于绑定后受理的协作任务。没有成品目录的项目在任务或计划中明确选择 `files` 或 `report`。已登记成品目录的项目按制作请求或计划的 `product` 绑定冻结文件要求，上传前核对整批文件名。Worker 在最终交付中标明文件。成品可在 `editorial.archive_rejected` 启用受理后的最终退稿归档；退稿与来源说明均带失败标记和最终审核原因，复用本项目日期目录与上传重试。已有计划启用成品目录时，请同时登记成品并为需要交付的计划绑定对应的成品名。控制器从本次任务的桌面、浏览器输出或结构化响应取得原件，核对执行记录中的 SHA-256，再将原件上传到 `AIOS 交付/<项目名>/`，启用日期归档时再进入对应的 `YYYY-MM-DD/` 子目录。首次连接时，AIOS 在该 Google 账号的「我的云端硬盘」中创建总目录「AIOS 交付」。如需自定义总目录名称，可在首次 `connect` 命令后加 `--folder-name "交付成果"`。每个项目首次启用交付时创建自己的子目录，后续按目录 ID 复用，在 Drive 中改名也能继续交付。纯文字报告以 UTF-8 保存为 `<运行ID>.md`，本地副本在该次运行的 `deliverables/final/` 下。代码修复专用的 `/fix` 流程仍通过原入口交付补丁与测试回执。
 
 1. 在自己的 Google Cloud 项目中启用 Google Drive API，配置 OAuth 同意屏幕，申请 `https://www.googleapis.com/auth/drive.file`。选 **Desktop app** 创建 OAuth 客户端。若应用处于 Testing，先把自己的 Google 账号加入测试用户。将下载的客户端 JSON 放到部署主机的 `secrets/local/drive-desktop.json`，并设置 `chmod 600 secrets/local/drive-desktop.json`。Google 对外部 Testing 应用的此类刷新令牌通常设置七天有效期；长期运行时应按 Google 的要求配置发布状态。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [刷新令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
 2. 如果浏览器和 AIOS 在不同机器上，在浏览器所在机器打开 SSH 转发，将 `USER@HOST` 替换为部署用户和 SSH 主机。保持连接，直到部署终端显示目录链接。
@@ -462,7 +474,7 @@ systemctl --user start aios-desktop.service
    .venv/bin/python -m tools.google_drive --project PROJECT_ID connect --client-file secrets/local/drive-desktop.json
    ```
 
-4. 在同一项目中提交“请写一份三句话的天气观测方法报告，交付纯文字报告”。在 Telegram 用 `/status <任务ID>` 或在控制台查看 `google_drive`。状态为 `uploaded` 后，打开返回的链接核对 Markdown。再提交“交付一份名为观测记录.csv 的表格，含日期和观测值两列及一行示例数据”。下载文件可与本次运行 `deliverables/<阶段>/` 的本地原件比对 SHA-256。配置了虚拟桌面的项目还可用 Writer 生成 Word 文档进行同样的核对。
+4. 在没有预设成品目录的验收项目中发送 `/deliver report 写一份三句话的天气观测方法报告`。在 Telegram 用 `/status <任务ID>` 或在控制台查看 `google_drive`。状态为 `uploaded` 后，打开返回的链接核对 Markdown。再发送 `/deliver files 制作观测记录.csv，含日期和观测值两列及一行示例数据`。下载文件可与本次运行 `deliverables/<阶段>/` 的本地原件比对 SHA-256。配置了虚拟桌面的项目还可用 Writer 生成 Word 文档进行同样的核对。
 
 网络故障时，`retry` 表示后台将重试同一组 Drive 文件 ID。任务执行记录保持原状。没有文档交付时为 `no_documents`，材料无法核验时为 `blocked`，需要重新授权时为 `needs_authorization`。重新执行连接命令，用原 Google 账号授权即可恢复等待授权的上传。查看绑定和断开连接可用以下命令。断开会停用该项目的交付，保留网盘中的目录和文件。用同一账号重新连接时会复用原目录，并从新受理的任务开始交付。
 

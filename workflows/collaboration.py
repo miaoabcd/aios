@@ -8,19 +8,20 @@ import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, get_args
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.graph import END, START, StateGraph
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, model_validator
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 from typing_extensions import TypedDict
 
 from core.agent_registry import Registry, WorkerBlocked
-from core.attachments import file_sha256
+from core.attachments import attachment_bytes, file_sha256
 from core.browser_access import WaitingSite, requested_site
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import (
@@ -36,6 +37,8 @@ from core.identifiers import Objective
 from core.locks import locked
 from core.model_manager import ModelManager
 from core.project_budget import ProjectBudget
+from core.project_overview import project_overview
+from core.project_products import ProductConflict, ProjectProducts, scheduled_filename
 from core.project_skills import ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
@@ -52,6 +55,15 @@ from core.tool_receipts import audited, observations
 from workers.mcp import StdioTool
 from workers.team_turn import run_turn
 from workflows.deliverables import Delivery, freeze, output_folders, producing_stage
+from workflows.editorial import (
+    ArtDirection,
+    Series,
+    article,
+    draft_texts,
+    render_artwork,
+    source_note,
+    verify_series,
+)
 from workflows.pipeline import frozen_cargo_inputs, read_regular_file, run_regression
 from workflows.plans import RequestContext
 from workflows.scheduling import Lease, QueueSpec
@@ -75,6 +87,15 @@ class Answer(PolicyModel):
 class DeliveryAnswer(Answer):
     delivery: Delivery
 
+    def separate_documents(self, role: Role) -> "DeliveryAnswer":
+        if role == "engineer" or not self.files or self.delivery.kind != "files":
+            return self
+        originals = {item.name: item.content for item in self.delivery.documents if item.source == "utf8"}
+        # Some CLIs echo finished text documents in both maps. Only the explicit delivery is applied.
+        if all(originals.get(name) == body for name, body in self.files.items()):
+            return self.model_copy(update={"files": {}})
+        return self
+
 
 class Arbitration(PolicyModel):
     summary: str = Field(min_length=1, max_length=6000)
@@ -90,12 +111,34 @@ class StudyDesign(Answer):
     branches: tuple[StudyBranch, ...] = Field(min_length=2, max_length=2)
 
 
-def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False) -> Answer:
+class EditorialReview(Answer):
+    @model_validator(mode="after")
+    def decision(self):
+        if self.verdict == "information":
+            raise ValueError("Fact check requires pass or revise")
+        return self
+
+    charts: list[Series] = Field(default_factory=list, max_length=3)
+
+
+class CoverDesign(Answer):
+    art: ArtDirection
+
+
+def answer_schema(stage: str, delivery: bool) -> type[Answer]:
+    if stage.startswith("fact-check-"):
+        return EditorialReview
+    if stage.startswith("artwork-"):
+        return CoverDesign
+    return StudyDesign if stage == "design" else DeliveryAnswer if delivery else Answer
+
+
+def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False, stage: str = "") -> Answer:
     text = raw.strip()
     opening, _, body = text.partition("\n")
     if opening.rstrip() in {"```json", "```"} and body.endswith("\n```"):
         text = body.removesuffix("\n```")
-    schema = StudyDesign if design else DeliveryAnswer if delivery else Answer
+    schema = answer_schema("design" if design else stage, delivery)
     return schema.model_validate_json(text)
 
 
@@ -154,9 +197,10 @@ class Collaboration:
 
     @action_window()
     def intent(self, req: TeamRequest, *, existing_only: bool = False,
-               schedule_workspace: str | None = None) -> TeamRequest:
+               schedule_workspace: str | None = None, schedule_day: str | None = None,
+               schedule_product: str | None = None) -> TeamRequest:
         source = {**self.scope, "binding": self.ctx.model_dump(mode="json")}
-        existing = self.db.team_requests.find_one(source, {"input": 1})
+        existing = self.db.team_requests.find_one(source, {"input": 1, "commission": 1})
         saved_input = existing["input"] if existing else None
         if existing_only and existing is None:
             # Some earlier team runs persisted only the admitted request.
@@ -170,15 +214,44 @@ class Collaboration:
             saved = TeamRequest.from_record(saved_input)
             if "data_class" not in req.model_fields_set:
                 req = req.model_copy(update={"data_class": saved.data_class})
-            if req != saved:
+            if req != saved and (not existing or not is_document(existing.get("commission"))
+                                 or ("deliverable_kind" in req.model_fields_set and req.deliverable_kind == "none")
+                                 or req != TeamRequest.from_record(existing["commission"])):
                 raise ValueError("Request already binds different instructions")
             return saved
-        source["input"] = req.model_dump(mode="json")
         self.budget.model_policy().check_data(req.data_class)
-        self.budget.reserve(self.ctx.run_id + "/admission")
         received = time.time()
         initial: Document = {"status": "received", "admitted": False, "received_at": received}
+        if req.deliverable_kind != "none" or schedule_product or (schedule_workspace is None and "deliverable_kind" not in req.model_fields_set):
+            catalog = ProjectProducts.load(self.db, ProjectWorkers.key(self.ctx.project_id, self.ctx.project))
+            product = None
+            if schedule_workspace is None and (product := catalog.match(req)):
+                initial["commission"] = req.model_dump(mode="json")
+                initial["project_product"] = product.names[0]
+                initial["product_files"] = list(product.files)
+                req = product.commission(req)
+            elif schedule_product is not None:
+                product = next((p for p in catalog.products if schedule_product in p.names), None)
+                if product is None or req.deliverable_kind != "files":
+                    raise ProductConflict("计划须引用本项目已登记的成品，并选择文件交付。")
+                initial["project_product"] = product.names[0]
+                routed = product.workflow(req)
+                if routed != req:
+                    initial["commission"] = req.model_dump(mode="json")
+                    req = routed
+                if product.schedule_files:
+                    initial["scheduled_filenames"] = list(product.schedule_files)
+                else:
+                    initial["product_files"] = list(product.files)
+            elif catalog.products and req.deliverable_kind != "none":
+                raise ProductConflict("这个项目只接收已登记的交付品。用 /project 查看，再交办对应的成品。")
+            if product and product.editorial and product.editorial.archive_rejected:
+                initial["archive_rejected"] = True
+        self.budget.reserve(self.ctx.run_id + "/admission")
+        source["input"] = req.model_dump(mode="json")
         if schedule_workspace is not None:
+            if schedule_day is not None:
+                initial["schedule_day"] = schedule_day
             initial["planning"] = {"state": "queued", "attempts": 0, "next": received,
                                    "schedule_workspace": schedule_workspace}
         try:
@@ -203,9 +276,8 @@ class Collaboration:
             **details,
         }
 
-    def assignments(
-        self, req: TeamRequest, mode: Mode, tools: Mapping[str, StdioTool]
-    ) -> dict[str, str]:
+    @staticmethod
+    def workflow_roles(req: TeamRequest, mode: Mode) -> list[Role]:
         primary: Role = (
             "operator"
             if req.task_kind() in ("browser", "desktop")
@@ -227,6 +299,13 @@ class Collaboration:
                     "Operator and scoped GUI resources must be assigned together"
                 )
             roles = [primary]
+        elif mode == "editorial":
+            roles = ["operator", "researcher"]
+            if "architect" in req.assignments:
+                roles.append("architect")
+            if (req.deliverable_kind != "files" or set(req.assignments) != set(roles)
+                    or len(set(req.assignments.values())) != len(roles)):
+                raise ValueError("Editorial requires file delivery and independent named workers")
         elif mode in ("parallel", "debate"):
             roles = ["researcher", "reviewer"]
         elif mode == "review_repair":
@@ -251,6 +330,12 @@ class Collaboration:
             roles
         ):
             raise ValueError("Override outside the selected workflow")
+        return roles
+
+    def assignments(
+        self, req: TeamRequest, mode: Mode, tools: Mapping[str, StdioTool]
+    ) -> dict[str, str]:
+        roles = self.workflow_roles(req, mode)
         slots: list[tuple[str, Role]] = [(r, r) for r in roles]
         if mode == "study":
             slots.insert(roles.index("reviewer"), ("branch_2", req.study_role()))
@@ -269,11 +354,11 @@ class Collaboration:
                 )
                 and min(self.registry.available(self.policy.agents[name])) > 0
                 and (
-                    role != "operator"
-                    or all(
+                    not (role == "operator" or (mode == "editorial" and role == "researcher"))
+                    or (self.registry.eligible(name, "operator", req.data_class, req.models.get(role)) and all(
                         self.registry.resource_verified(name, key, tools[key])
                         for key in req.resources
-                    )
+                    ))
                 )
             ]
 
@@ -336,6 +421,8 @@ class Collaboration:
         )
         if req.rounds > self.policy.max_rounds:
             raise ValueError("Requested rounds exceed policy")
+        if mode == "editorial" and (req.kind != "browser" or len(req.resources) != 1 or not req.resources[0].startswith("browser:")):
+            raise ValueError("Editorial requires one registered browser")
         if mode == "study":
             if (
                 req.kind == "desktop"
@@ -358,7 +445,7 @@ class Collaboration:
             and req.task_kind() in ("browser", "desktop")
             and (
                 not req.resources
-                or mode not in ("single", "pipeline")
+                or mode not in ("single", "pipeline", "editorial")
                 or any(not r.startswith(req.task_kind() + ":") for r in req.resources)
             )
         ):
@@ -385,17 +472,22 @@ class Collaboration:
             return self.waiting("waiting_worker")
         if "engineer" in roles:
             _ = self.ctx.regression_test()
-        drive = DriveProject(self.db, self.ctx.project_id, self.ctx.project).binding()
+        drive = None if req.deliverable_kind == "none" else DriveProject(self.db, self.ctx.project_id, self.ctx.project).pending_delivery(self.scope)
+        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1}) or {}
+        if drive is not None:
+            drive.update(intake)
         row = {
-            **({"drive_delivery": {"binding": drive.model_dump(), "state": "pending", "next": 0}} if drive else {}),
+            **({"drive_delivery": drive} if drive else {}),
+            **({"editorial_files": intake} if mode == "editorial" else {}),
             **self.scope,
             **immutable,
             "policy_hash": self.policy.fingerprint(),
             "policy_version": self.policy.version,
             "policy_snapshot": self.policy.model_dump(mode="json"),
             "team_roles": roles,
-            "project_workers": self.registry.roster.workers,
+            "project_workers": self.registry.roster.model_dump(mode="json")["workers"],
             "memory": self.store.memory(),
+            "project_context": project_overview(self.db, self.ctx, self.policy, model_grade=req.data_class),
             "queue_spec": QueueSpec(resources=req.resources).model_dump(mode="json"),
             "queue": {"state": "queued", "created": time.time()},
         }
@@ -457,14 +549,14 @@ class Collaboration:
             "assignments": row["team_roles"],
         }
         if is_document(delivery := row.get("drive_delivery")):
-            status["google_drive"] = {k: delivery[k] for k in ("state", "files", "error") if k in delivery}
+            status["google_drive"] = {k: delivery[k] for k in ("state", "files", "error", "day") if k in delivery}
         if status["status"] == "waiting_site":
             status["site"] = queue["site"]
         if status["status"] == "dependency_failed":
             status["failed_dependency"] = queue["failed_dependency"]
         if status["status"] == "waiting_budget":
             status["limit"] = queue.get("limit")
-        if row["mode"] == "study":
+        if row["mode"] in ("study", "editorial"):
             status["stages"] = [
                 {"stage": stage["stage"], "state": stage["state"]}
                 for stage in self.db.executions.find(
@@ -479,8 +571,14 @@ class Collaboration:
                     "text": proof["text"],
                     "test": proof["controller_test"],
                 }
+        rejected_archive = (
+            row["mode"] == "editorial" and status["status"] == "changes_required"
+            and is_document(delivery) and delivery.get("archive_rejected") is True
+        )
+        if rejected_archive and is_document(drive_status := status.get("google_drive")):
+            drive_status["review_status"] = "rejected"
         if (is_document(drive_status := status.get("google_drive")) and drive_status["state"] == "pending"
-                and queue["state"] == "done" and status["status"] != "completed"):
+                and queue["state"] == "done" and status["status"] != "completed" and not rejected_archive):
             drive_status["state"] = "not_delivered"
         return status
 
@@ -523,7 +621,7 @@ class Collaboration:
             filename = stage + ".json"
             if filename not in hashes:
                 raise RecoveryError("Missing study response")
-            schema = StudyDesign if stage == "design" else DeliveryAnswer if "delivery_kind" in evidence else Answer
+            schema = answer_schema(stage, "delivery_kind" in evidence)
             answer = schema.model_validate_json((self.ws.root / filename).read_bytes())
             if evidence["text"] != answer.text or evidence["verdict"] != answer.verdict:
                 raise RecoveryError("Study verdict differs from the verified response")
@@ -599,7 +697,77 @@ class Collaboration:
                     for path, body in self.ws.snapshot(revision, self.ctx).items()
                     if body != baseline[path]
                 }
+        if row["mode"] == "editorial":
+            result.update(self.editorial_result(row, proofs))
         return result
+
+    def editorial_result(self, row: Document, proofs: list[Document]) -> Document:
+        roles = document(row["team_roles"])
+        req = TeamRequest.from_record(row["team_request"])
+        tail = string_field(proofs[-1], "task_id")
+        round_no = tail.rsplit("-", 1)[-1]
+        if round_no not in {str(i) for i in range(1, req.rounds + 1)}:
+            raise RecoveryError("Invalid editorial review round")
+        draft_id, check_id = "draft-" + round_no, "fact-check-" + round_no
+        stages = {string_field(p, "task_id"): p for p in proofs}
+        draft, check = stages.get(draft_id), stages.get(check_id)
+        if draft is None or check is None:
+            raise RecoveryError("Missing editorial draft or independent review")
+        self.verify_editorial_review(req, roles, draft, check, "pass")
+        result: Document = {"summary": draft["text"], "reviewed_draft": draft_id}
+        if "architect" not in roles:
+            if tail != check_id:
+                raise RecoveryError("Unexpected short post stage")
+            return result
+        design = proofs[-1]
+        if (tail != "artwork-" + round_no or design.get("role") != "architect" or design.get("worker_id") != roles["architect"]
+                or document(design["input_artifacts"]) != {draft_id: digest(draft["hashes"]), check_id: digest(check["hashes"])}):
+            raise RecoveryError("Missing cover design bound to the approved article")
+        texts = draft_texts(self.ws.root, draft)
+        stem, _ = article(texts)
+        review = EditorialReview.model_validate_json(attachment_bytes(self.ws.root, check_id + ".json", 1_000_000))
+        verify_series(review.charts, texts)
+        names = [stem + "-cover.png", *(f"{stem}-chart-{i+1}.png" for i in range(len(review.charts)))]
+        hashes = document(design["hashes"])
+        prefix = "deliverables/" + tail + "/"
+        if {n.removeprefix(prefix) for n in hashes if n.startswith(prefix)} != set(names):
+            raise RecoveryError("The approved article is missing its declared artwork")
+        result["editorial_artwork"] = {n: {"path": prefix+n, "sha256": hashes[prefix+n]} for n in names}
+        return result
+
+    @staticmethod
+    def verify_editorial_review(
+        req: TeamRequest, roles: Document, draft: Document, check: Document, verdict: Literal["pass", "revise"]
+    ) -> None:
+        browsers = {k.replace(":", "-") for k in req.resources}
+        draft_id = string_field(draft, "task_id")
+        if (not browsers or roles != req.assignments or len(set(req.assignments.values())) != len(roles)
+                or draft.get("worker_id") != roles["operator"] or check.get("worker_id") != roles["researcher"]
+                or draft.get("role") != "operator" or check.get("role") != "researcher"
+                or draft.get("delivery_kind") != "files" or check.get("verdict") != verdict
+                or document(check["input_artifacts"]).get(draft_id) != digest(draft["hashes"])
+                or any(set(document(p["gui_observations"])) != browsers for p in (draft, check))):
+            raise RecoveryError("The exact delivered draft needs independent browser review")
+
+    def rejected_edition(self) -> tuple[dict[str, str], str]:
+        row = self.record()
+        contract = document(row["editorial_files"])
+        req = TeamRequest.from_record(row["team_request"])
+        report = document(row["report"])
+        draft_id, check_id = f"draft-{req.rounds}", f"fact-check-{req.rounds}"
+        evidence = report.get("evidence")
+        if (
+            row["mode"] != "editorial" or req.deliverable_kind != "files"
+            or contract.get("archive_rejected") is not True
+            or not (contract.get("product_files") or contract.get("scheduled_filenames"))
+            or document(row["queue"]).get("outcome") != "changes_required"
+            or report.get("decision_stage") != check_id
+            or not is_string_list(evidence) or evidence[-2:] != [draft_id, check_id]
+        ):
+            raise RecoveryError("Missing final editorial rejection")
+        draft, check = self.proof(draft_id), self.proof(check_id)
+        self.verify_editorial_review(req, document(row["team_roles"]), draft, check, "revise")
+        return draft_texts(self.ws.root, draft), string_field(check, "text")
 
     def _check(self, lease: Lease, boundary: bool = False) -> None:
         with self.heartbeat:
@@ -656,6 +824,9 @@ class Collaboration:
         name = string_field(document(row["team_roles"]), recipient)
         handoffs: list[Document] = []
         input_artifacts: dict[str, str] = {}
+        editorial = row["mode"] == "editorial"
+        texts: dict[str, str] = {}
+        charts: list[Series] = []
         for upstream in inputs:
             evidence = self.proof(upstream)
             handoff: Document = {
@@ -667,10 +838,17 @@ class Collaboration:
             upstream_test = evidence.get("controller_test")
             if is_document(upstream_test):
                 handoff["test"] = upstream_test
-            if row["mode"] == "study":
+            if editorial and upstream.startswith("draft-"):
+                texts = draft_texts(self.ws.root, evidence)
+                handoff["draft_documents"] = texts
+            if editorial and upstream.startswith("fact-check-"):
+                review = EditorialReview.model_validate_json(attachment_bytes(self.ws.root, upstream + ".json", 1_000_000))
+                charts = review.charts
+                handoff["approved_charts"] = [c.model_dump(mode="json") for c in charts]
+            if editorial or row["mode"] == "study":
                 handoff["text"] = evidence["text"]
                 handoff["observations"] = evidence["gui_observations"]
-                input_artifacts[upstream] = string_field(
+                input_artifacts[upstream] = digest(evidence["hashes"]) if editorial else string_field(
                     document(evidence["hashes"]), upstream + ".json"
                 )
             patch = upstream + ".patch"
@@ -693,8 +871,10 @@ class Collaboration:
         )
         material: Document = {
             "objective": req.objective,
+            "project_context": row.get("project_context", {}),
             "role": role,
             "stage": stage,
+            **({"execution_time_utc": datetime.now(timezone.utc).isoformat()} if role == "operator" else {}),
             "role_guide": ROLE_GUIDES[role],
             "verified_inputs": handoffs,
             "assigned_roles": list(document(row["team_roles"])),
@@ -727,6 +907,24 @@ class Collaboration:
             material["role_guide"] = (
                 "Check the report's observable claims against the authorized browser resource. Record observations and return pass or revise."
             )
+        if editorial:
+            if stage.startswith("draft-"):
+                material["role_guide"] = ("Research in the browser and deliver the requested English Markdown originals and separate source notes. "
+                    + "For long articles use one # title heading. On revision correct every finding in the attached fact-check against the prior draft.")
+            elif stage.startswith("fact-check-"):
+                material["role_guide"] = ("You are the independent fact checker. Read every attached draft document, including sources. "
+                    + "Open relevant original sources in the browser yourself and take snapshots. Check claims, dates, quantities, citations and opinions. "
+                    + "Return pass only when supported, otherwise revise with actionable findings. Do not rewrite the article. "
+                    + "For a long article only, when a comparison helps the reader, provide up to three verified chart series in charts: "
+                    + "title, unit, source_url (exact HTTPS URL from the source notes), points (label and numeric value). Use [] otherwise. "
+                    + "Each series must have 2–8 comparable verified numbers with a period and units. Never invent data.")
+                material["long_article"] = "architect" in document(row["team_roles"])
+                material["review_schema"] = EditorialReview.model_json_schema()
+            else:
+                material["role_guide"] = ("Design an original topic-specific editorial illustration for this reviewed X Article. "
+                    + "The controller typesets the exact approved heading. Choose a palette and composition and describe a coherent visual motif "
+                    + "using layered polygon, ellipse and line shapes in a 0..100 square. Each point is an object with x and y. "
+                    + "Choose exactly one bar or line style per approved chart in its original order, [] if none. Return your direction in art.")
         if accounts := req.account_reads.get(role):
             from core.accounts import Accounts
             from workflows.publishing import Publishing
@@ -745,7 +943,8 @@ class Collaboration:
         from tools.team_skills import ROOT
 
         skills = [self.policy.agents[name].engine + "-worker"]
-        if role == "operator":
+        uses_browser = role == "operator" or (editorial and role == "researcher")
+        if uses_browser:
             skills.extend(
                 "browser-use" if resource.startswith("browser:") else "computer-use"
                 for resource in req.resources
@@ -775,14 +974,14 @@ class Collaboration:
         turn_name = stage if attempt == 1 else f"{stage}-attempt-{attempt}"
         audits = (
             {key: self.ws.root / (turn_name + "-" + key + ".jsonl") for key in servers}
-            if role == "operator"
+            if uses_browser
             else {}
         )
         agent_tools = {key: audited(servers[key], path) for key, path in audits.items()}
-        declares = "drive_delivery" in row and (
+        declares = (editorial and stage.startswith("draft-")) or ("drive_delivery" in row and (
             producing_stage(row["mode"], role, stage)
             or (row["mode"] == "study" and (stage == "browse" or stage.startswith("branch-")))
-        )
+        ))
         folders: dict[str, Path] = {}
         verified: dict[str, dict[str, str]] = {}
         if declares:
@@ -797,19 +996,24 @@ class Collaboration:
                     folders[previous] = self.ws.root / "deliverables" / previous
                     visible[previous] = "Verified upstream files: " + ", ".join(originals)
             material["delivery"] = {
+                "requested_kind": req.deliverable_kind,
                 "instruction": (
-                    "Identify what the task explicitly asks to deliver. Return delivery={kind,documents}. "
-                    "For final files use kind=files and list only the requested finished originals. Each document has "
-                    "name (basename), source (one of the listed output folders), and empty content. Save it in the "
-                    "specified GUI folder in this turn, or reference a named verified upstream file by stage. "
-                    "Without a GUI, a small original can use source=utf8 or base64 "
-                    "with its exact content. For a pure text report use kind=report and put the complete report "
-                    "in text. If requested files could not be produced use missing. For tasks with no document "
+                    "Identify what the task explicitly asks to deliver. Use the requested delivery kind. Return the deliverable inside delivery. "
+                    'For final files use kind=files and list only the requested finished originals. Each entry '
+                    'uses these exact keys: {"name":"draft.md","source":"utf8","content":"..."}. '
+                    'The separate top-level files object is for editable workspace replacements only. '
+                    'Leave it empty when editable_files is empty. For a file '
+                    "saved by a GUI, use its basename as name, listed output folder as source, and empty content. A verified "
+                    "upstream file can use its stage as source. For a small Markdown document you author, including "
+                    "a draft based on browser research, use source=utf8 and the exact document text as content. "
+                    "Without a GUI a small original can also use utf8 or base64. For a requested standalone report use kind=report, write the complete finished Markdown document "
+                    "in delivery.report_markdown, and keep the chat reply in text. Include disagreements in the report when relevant. If requested files could not be produced use missing. For tasks with no document "
                     "or report use none. Leave documents empty for report, missing and none."
                 ),
                 "output_folders": visible,
             }
         model = self.registry.roster.model_for(name) or req.models.get(role)
+        effort = self.registry.roster.effort_for(name)
         with self.registry.allocate(
             name,
             role,
@@ -874,8 +1078,9 @@ class Collaboration:
                         self.timeout,
                         model,
                         agent_tools,
+                        effort=effort,
                         response_schema=(
-                            StudyDesign if stage == "design" else DeliveryAnswer if declares else Answer
+                            answer_schema(stage, declares)
                         ).model_json_schema()
                         if agent.engine == "claude"
                         else None,
@@ -886,7 +1091,7 @@ class Collaboration:
             park_requested_site()
             if reply.status not in ("completed", "review_received") or not reply.text:
                 raise RecoveryError("Worker produced no successful turn")
-            answer = parse_worker_answer(reply.text, design=stage == "design", delivery=declares)
+            answer = parse_worker_answer(reply.text, design=stage == "design", delivery=declares, stage=stage)
             if isinstance(answer, StudyDesign):
                 first, second = answer.branches
                 permitted = (
@@ -909,6 +1114,8 @@ class Collaboration:
                 and answer.verdict == "information"
             ):
                 raise ValueError("Review requires an explicit decision")
+            if isinstance(answer, DeliveryAnswer):
+                answer = answer.separate_documents(role)
             if answer.files and role != "engineer":
                 raise ValueError("This role cannot change files")
             if self.ws.git(work, "status", "--porcelain"):
@@ -925,7 +1132,32 @@ class Collaboration:
             proof_files = [reply.output.stdout_path, text_path]
             if isinstance(answer, DeliveryAnswer):
                 proof_files.extend(freeze(self.ws.root, stage, answer.delivery, folders, verified))
+            if editorial and isinstance(answer, DeliveryAnswer):
+                paths = [p for p in proof_files if p.parent == self.ws.root / "deliverables" / stage]
+                if answer.delivery.kind != "files" or not paths or not any(source_note(p.name) for p in paths) or any(p.suffix != ".md" for p in paths):
+                    raise RecoveryError("Editorial requires Markdown drafts and a separate source note")
+                contract = document(row.get("editorial_files", {}))
+                names = {p.name for p in paths}
+                if is_string_list(required := contract.get("product_files")) and names != set(required):
+                    raise RecoveryError("Draft filenames differ from the commissioned product")
+                if is_string_list(patterns := contract.get("scheduled_filenames")) and any(not scheduled_filename(n, patterns) for n in names):
+                    raise RecoveryError("Draft contains a file outside the scheduled product")
+                if "architect" in document(row["team_roles"]):
+                    _ = article({p.name: attachment_bytes(self.ws.root, str(p.relative_to(self.ws.root)), 120_000).decode() for p in paths})
+            if isinstance(answer, EditorialReview):
+                if answer.charts and "architect" not in document(row["team_roles"]):
+                    raise RecoveryError("Short post reviews do not commission artwork")
+                if answer.verdict == "pass":
+                    verify_series(answer.charts, texts)
+            if isinstance(answer, CoverDesign):
+                stem, title = article(texts)
+                proof_files.extend(render_artwork(self.ws.root / "deliverables" / stage, stem, title, answer.art, charts))
             observed = {key: observations(path, key) for key, path in audits.items()}
+            if isinstance(answer, EditorialReview) and answer.verdict == "pass" and (
+                not observed or any(not any(entry["operation"] == "browser_navigate" for entry in receipts)
+                                    for receipts in observed.values())
+            ):
+                raise RecoveryError("Independent approval requires the reviewer to open a source")
             proof_files.extend(audits.values())
             if patch:
                 patch_path = self.ws.root / (stage + ".patch")
@@ -951,6 +1183,7 @@ class Collaboration:
                 "input_sha256": digest(material),
                 "message_ids": ids,
                 "model": model,
+                "effort": effort,
                 **({"delivery_kind": answer.delivery.kind} if isinstance(answer, DeliveryAnswer) else {}),
                 "outgoing": [msg.model_dump() for msg in answer.messages],
                 "gui_observations": observed,
@@ -961,7 +1194,7 @@ class Collaboration:
                 },
             }
             self._check(lease)
-            if row["mode"] == "study":
+            if row["mode"] in ("study", "editorial"):
                 evidence["input_artifacts"] = input_artifacts
             if not self.db.executions.update_one(
                 {"_id": ident, "state": "started", **lease.stage_filter()},
@@ -1119,12 +1352,14 @@ class Collaboration:
                 return "pass"
             return (
                 "repair"
-                if mode in ("study", "review_repair") and s["round"] < req.rounds
+                if mode in ("study", "review_repair", "editorial") and s["round"] < req.rounds
                 else "stop"
             )
 
         def repair(s: StepState) -> StepState:
             previous = s["last"]
+            if mode == "editorial":
+                previous = [f"draft-{s['round']}", *previous]
             if mode == "study":
                 previous = [
                     f"branch-1-{s['round']}",
@@ -1139,7 +1374,25 @@ class Collaboration:
 
         assignments = document(row["team_roles"])
         study_origin = ["browse", "research"] if req.resources else ["research"]
-        if mode == "study":
+        if mode == "editorial":
+            def design_art(s: StepState) -> StepState:
+                return perform("architect", f"artwork-{s['round']}", {**s, "last": [f"draft-{s['round']}", *s["last"]]})
+
+            _ = graph.add_node("draft", lambda s: perform("operator", f"draft-{s['round']}", s))
+            _ = graph.add_node("check", lambda s: perform("researcher", f"fact-check-{s['round']}", s))
+            _ = graph.add_node("repair", repair)
+            _ = graph.add_node("stop", stop)
+            _ = graph.add_edge(START, "draft")
+            _ = graph.add_edge("draft", "check")
+            approved = END
+            if "architect" in assignments:
+                approved = "artwork"
+                _ = graph.add_node(approved, design_art)
+                _ = graph.add_edge(approved, END)
+            _ = graph.add_conditional_edges("check", decisions, {"pass": approved, "repair": "repair", "stop": "stop"})
+            _ = graph.add_edge("repair", "draft")
+            _ = graph.add_edge("stop", END)
+        elif mode == "study":
             if req.resources:
                 _ = graph.add_node("browse", lambda s: perform("operator", "browse", s))
                 _ = graph.add_edge(START, "browse")
@@ -1263,7 +1516,7 @@ class Collaboration:
             )
         state = TypeAdapter(StepState).validate_python(values)
         report: Document = {"evidence": state["evidence"]}
-        if mode == "study":
+        if mode in ("study", "editorial"):
             stage = state["last"][0]
             report["decision_stage"] = stage
             report["controller_test"] = self.proof(stage)["controller_test"]

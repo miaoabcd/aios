@@ -93,6 +93,8 @@ class Registry:
     def key(self, name: str) -> str:
         model = self.roster.model_for(name)
         parts = [self.policy.fingerprint(), name]
+        if effort := self.roster.effort_for(name):
+            return digest([*parts, {"model": model, "effort": effort}])
         return digest([*parts, model] if model else parts)
 
     def probe(
@@ -176,6 +178,7 @@ class Registry:
                         self.path,
                         timeout,
                         model=self.roster.model_for(name),
+                        effort=self.roster.effort_for(name),
                         tools={
                             resource.replace(":", "-"): audited(
                                 tool, logs / (nonce + ".jsonl")
@@ -193,6 +196,7 @@ class Registry:
                         self.path,
                         30,
                         self.roster.model_for(name),
+                        effort=self.roster.effort_for(name),
                     )
                 if reply.status in ("completed", "review_received") and reply.text:
                     if role == "operator":
@@ -350,6 +354,7 @@ class Registry:
                     "agent_id": name,
                     "engine": agent.engine,
                     "model": self.roster.model_for(name),
+                    "effort": self.roster.effort_for(name),
                     "roles": sorted(agent.roles),
                     "verified_roles": verified,
                     "eligible_roles": roles,

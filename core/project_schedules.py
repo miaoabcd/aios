@@ -1,39 +1,63 @@
-"""Daily project task plans and durable submission of one occurrence at a time."""
+"""Project task schedules and durable submission of one occurrence at a time."""
 
 import time
 from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pymongo import ReturnDocument
 from pymongo.collection import Collection
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from core.control import Access, Control, membership_access
 from core.controller_config import Config
-from core.documents import Document, document, string_field
+from core.documents import Document, document, is_document, string_field
 from core.emergency import EmergencyStop, action_window, private_state_dir
 from core.locks import ResourceBusy, locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
+from core.project_products import ProjectProducts
 from core.project_workers import ProjectWorkers
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 
 Operation = Literal["pause", "resume", "delete"]
 PAGE_SIZE = 10
+TOPIC_PLANS = ("longform-1", "longform-2", "longform-3")
 
 
 class ScheduleConflict(ValueError):
     """Safe message for a missing, changed or conflicting plan."""
 
 
-class DailySchedule(PolicyModel):
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+class ScheduleSummary(PolicyModel):
     local_time: Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
     timezone: Annotated[str, Field(min_length=1, max_length=128)]
-    task: TeamRequest
+    weekdays: tuple[Annotated[int, Field(strict=True, ge=1, le=7)], ...] | None = Field(
+        default=None, min_length=1, max_length=7, exclude_if=_is_none
+    )
+    # None is an ordinary schedule. An empty brief reserves an inactive topic slot.
+    topic: str | None = Field(default=None, max_length=4096, exclude_if=_is_none)
+
+    @field_validator("weekdays")
+    @classmethod
+    def ordered_days(cls, value: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("Each weekday must be selected once")
+        return tuple(sorted(value)) if value else None
+
+    @field_validator("topic")
+    @classmethod
+    def strip_topic(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
 
     @field_validator("timezone")
     @classmethod
@@ -45,6 +69,24 @@ class DailySchedule(PolicyModel):
                 "Use an installed IANA time zone, for example Asia/Shanghai"
             ) from None
         return value
+
+
+class DailySchedule(ScheduleSummary):
+    task: TeamRequest
+    product: str | None = Field(default=None, min_length=1, max_length=64, exclude_if=_is_none)
+
+    def scheduled_task(self) -> TeamRequest:
+        if not self.topic:
+            return self.task
+        return TeamRequest.model_validate({
+            **self.task.model_dump(), "objective": self.task.objective + "\n\nEditorial topic brief:\n" + self.topic
+        })
+
+    @model_validator(mode="after")
+    def check_objective_length(self):
+        if self.topic:
+            _ = self.scheduled_task()
+        return self
 
     def occurrence(self, now: int, *, future: bool, omit_day: str = "") -> int:
         zone = ZoneInfo(self.timezone)
@@ -59,6 +101,7 @@ class DailySchedule(PolicyModel):
             # Round-trip excludes nonexistent wall times. fold=0 chooses the first repeated time.
             if (
                 day.isoformat() != omit_day
+                and (self.weekdays is None or day.isoweekday() in self.weekdays)
                 and (stamp > now) == future
                 and datetime.fromtimestamp(stamp, zone) == local
             ):
@@ -75,6 +118,16 @@ def indexes(db: Database[Document]) -> None:
         [("principal_id", 1), ("project_id", 1), ("workspace", 1), ("name", 1)],
         unique=True,
     )
+    _ = db.project_schedules.create_index(
+        [("project_id", 1), ("workspace", 1), ("name", 1)],
+        unique=True, partialFilterExpression={"spec.topic": {"$type": "string"}},
+        name="project_topic_slot",
+    )
+    _ = db.project_schedules.create_index(
+        [("workspace", 1), ("project_id", 1), ("name", 1)],
+        partialFilterExpression={"shared_caption": {"$type": "string"}},
+        name="project_shared_captions",
+    )
 
 
 def _scope(ctl: Control, project: str) -> Document:
@@ -88,7 +141,13 @@ def _scope(ctl: Control, project: str) -> Document:
 
 
 def _revision(row: Document) -> str:
-    return digest([row["instance"], row.get("spec"), row["enabled"]])
+    spec = row.get("spec")
+    parts = [row["instance"], spec, row["enabled"]]
+    if "shared_caption" in row:
+        parts.append(row["shared_caption"])
+    if is_document(spec) and spec.get("topic") is not None:
+        parts.append(row.get("paused_reason"))
+    return digest(parts)
 
 
 def _view(row: Document) -> Document:
@@ -115,9 +174,11 @@ def _pause_schedule(rows: Collection[Document], key: str, reason: str) -> Docume
 
 
 def schedules(
-    ctl: Control, project: str, after: str = ""
+    ctl: Control, project: str, after: str = "", *, shared: bool = False
 ) -> tuple[list[Document], str | None]:
     query = _scope(ctl, project)
+    if shared:
+        query = _shared_scope(ctl, query)
     if after:
         query["name"] = {"$gt": safe_name(after)}
     rows = list(
@@ -129,6 +190,74 @@ def schedules(
     return [_view(row) for row in rows[:PAGE_SIZE]], next_name
 
 
+def _shared_scope(ctl: Control, scope: Document) -> Document:
+    ctl.admin()
+    return {"project_id": scope["project_id"], "workspace": scope["workspace"],
+            "$or": [{"shared_caption": {"$type": "string"}}, {"spec.topic": {"$type": "string"}}]}
+
+
+def _topic_query(ctl: Control, project: str) -> Document:
+    scope = _scope(ctl, project)
+    return {"project_id": project, "workspace": scope["workspace"], "name": {"$in": TOPIC_PLANS},
+            "spec.topic": {"$type": "string"}}
+
+
+def _topic_view(row: Document) -> Document:
+    spec = document(row["spec"])
+    return {
+        "name": row["name"], "enabled": row["enabled"], "next_at": row.get("next_at"), "paused_reason": row.get("paused_reason"),
+        "revision": _revision(row),
+        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic") if k in spec},
+    }
+
+
+def topic_schedules(ctl: Control, project: str) -> list[Document]:
+    with membership_access(ctl.actor.principal, project, shared=True):
+        rows = ctl.db.project_schedules.find(_topic_query(ctl, project)).sort("name", 1)
+        return [_topic_view(row) for row in rows]
+
+
+def _next_slot(spec: DailySchedule, row: Document | None) -> int:
+    last = document((row or {}).get("last") or {})
+    return spec.occurrence(int(time.time()), future=True, omit_day=str(last.get("day", "")))
+
+
+def set_topic(ctl: Control, project: str, name: str, brief: str, *, revision: str) -> Document:
+    if name not in TOPIC_PLANS:
+        raise ScheduleConflict("请选择项目中的长文主题位。")
+    rows = ctl.db.project_schedules
+    with membership_access(ctl.actor.principal, project, shared=True):
+        query = {**_topic_query(ctl, project), "name": name}
+        slot = rows.find_one(query, {"_id": 1})
+        if slot is None:
+            raise ScheduleConflict("这个主题位已删除，请重新查看 /topics。")
+        key = string_field(slot, "_id")
+        with locked(private_state_dir() / ("schedule-" + key[:2] + ".lock")), action_window():
+            row = rows.find_one({**query, "_id": key})
+            if row is None or _revision(row) != revision:
+                raise ScheduleConflict("计划已变更或已删除，请重新打开后操作。")
+            current = document(row["spec"])
+            spec = DailySchedule.model_validate({**current, "topic": brief})
+            if spec.topic == current["topic"]:
+                return _topic_view(row)
+            if row.get("pending_at") is not None:
+                raise ScheduleConflict("本次任务正在登记。请稍后重新打开主题位再设置。")
+            if spec.topic:
+                ProjectModels.load(ctl.db, string_field(query, "workspace")).check_data(spec.task.data_class)
+            fields: Document = {"spec.topic": spec.topic}
+            if spec.topic and row.get("paused_reason") == "awaiting_topic":
+                fields.update(enabled=True, next_at=_next_slot(spec, row), paused_reason=None)
+            elif not spec.topic and row["enabled"]:
+                fields.update(enabled=False, next_at=None, paused_reason="awaiting_topic")
+            saved = rows.find_one_and_update(
+                {**query, "_id": key, "enabled": row["enabled"], "paused_reason": row.get("paused_reason")},
+                {"$set": fields}, return_document=ReturnDocument.AFTER,
+            )
+            if saved is None:
+                raise ScheduleConflict("计划状态已变更，请重新查看 /topics。")
+            return _topic_view(saved)
+
+
 def schedule(
     ctl: Control,
     project: str,
@@ -137,22 +266,50 @@ def schedule(
     *,
     create_only: bool = False,
     revision: str | None = None,
+    shared: bool = False,
+    caption: str | None = None,
 ) -> Document:
     name = safe_name(name)
     with membership_access(ctl.actor.principal, project, shared=True):
         scope = _scope(ctl, project)
         key = digest([scope, name])
         rows = ctl.db.project_schedules
-        with locked(
+        lookup: Document = {"_id": key}
+        owner = ctl.actor.principal
+        if shared:
+            query = {**_shared_scope(ctl, scope), "name": name}
+            matches = list(rows.find(query, {"principal_id": 1, "instance": 1}).limit(2))
+            if len(matches) != 1 or create_only:
+                raise ScheduleConflict("未找到唯一的同名项目共享计划。")
+            key = string_field(matches[0], "_id")
+            owner = string_field(matches[0], "principal_id")
+            lookup = {**query, "_id": key, "instance": matches[0]["instance"]}
+        with membership_access(owner, project, shared=True) if owner != ctl.actor.principal else nullcontext(), locked(
             private_state_dir() / ("schedule-" + key[:2] + ".lock"),
-            shared=change is None,
+            shared=change is None and caption is None,
         ):
-            old = rows.find_one({"_id": key})
+            old = rows.find_one(lookup)
+            if shared and old is None:
+                raise ScheduleConflict("共享计划已变更，请重新打开后操作。")
+            if caption is not None:
+                ctl.admin()
+                if shared or old is None or change is not None or (caption and not 1 <= len(caption.strip()) <= 300):
+                    raise ScheduleConflict("请选择自己的已有计划，并提供 1 至 300 字的公开说明。")
+                if not caption and document(old["spec"]).get("topic") is not None:
+                    raise ScheduleConflict("项目主题位由成员共享，不能转为个人计划。")
+                update: Document = {"$set": {"shared_caption": caption.strip()}} if caption else {"$unset": {"shared_caption": ""}}
+                with action_window():
+                    saved = rows.find_one_and_update(lookup, update, return_document=ReturnDocument.AFTER)
+                    if saved is None:
+                        raise ScheduleConflict("计划已变更。")
+                    return _view(saved)
             if change is None:
                 if old is None:
                     raise ValueError("Schedule unavailable")
                 return _view(old)
             with action_window():
+                if shared and old and old.get("pending_at") is not None:
+                    raise ScheduleConflict("本次任务正在登记，请稍后重新打开计划。")
                 if revision is not None and (old is None or _revision(old) != revision):
                     raise ScheduleConflict("计划已变更或已删除，请重新打开后操作。")
                 if (
@@ -165,11 +322,32 @@ def schedule(
                 if old is None and not isinstance(change, DailySchedule):
                     raise ValueError("Schedule unavailable")
                 if change == "delete":
-                    _ = rows.delete_one({"_id": key})
+                    if not rows.delete_one(lookup).deleted_count:
+                        raise ScheduleConflict("计划已变更或已删除，请重新打开后操作。")
                     return {"name": name, "deleted": True}
                 if isinstance(change, DailySchedule):
                     spec = change
-                    enabled = old is None or old["enabled"] is True
+                    if shared and old and owner != ctl.actor.principal:
+                        previous = DailySchedule.model_validate(old["spec"])
+                        if spec.task.account_reads != previous.task.account_reads:
+                            raise ScheduleConflict("跨创建者编辑须保留原有账号读取设置。")
+                        if bool(previous.task.account_reads) and spec.task != previous.task:
+                            raise ScheduleConflict("使用创建者专属账号的任务说明和分工只能由创建者修改。")
+                    if spec.task.deliverable_kind != "none" or spec.product:
+                        catalog = ProjectProducts.load(ctl.db, string_field(scope, "workspace"))
+                        if (spec.product or catalog.products) and (spec.task.deliverable_kind != "files"
+                                or not any(spec.product in product.names for product in catalog.products)):
+                            raise ScheduleConflict("请选择项目已登记的成品，并使用文件交付。")
+                        product = next((p for p in catalog.products if spec.product in p.names), None)
+                        if product and product.editorial:
+                            if spec.task.mode not in (None, "editorial"):
+                                raise ScheduleConflict("此成品需要 editorial 独立审核工作流。")
+                            spec = spec.model_copy(update={"task": product.workflow(spec.task)})
+                    if spec.topic is not None and name not in TOPIC_PLANS:
+                        raise ScheduleConflict("项目长文主题计划使用 longform-1、longform-2 或 longform-3。")
+                    enabled = spec.topic != "" and (
+                        old is None or old["enabled"] is True or old.get("paused_reason") == "awaiting_topic"
+                    )
                     ProjectModels.load(
                         ctl.db, string_field(scope, "workspace")
                     ).check_data(spec.task.data_class)
@@ -178,7 +356,7 @@ def schedule(
                     if change == "pause":
                         return _view(
                             _pause_schedule(rows, key, "paused")
-                            if old["enabled"]
+                            if old["enabled"] or old.get("paused_reason") == "awaiting_topic"
                             else old
                         )
                     try:
@@ -187,38 +365,42 @@ def schedule(
                         raise ScheduleConflict(
                             "计划配置已失效，请先在控制台修正配置再恢复。"
                         ) from None
+                    if spec.topic == "":
+                        raise ScheduleConflict("请先设置长文主题。")
                     enabled = True
                 raw = spec.model_dump(mode="json")
                 if old and old.get("spec") == raw and old["enabled"] == enabled:
                     return _view(old)
-                last = document((old or {}).get("last") or {})
-                now = int(time.time())
-                next_at = (
-                    spec.occurrence(now, future=True, omit_day=str(last.get("day", "")))
-                    if enabled
-                    else None
-                )
                 fields: Document = {
                     "spec": raw,
                     "enabled": enabled,
-                    "next_at": next_at,
-                    "paused_reason": None if enabled else "paused",
+                    "next_at": _next_slot(spec, old) if enabled else None,
+                    "paused_reason": None if enabled else (
+                        "awaiting_topic" if spec.topic == "" and (old or {}).get("paused_reason") in (None, "awaiting_topic")
+                        else "paused"
+                    ),
                 }
-                saved = rows.find_one_and_update(
-                    {"_id": key},
-                    {
-                        "$set": fields,
-                        "$unset": {"pending_at": ""},
-                        "$setOnInsert": {
-                            **scope,
-                            "name": name,
-                            "instance": uuid4().hex,
+                if old and "shared_caption" in old and document(document(old["spec"])["task"]).get("objective") != spec.task.objective:
+                    fields["shared_caption"] = "项目共享计划（任务说明已更新）"
+                try:
+                    saved = rows.find_one_and_update(
+                        lookup,
+                        {
+                            "$set": fields,
+                            "$unset": {"pending_at": ""},
+                            "$setOnInsert": {
+                                **scope,
+                                "name": name,
+                                "instance": uuid4().hex,
+                            },
                         },
-                    },
-                    upsert=True,
-                    return_document=ReturnDocument.AFTER,
-                )
-                assert saved is not None
+                        upsert=not shared,
+                        return_document=ReturnDocument.AFTER,
+                    )
+                except DuplicateKeyError:
+                    raise ScheduleConflict("这个项目的主题位已由其他计划所有者管理。") from None
+                if saved is None:
+                    raise ScheduleConflict("计划已变更或已删除，请重新打开后操作。")
                 return _view(saved)
 
 
@@ -322,6 +504,9 @@ def _fire(
         except ValidationError:
             _ = _pause_schedule(rows, key, "invalid_schedule")
             return True
+        if spec.topic == "":
+            _ = _pause_schedule(rows, key, "awaiting_topic")
+            return True
         pending = current.get("pending_at")
         slot = (
             int(str(pending))
@@ -336,7 +521,7 @@ def _fire(
         last: Document = {"day": day, "scheduled_at": slot}
         try:
             result = ctl.submit(
-                project, request, spec.task, schedule_workspace=workspace
+                project, request, spec.scheduled_task(), schedule_workspace=workspace, schedule_day=day, schedule_product=spec.product
             )
             last.update(status="submitted", run_id=result["run_id"])
         except ProjectDataDenied:

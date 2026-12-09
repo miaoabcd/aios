@@ -3,8 +3,17 @@ import { message } from "../lib/api";
 import { usePoll } from "../lib/hooks";
 import { Button, Card, Empty, Loaded, useApp, useFeedback } from "../ui";
 
-type Task = { objective: string; data_class: string; [key: string]: unknown };
-type Spec = { local_time: string; timezone: string; task: Task };
+type Task = { objective: string; data_class: string; deliverable_kind?: string; [key: string]: unknown };
+type Spec = { product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
+const days = [1, 2, 3, 4, 5, 6, 7];
+const dayLabel = (n: number) => "周" + "一二三四五六日"[n - 1];
+function executionDays(value: Spec["weekdays"]): number[] {
+  return Array.isArray(value) && value.length > 0 && value.every(d => days.includes(d)) ? value : days;
+}
+function frequency(value: Spec["weekdays"]) {
+  const selected = executionDays(value);
+  return selected.length === 7 ? "每天" : selected.map(dayLabel).join("、");
+}
 type Schedule = {
   name: string;
   revision: string;
@@ -20,6 +29,7 @@ const labels: Record<string, string> = {
   budget_denied: "项目额度不足",
   submission_refused: "提交未获受理",
   paused: "已暂停",
+  awaiting_topic: "待设置主题",
   restored: "备份恢复后暂停",
   access_revoked: "成员权限已收回",
   invalid_schedule: "配置已失效，请编辑后恢复",
@@ -43,16 +53,20 @@ function defaults(): Spec {
 }
 
 export function Schedules() {
-  const { project, api, navigate } = useApp();
+  const { project, admin, api, navigate } = useApp();
   const { confirm, toast } = useFeedback();
   const [cursors, setCursors] = useState([""]);
   const [name, setName] = useState("");
   const [spec, setSpec] = useState(defaults);
   const [editing, setEditing] = useState("");
+  const [shared, setShared] = useState(false);
   const [busy, setBusy] = useState(false);
   const base = "/projects/" + encodeURIComponent(project) + "/schedules";
+  const productsPath = "/projects/" + encodeURIComponent(project) + "/products";
+  const products = usePoll(productsPath, signal => api<{products: {names: string[]}[]}>(productsPath, "GET", undefined, signal), 30000);
+  const scope = shared ? "&shared=true" : "";
   const path =
-    base + "?after=" + encodeURIComponent(cursors[cursors.length - 1]);
+    base + "?after=" + encodeURIComponent(cursors[cursors.length - 1]) + scope;
   const page = usePoll(path, (signal) =>
     api<{ items: Schedule[]; next: string | null }>(
       path,
@@ -72,7 +86,7 @@ export function Schedules() {
     setBusy(true);
     try {
       await api(
-        url(name) + (editing ? "?revision=" + editing : "?create_only=true"),
+        url(name) + (editing ? "?revision=" + editing : "?create_only=true") + scope,
         "PUT",
         spec,
       );
@@ -103,7 +117,7 @@ export function Schedules() {
         url(row.name) +
           (action === "delete" ? "" : "/" + action) +
           "?revision=" +
-          row.revision,
+          row.revision + scope,
         action === "delete" ? "DELETE" : "POST",
       );
       if (action === "delete" && name === row.name) reset();
@@ -116,7 +130,14 @@ export function Schedules() {
   }
   return (
     <>
-      <Card title={editing ? "编辑每日任务" : "创建每日任务"}>
+      {admin && <label className="field">计划范围
+        <select disabled={busy} value={shared ? "shared" : "personal"} onChange={e => {
+          reset(); setCursors([""]); setShared(e.target.value === "shared");
+        }}>
+          <option value="personal">我的计划</option><option value="shared">项目共享计划</option>
+        </select>
+      </label>}
+      {(!shared || editing) && <Card title={editing ? "编辑定时任务" : "创建定时任务"}>
         <form className="grid gap-3" onSubmit={save}>
           <label className="field">
             计划名称
@@ -132,7 +153,7 @@ export function Schedules() {
           </label>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="field">
-              每日提交时间
+              提交时间
               <input
                 type="time"
                 required
@@ -152,6 +173,29 @@ export function Schedules() {
               />
             </label>
           </div>
+          <fieldset>
+            <legend>执行日</legend>
+            <div className="flex flex-wrap gap-3">
+              {days.map(day => {
+                const selected = executionDays(spec.weekdays);
+                return <label key={day}>
+                  <input type="checkbox" checked={selected.includes(day)}
+                    disabled={selected.length === 1 && selected[0] === day}
+                    onChange={e => {
+                      const chosen = e.target.checked ? [...selected, day].sort() : selected.filter(d => d !== day);
+                      setSpec({ ...spec, weekdays: chosen.length === 7 ? null : chosen });
+                    }} /> {dayLabel(day)}
+                </label>;
+              })}
+            </div>
+          </fieldset>
+          {typeof spec.topic === "string" && (
+            <label className="field">
+              长文主题（留空停用）
+              <textarea value={spec.topic} maxLength={4096}
+                onChange={e => setSpec({ ...spec, topic: e.target.value })} />
+            </label>
+          )}
           <label className="field">
             任务说明
             <textarea
@@ -165,6 +209,22 @@ export function Schedules() {
                 })
               }
             />
+          </label>
+          {Boolean(products.data?.products.length || spec.product) && <label className="field">
+            项目成品
+            <select value={spec.product || ""} onChange={e => setSpec({ ...spec, product: e.target.value || null,
+              task: { ...spec.task, deliverable_kind: e.target.value ? "files" : "none" } })}>
+              <option value="">无</option>
+              {Array.from(new Set([...(products.data?.products.map(p => p.names[0]) ?? []), ...(spec.product ? [spec.product] : [])])).map(n => <option key={n}>{n}</option>)}
+            </select>
+          </label>}
+          <label className="field">
+            项目交付物
+            <select disabled={Boolean(spec.product)} value={spec.task.deliverable_kind ?? "none"} onChange={(e) => setSpec({ ...spec, task: { ...spec.task, deliverable_kind: e.target.value } })}>
+              <option value="none">无，仅回复</option>
+              <option value="files">最终文件（已绑定时上传 Drive）</option>
+              <option value="report">独立文字报告（Markdown）</option>
+            </select>
           </label>
           <label className="field">
             资料等级
@@ -193,8 +253,8 @@ export function Schedules() {
             )}
           </div>
         </form>
-      </Card>
-      <Card title="我的定时任务">
+      </Card>}
+      <Card title={shared ? "项目共享定时任务" : "我的定时任务"}>
         <Loaded loading={page.loading} error={page.error} reload={page.reload}>
           {!page.data?.items.length && <Empty title="本页暂无定时任务" />}
           <ul className="grid gap-3">
@@ -208,9 +268,10 @@ export function Schedules() {
                   {row.spec?.task?.objective}
                 </p>
                 <p>
-                  每天 {row.spec?.local_time} · {row.spec?.timezone} ·{" "}
+                  {frequency(row.spec?.weekdays)} {row.spec?.local_time} · {row.spec?.timezone} ·{" "}
                   {row.spec?.task?.data_class}
                 </p>
+                {row.spec?.topic && <p className="whitespace-pre-wrap break-words">主题：{row.spec.topic}</p>}
                 <p>
                   {row.next_at
                     ? "下次提交 " +
@@ -221,7 +282,7 @@ export function Schedules() {
                   <p>
                     上次 {row.last.day} ·{" "}
                     {labels[row.last.status] ?? row.last.status}
-                    {row.last.run_id && (
+                    {!shared && row.last.run_id && (
                       <Button
                         onClick={() =>
                           navigate({ page: "tasks", id: row.last!.run_id! })
@@ -242,6 +303,7 @@ export function Schedules() {
                       setSpec({
                         ...initial,
                         ...row.spec,
+                        weekdays: executionDays(row.spec?.weekdays).length === 7 ? null : row.spec.weekdays,
                         task: { ...initial.task, ...row.spec?.task },
                       });
                     }}
@@ -249,7 +311,7 @@ export function Schedules() {
                     编辑
                   </Button>
                   <Button
-                    disabled={busy}
+                    disabled={busy || row.spec?.topic === ""}
                     onClick={() =>
                       void change(row, row.enabled ? "pause" : "resume")
                     }

@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from operator import not_
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -62,6 +63,7 @@ def browser_scope(project: str, resource: str, root: Path) -> str:
 
 class BrowserSites(PolicyModel):
     local: bool
+    public_web: bool = Field(default=False, exclude_if=not_)
     origins: tuple[Annotated[str, AfterValidator(https_origin)], ...] = Field(
         max_length=MAX_BROWSER_ORIGINS
     )
@@ -142,7 +144,7 @@ def _view(defaults: Permissions, saved: Permissions) -> PermissionView:
     for key, baseline in defaults.browsers.items():
         sites = saved.browsers.get(key, baseline)
         browsers[key] = BrowserSites(
-            local=baseline.local and sites.local, origins=sites.origins
+            local=baseline.local and sites.local, origins=sites.origins, public_web=sites.public_web
         )
     effective = Permissions(
         browsers=browsers,
@@ -227,7 +229,7 @@ def grant_requested_site(
         origins = tuple(dict.fromkeys((*sites.origins, origin)))
         if len(origins) > MAX_BROWSER_ORIGINS:
             raise SiteCapacity()
-        change = BrowserSites(local=sites.local, origins=origins)
+        change = BrowserSites(local=sites.local, origins=origins, public_web=sites.public_web)
         if record_approval is not None:
             record_approval()
         _write(

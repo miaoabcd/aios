@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { message as describe, type Api } from "../lib/api";
 import { Button, Card, Empty, Loading } from "../ui";
 
-type Sites = { local: boolean; origins: string[] };
+type Sites = { local: boolean; origins: string[]; public_web?: boolean };
 type Policy = {
   browsers: Record<string, Sites>;
   desktops: Record<string, string[]>;
@@ -19,7 +19,7 @@ export function ProjectPermissions({
   const [view, setView] = useState<View | null>(null);
   const [apps, setApps] = useState<Policy["desktops"]>({});
   const [browsers, setBrowsers] = useState<
-    Record<string, { local: boolean; text: string }>
+    Record<string, { local: boolean; publicWeb: boolean; text: string }>
   >({});
   const [message, setMessage] = useState(""),
     [error, setError] = useState("");
@@ -33,7 +33,7 @@ export function ProjectPermissions({
       Object.fromEntries(
         Object.entries(value.permissions.browsers).map(([key, sites]) => [
           key,
-          { local: sites.local, text: sites.origins.join("\n") },
+          { local: sites.local, publicWeb: sites.public_web === true, text: sites.origins.join("\n") },
         ]),
       ),
     );
@@ -66,6 +66,7 @@ export function ProjectPermissions({
         key,
         {
           local: b.local,
+          public_web: b.publicWeb,
           origins: b.text
             .split(/\r?\n/)
             .map((s) => s.trim())
@@ -168,6 +169,13 @@ export function ProjectPermissions({
                   允许项目本地站点
                 </label>
               )}
+              <label className="check">
+                <input type="checkbox" checked={sites.publicWeb} onChange={(e) => {
+                  change();
+                  setBrowsers({ ...browsers, [key]: { ...sites, publicWeb: e.target.checked } });
+                }} />
+                自动允许公开 HTTPS 网站
+              </label>
               <label className="field">
                 允许访问的 HTTPS 网站
                 <textarea
@@ -185,7 +193,7 @@ export function ProjectPermissions({
                 />
               </label>
               <p className="hint">
-                每行一个来源，可包含端口。子域名、登录跳转和页面依赖的网站需分别填写。
+                {sites.publicWeb ? "此模式允许访问公开 HTTPS 网站。关闭后恢复使用下列名单。" : "每行一个来源，可包含端口。子域名、登录跳转和页面依赖的网站需分别填写。"}
               </p>
             </fieldset>
           ))}

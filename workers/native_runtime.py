@@ -96,6 +96,7 @@ def native_runtime(
     *,
     preserve_paths: bool = False,
     writable: bool = False,
+    effort: str | None = None,
 ) -> Generator[
     tuple[Callable[[list[str]], list[str]], dict[str, StdioTool]], None, None
 ]:
@@ -191,6 +192,7 @@ def native_runtime(
             "-I",
             "/opt/native-env.py",
             agent.model_origin or "",
+            effort or "",
             *runner,
         ]
     policy = ROOT / "config/gemini-readonly.toml"

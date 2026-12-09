@@ -13,8 +13,12 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from mcp import ClientSession, McpError, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from core.project_permissions import allows_navigation, session_permissions
-from tools.browser.server import browser_arguments, effective_sites
+from core.project_permissions import session_permissions
+from tools.browser.server import (
+    browser_arguments,
+    effective_sites,
+    permitted_navigation,
+)
 from tools.linux_runtime import isolated_command, socket_directory
 
 from .xfce_browser import SOCKET_NAME
@@ -59,7 +63,8 @@ async def serve(home: Path, arguments: list[str]) -> None:
         socket_directory(home) as socket_dir,
         socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener,
     ):
-        origins = effective_sites(browser, permissions).allowed
+        sites = effective_sites(browser, permissions)
+        origins = sites.allowed
         listener.bind(str(socket_dir / address.name))
         listener.listen(4)
         listener.setblocking(False)
@@ -80,7 +85,7 @@ async def serve(home: Path, arguments: list[str]) -> None:
                                 if origins and packet == b"\n"
                                 else packet.decode()
                             )
-                            if not allows_navigation(url, origins):
+                            if not await permitted_navigation(url, origins, sites.public_web):
                                 await loop.sock_sendall(peer, b"denied")
                                 continue
                             if client is None:

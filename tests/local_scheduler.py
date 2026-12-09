@@ -15,6 +15,7 @@ from core.documents import Document, document, load_document, string_field
 from core.locks import ResourceBusy
 from core.project_budget import ProjectBudget, ProjectLimits
 from core.project_models import ProjectModels
+from core.project_workers import ProjectWorkers
 from core.resources import use_resource
 from core.team_policy import Management
 from tests.gui import chrome_executable
@@ -178,7 +179,7 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
 
         with platform() as (origin, _, calls):
             gateway = Gateway(self.db, cfg, policy, access, Bot("fixture", origin))
-            submit = message(1, "/fix repair calculation")
+            submit = message(1, "/json /fix repair calculation")
             gateway.message(submit)
             gateway.message(submit)
             self.assertEqual(
@@ -265,6 +266,11 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
         from core.project_skills import Package, ProjectSkills
 
         ctx = self.config.context(self.project, "fixed-skills")
+        key = ProjectWorkers.key(self.project, ctx.project)
+        _ = self.db.project_workers.insert_one({"_id": key, "workers": {
+            "codex": {"model": "write-model", "effort": "high"},
+            "claude": {"model": "review-model", "effort": "low"},
+        }})
         package = Package.read(
             b"---\nname: repo-style\ndescription: Project conventions\n---\nUse stable labels.\n",
             archive=False,
@@ -276,12 +282,19 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             assert "Use stable labels." in sys.stdin.read()
             assert Path("/opt/project-skills/repo-style/SKILL.md").is_file()
             engine = Path(sys.argv[0]).name
+            if engine == "codex":
+                assert sys.argv[sys.argv.index("--model") + 1] == "write-model"
+                assert 'model_reasoning_effort="high"' in sys.argv
+            else:
+                assert sys.argv[sys.argv.index("--model") + 1] == "review-model"
+                assert sys.argv[sys.argv.index("--effort") + 1] == "low"
         """).strip()
         for engine in ("codex", "claude"):
             executable = self.root / "bin" / engine
             original = executable.read_text()
             _ = executable.write_text(original.replace("engine = Path(sys.argv[0]).name", checks))
         run = self.submit("fixed-skills")
+        _ = self.db.project_workers.update_one({"_id": key}, {"$set": {"workers": {}}})
         self.assertEqual(self.cli("work", "--once")["run_id"], run)
         self.assertEqual(self.cli("run", run)["status"], "review_received")
 

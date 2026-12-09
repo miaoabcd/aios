@@ -36,11 +36,14 @@ for line in sys.stdin:
         send(id=i,result={})
     elif method=="account/read":
         if p["refreshToken"]:
-            assert (home/"only-host").is_file()
+            assert not (home/"only-host").exists()
+            assert not (home/"config.toml").exists()
+            (home/"config.toml").write_text('model_reasoning_effort = "low"')
             (home/"auth.json").write_text("fixture")
         send(id=i,result={"account": {"type":"chatgpt"}})
     elif method=="thread/start":
         assert p["ephemeral"] and p["environments"]==[] and p["approvalPolicy"]=="never" and p["sandbox"]=="read-only"
+        assert p["config"]["model_reasoning_effort"] == "medium"
         assert not (home/"only-host").exists()
         assert (home/"auth.json").read_text() in ("fixture","stale")
         model=p["model"]
@@ -71,6 +74,7 @@ for line in sys.stdin:
         login.mkdir(parents=True)
         (login / "auth.json").touch(mode=0o600)
         _ = (login / "auth.json").write_text("stale")
+        _ = (login / "config.toml").write_text('model_reasoning_effort = "xhigh"')
         (login / "only-host").touch()
         exe = self.root / "codex"
         _ = exe.write_text(self.fixture)
@@ -126,6 +130,7 @@ for line in sys.stdin:
                 )
             )
             self.assertEqual((login / "auth.json").read_text(), "fixture")
+            self.assertEqual((login / "config.toml").read_text(), 'model_reasoning_effort = "xhigh"')
             with self.assertRaises(WaitingMaster):
                 _ = manager.decide(
                     "restricted",

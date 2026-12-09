@@ -3,11 +3,17 @@
 import asyncio
 import json
 from collections import deque
-from pathlib import Path
+from functools import partial
 
 from core.documents import Document, document, is_document, load_document, string_field
-from core.native_login import login_path, private_login
-from core.planning_cli import CliFault, cli_process, planning_message, planning_prompt
+from core.planning_cli import (
+    PLANNING_EFFORT,
+    CliFault,
+    cli_process,
+    planning_login,
+    planning_message,
+    planning_prompt,
+)
 from core.team_policy import Profile
 
 HOSTS = ("chatgpt.com",)
@@ -26,18 +32,6 @@ DISABLED = (
     "image_generation",
     "skill_search",
 )
-
-
-def login_file() -> Path:
-    login = login_path("codex")
-    if not private_login(login):
-        raise CliFault("AUTH_REQUIRED")
-    return login
-
-
-def codex_login(home: Path) -> list[str]:
-    (home / ".codex").mkdir(mode=0o700)
-    return ["--ro-bind", str(login_file()), "/home/desktop/.codex/auth.json"]
 
 
 def failure(error: object) -> CliFault:
@@ -136,14 +130,11 @@ def server_arguments() -> list[str]:
 
 async def refresh_login(profile: Profile) -> None:
     # Only the native account RPC can renew the shared login. This process receives no task.
-    def account_store(_: Path) -> list[str]:
-        return ["--bind", str(login_file().parent), "/home/desktop/.codex"]
-
     async with cli_process(
         profile.codex_executable,
         (*HOSTS, "auth.openai.com"),
         server_arguments(),
-        account_store,
+        partial(planning_login, engine="codex", renew=True),
     ) as proc:
         rpc = Protocol(proc)
         await rpc.initialize()
@@ -154,7 +145,7 @@ async def decision(
     profile: Profile, instruction: str, prompt: str
 ) -> tuple[str, int | None, str]:
     async with cli_process(
-        profile.codex_executable, HOSTS, server_arguments(), codex_login
+        profile.codex_executable, HOSTS, server_arguments(), partial(planning_login, engine="codex", renew=False)
     ) as proc:
         rpc = Protocol(proc)
         await rpc.initialize()
@@ -165,6 +156,7 @@ async def decision(
             {
                 "model": profile.model,
                 "modelProvider": "openai",
+                "config": {"model_reasoning_effort": PLANNING_EFFORT},
                 "cwd": "/job",
                 "baseInstructions": instruction,
                 "ephemeral": True,

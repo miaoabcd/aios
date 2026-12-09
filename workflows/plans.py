@@ -302,7 +302,8 @@ class LocalPlanSubmission:
             self.budget.model_policy().check_data("internal")
         roster = (ProjectWorkers.model_validate({"workers": saved.get("project_workers")}) if saved
                   else ProjectWorkers.load(self.db, context.project_id, context.project))
-        workers = {name: worker for name, worker in self.workers.items() if roster.includes(name)}
+        workers = {name: worker for name, worker in self.workers.items()
+                   if roster.includes(name) and roster.supports_effort(name, worker.engine)}
 
         def choose(step: PlanTask) -> str:
             preferred = step.worker_name()
@@ -360,7 +361,7 @@ class LocalPlanSubmission:
             self.budget.reserve(run_id + "/admission")
             try:
                 initial: Document = {"queue": {"state": "queued", "created": time.time()}} if self.queue_spec is not None else {}
-                _ = self.runs.insert_one({**record, "worker_engines": worker_engines, "project_workers": roster.workers, **initial})
+                _ = self.runs.insert_one({**record, "worker_engines": worker_engines, "project_workers": roster.model_dump(mode="json")["workers"], **initial})
             except DuplicateKeyError:
                 previous = replay()
                 if previous is None:

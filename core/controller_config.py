@@ -4,14 +4,14 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from pymongo.database import Database
 
 from core.documents import Document, string_field
 from core.emergency import check_restore_files, state_dir
-from core.project_permissions import BrowserSites, Permissions
+from core.project_permissions import BrowserSites, Permissions, https_origin
 from core.resources import DEFAULT_DESKTOP_APPS, DesktopApp, default_resource_root
 from workers.mcp import StdioTool
 from workflows.pipeline import LocalWorker, Role
@@ -29,12 +29,19 @@ class WorkerConfig(BaseModel):
     roles: frozenset[Role]
 
 
+class BrowserProbe(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    origin: Annotated[str, AfterValidator(https_origin)]
+    title: str = Field(min_length=1, max_length=256)
+
+
 class BrowserBinding(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     root: Path
     chrome: Path
     site: Path | None = None
     origin: str | None = None
+    schedule_probe: BrowserProbe | None = None
     persistent: bool = False
     display: int | None = None
     authority: Path | None = None

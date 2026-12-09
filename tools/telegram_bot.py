@@ -23,11 +23,21 @@ from core.browser_access import SitePermissionsBusy
 from core.control import Access, Control, membership_access, private_file
 from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
-from core.emergency import EmergencyStop, check_running, epoch, private_state_dir
+from core.emergency import (
+    EmergencyStop,
+    action_window,
+    check_running,
+    epoch,
+    private_state_dir,
+)
 from core.locks import ResourceBusy, locked
+from core.model_manager import WaitingMaster
 from core.project_budget import ProjectLimitReached
+from core.project_management import edit_project
 from core.project_models import ProjectDataDenied, ProjectModels
-from core.project_permissions import SiteCapacity
+from core.project_overview import project_overview
+from core.project_permissions import SiteCapacity, project_permissions
+from core.project_products import ProductConflict
 from core.project_schedules import ScheduleConflict
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
@@ -45,18 +55,24 @@ from tools.skill_sources import download, github_package
 from tools.telegram_ingress import TelegramRoutes, receive_update
 from tools.telegram_permissions import manage_permissions
 from tools.telegram_reply import build_reply
-from tools.telegram_schedules import schedule_command
+from tools.telegram_schedules import schedule_command, topic_command
+from tools.telegram_text import (
+    page_text,
+    project_question,
+    raw_request,
+    readable,
+)
 from workflows.plans import ResultVerificationError
 from workflows.verification import RecoveryError, VerifierError
 
 _DENIED = "请求未获受理，请核对权限、项目和当前状态。发送 /help 查看用法。"
-_ADMIN_COMMANDS = ("/new", "/members", "/assign", "/unassign", "/stopall", "/permissions")
+_ADMIN_COMMANDS = ("/new", "/members", "/assign", "/unassign", "/stopall", "/permissions", "/purpose", "/manage")
 _APPROVAL_PAGE_BYTES = 8 * 1024 * 1024
 _PENDING_REPLY: Document = {"$or": [
     {"status": "PREPARED", "send_after": {"$exists": True}},
-    {"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+    {"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"]}},
 ]}
-_CHAT_ORDER_INDEX = "pending_chat_order"
+_CHAT_ORDER_INDEX = "pending_chat_order_v2"
 
 
 def _compact_json(value: object, *, sort_keys: bool = False) -> str:
@@ -109,9 +125,12 @@ def _manual_result(control: Control, project: str, run: str, chat: int) -> objec
         return f"成果未通过核验。请核对执行证据后重新获取结果。\n任务 {run}"
 
 
-def _command_reply(address: Document, cmd: str, result: object, *, as_document: bool = False) -> Document:
-    if isinstance(result, str):
+def _command_reply(address: Document, cmd: str, result: object, *, raw: bool = False,
+                   as_document: bool = False, page: int = 1, run: str = "") -> Document:
+    if isinstance(result, str) and not raw:
         body = result
+    elif not raw:
+        body = readable(cmd, result)
     elif cmd in ("/approval", "/approvals"):
         body = _compact_json(result)
         if len(body) <= 3500:
@@ -122,8 +141,10 @@ def _command_reply(address: Document, cmd: str, result: object, *, as_document: 
         body = json.dumps(result, ensure_ascii=False, default=str, indent=2)
     if cmd == "/screenshot" and isinstance(result, str):
         return {**address, "method": "sendPhoto", "photo": result}
-    if as_document or len(body) > 3500:
-        caption = cmd
+    if not raw and (cmd == "/project" or (cmd == "/result" and run)):
+        body = page_text(body, page, "/result " + run if cmd == "/result" else cmd)
+    if as_document or len(body.encode("utf-16-le")) > 7000:
+        caption = cmd if raw else body[:360] + "\n… 完整内容见纯文本附件。"
         if cmd in ("/approval", "/approvals") and is_document(result) and isinstance(result.get("next"), str):
             caption += "\n下一页：" + string_field(result, "next")
         return {
@@ -133,7 +154,7 @@ def _command_reply(address: Document, cmd: str, result: object, *, as_document: 
             "document": {
                 "filename": "permissions.txt"
                 if cmd == "/permissions"
-                else "details.json",
+                else ("details.json" if raw else "details.txt"),
                 "content": body,
             },
         }
@@ -149,7 +170,8 @@ def _referenced_reply(control: Control, project: str, chat: int, address: Docume
         _ = control.config(project)
     else:
         if is_document(result) and _matches_result(ref, result):
-            return _command_reply(address, "/result", result, as_document=True)
+            return _command_reply(address, "/result", result, raw=ref.get("raw", True) is True,
+                                  as_document="raw" not in ref, page=int(str(ref.get("page", 1))), run=run)
     return _command_reply(address, "/result", f"原成果内容已变更或未通过核验。请重新发送 /result {run} 获取可核验的结果。")
 
 
@@ -204,7 +226,9 @@ def _skill_list(ctl: Control, project: str) -> str:
 def _command_help(ctl: Control, chat: int) -> str:
     lines = [
         "用 /projects 查看可用项目，用 /use <项目> 切换。普通用户可选择超级用户已分配的项目。",
-        "选好项目后，直接发送任务描述即可，例如「整理上月报表并列出三项主要变化」。",
+        "用 /project 或直接问「这个项目做什么、有哪些 Worker 和定时任务？」查看项目现况。/project 2 查看下一页。",
+        "默认直接回复正文。要看原始数据，发送 /json /project 或 /json /result <任务ID>。",
+        "已登记的项目交付品可直接说「写一篇短帖」。其他项目成品用 /deliver files <要求> 或 /deliver report <独立报告要求>。日常问答直接回复。",
         "",
         "选择团队和工具",
         "/skills 查看全局技能，有当前项目时也列出项目技能。/skill_install <GitHub 地址> 安装，或发送 SKILL.md、ZIP 附件并填写说明 /skill_install。/skill_remove <名称> 卸载。",
@@ -213,8 +237,9 @@ def _command_help(ctl: Control, chat: int) -> str:
         "/resource 查看浏览器和桌面资源，/resource <资源> 选择，/resource auto 恢复自动选择。",
         "",
         f"/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 {DEFAULT_TASK_DATA_CLASS}。",
-        "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划。",
+        "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划；/schedule weekly 名称 2,5 HH:MM 时区 任务说明 创建每周计划。",
         "/schedule show|pause|resume|delete 名称 查看、暂停、恢复或删除。",
+        "/topics 查看当前项目的共享长文主题。项目成员可发 /topic 1 后直接描述主题，或用 /topic clear 1 清空。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
         "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
@@ -233,6 +258,9 @@ def _command_help(ctl: Control, chat: int) -> str:
             [
                 "",
                 "管理员命令",
+                "/manage worker <实例> <调整要求> 或 /manage schedule <共享计划名> <调整要求>，由主控修改当前项目的配置。",
+                "/schedules shared 查看共享计划，/schedule shared show <名称> 查看详情。",
+                "/purpose <公开用途说明> 设置当前项目简介，对项目成员和规划模型可见。",
                 "/new <名称> 创建项目，/members <项目> 查看可分配的用户。",
                 "/assign <项目> <用户ID> 分配项目，/unassign <项目> <用户ID> 收回项目。",
                 "/permissions 查看项目允许的网站和桌面应用。",
@@ -501,11 +529,21 @@ class Gateway:
         signature = hashlib.sha256(signed.encode()).hexdigest()
         projects = control.projects()
         project, prefs = self.chat_preferences(control, chat, projects)
-        parts = text.strip().split(maxsplit=1)
+        body = text.strip()
+        wrapper = body.split(maxsplit=1)
+        raw = wrapper[0].lower() == "/json" or (not body.startswith("/") and raw_request(body))
+        if wrapper[0].lower() == "/json":
+            body = wrapper[1] if len(wrapper) == 2 else "/project"
+        parts = body.split(maxsplit=1)
         cmd, args = parts[0], parts[1].strip() if len(parts) > 1 else ""
+        if not cmd.startswith("/") and is_document(prefs.get("topic_edit")):
+            cmd, args = "/topic", "reply " + body
+        elif not cmd.startswith("/") and project_question(body, project):
+            cmd, args = "/project", ""
         if not cmd.startswith("/"):
             # Pin the grade for retries of an interrupted plain-text message.
             prefs["data_class"] = DEFAULT_TASK_DATA_CLASS
+        prefs["raw_reply"] = raw
         address: Document = {
             "chat_id": chat,
             "reply_parameters": {"message_id": number},
@@ -519,8 +557,10 @@ class Gateway:
             "prefs": prefs, "bot_id": self.access.bot_id, "chat": chat, "number": number,
             "principal": control.actor.principal, "command": cmd if cmd.startswith("/") else "",
             "target": args if cmd == "/use" else "",
-            "reply_project": reply_project,
+            "reply_project": reply_project, "raw_reply": raw,
         }
+        if cmd in ("/schedule", "/schedules") and args.split()[:1] == ["shared"]:
+            record["admin_reply"] = True
         if reply_project in projects:
             try:
                 workspace = control.config(reply_project).projects[reply_project].project
@@ -528,6 +568,15 @@ class Gateway:
                 pass
             else:
                 record["workspace_key"] = ProjectWorkers.key(reply_project, workspace)
+        manage = cmd == "/manage" and bool(project) and control.actor.admin and len(args.split(maxsplit=2)) == 3
+        if manage:
+            try:
+                check_running()
+            except EmergencyStop:
+                manage = False
+                rejected_install = "控制器已暂停，配置未获受理。"
+        if manage:
+            record.update(status="MANAGE_QUEUED", manage_epoch=epoch(), instruction=args)
         if install:
             record.update(
                 status="INSTALL_QUEUED", install_epoch=epoch(), url=args,
@@ -545,14 +594,21 @@ class Gateway:
                         rejected_install = "安装未受理，请核对项目权限及控制器状态。"
                         record["status"] = "STARTED"
                 _ = self.db.bot_commands.insert_one(record)
-            if install:
+            if install or manage:
                 return
         except DuplicateKeyError:
             row = self.db.bot_commands.find_one({"_id": source, "hash": signature})
-            if not row or row["status"] in ("RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING"):
+            if not row or row["status"] in ("RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"):
                 return
             if row.get("principal", control.actor.principal) != control.actor.principal:
                 return
+            if not parts[0].startswith("/"):
+                if row.get("command") == "/project":
+                    cmd, args = "/project", ""
+                elif row.get("command") == "/topic":
+                    cmd, args = "/topic", "reply " + body
+                else:
+                    cmd, args = parts[0], parts[1] if len(parts) > 1 else ""
             if "bot_id" not in row:
                 _ = self.db.bot_commands.update_one(
                     {"_id": source, "bot_id": {"$exists": False}},
@@ -570,7 +626,7 @@ class Gateway:
                             {"$set": {"send_after": (receipt or {}).get("retry_at", time.time())}},
                         )
                 return
-            if cmd.startswith("/") and cmd not in ("/fix", "/task", "/result"):
+            if cmd.startswith("/") and cmd not in ("/fix", "/task", "/deliver", "/result"):
                 reply = {
                     **address,
                     "method": "sendMessage",
@@ -584,20 +640,29 @@ class Gateway:
             project = string_field(row, "project")
             prefs = document(row["prefs"])
         result_ref: Document | None = None
+        page = 1
         try:
+            if cmd in ("/project", "/result"):
+                options = args.split()
+                if cmd == "/project" and options:
+                    page = int(args)
+                elif cmd == "/result" and len(options) == 2:
+                    args, page = options[0], int(options[1])
+                if not 1 <= page <= 100000:
+                    raise ValueError("Invalid page")
             result = rejected_install or self.command(
                 control, chat, number, project, prefs, cmd, args, update, assignment
             )
-            reply = _command_reply(address, cmd, result)
-            if cmd == "/result" and reply["method"] == "sendDocument" and is_document(result):
-                result_ref = {"run": args, "evidence_sha256": _result_evidence(result)}
-        except (SkillError, ProjectDataDenied, ScheduleConflict, SiteCapacity, SitePermissionsBusy) as exc:
+            reply = _command_reply(address, cmd, result, raw=raw, page=page, run=args)
+            if cmd == "/result" and is_document(result) and (reply["method"] == "sendDocument" or page > 1 or "\n\n继续阅读：" in str(reply.get("text", ""))):
+                result_ref = {"run": args, "evidence_sha256": _result_evidence(result), "raw": raw, "page": page}
+        except (SkillError, ProjectDataDenied, ProductConflict, ScheduleConflict, SiteCapacity, SitePermissionsBusy) as exc:
             reply = {**address, "method": "sendMessage", "text": str(exc)}
         except ProjectLimitReached as exc:
             reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
         except (ValueError, PermissionError, KeyError):
             reply = {**address, "method": "sendMessage", "text": _DENIED}
-        is_task = cmd in ("/fix", "/task") or not cmd.startswith("/")
+        is_task = cmd in ("/fix", "/task", "/deliver") or not cmd.startswith("/")
         if (prepared := self.prepare(source, reply, result_ref=result_ref)) and not defer_reply:
             self.replay(prepared, chat, cmd, args, verified_reply=reply, initial_draft=is_task)
 
@@ -606,11 +671,13 @@ class Gateway:
     ) -> Document | None:
         fields: Document = {"status": "PREPARED", "reply": reply, "send_after": time.time(), "receipt_only": receipt_only}
         if result_ref is not None:
-            attachment = document(reply["document"])
             fields["result_ref"] = result_ref
-            fields["reply"] = {**reply, "document": {"filename": attachment["filename"]}}
+            if is_document(attachment := reply.get("document")):
+                fields["reply"] = {**reply, "document": {"filename": attachment["filename"]}}
+            else:
+                fields["reply"] = {**reply, "text": ""}
         return self.db.bot_commands.find_one_and_update(
-            {"_id": source, "status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+            {"_id": source, "status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_APPLYING"]}},
             {"$set": fields}, return_document=ReturnDocument.AFTER,
         )
 
@@ -677,11 +744,11 @@ class Gateway:
                 if cmd in ("/help", "/start"):
                     reply = _command_reply(address, cmd, _command_help(control, chat))
                 elif cmd == "/projects":
-                    reply = _command_reply(address, cmd, _project_list(control, control.projects()))
+                    reply = _command_reply(address, cmd, _project_list(control, control.projects()), raw=row.get("raw_reply") is True)
                 elif cmd == "/skills":
-                    reply = _command_reply(address, cmd, _skill_list(control, selected))
+                    reply = _command_reply(address, cmd, _skill_list(control, selected), raw=row.get("raw_reply") is True)
                 elif reply.get("text") != _DENIED:
-                    if cmd in _ADMIN_COMMANDS:
+                    if cmd in _ADMIN_COMMANDS or row.get("admin_reply") is True:
                         control.admin()
                     if unknown_target:
                         # Older scheduled admin replies did not persist their target.
@@ -709,6 +776,41 @@ class Gateway:
                 if self.db.bot_jobs.find_one({"_id": f"tg-{self.access.bot_id}-{chat}-{number}", "done": {"$ne": True}}, {"_id": 1}):
                     _ = self.deliver(f"draft/{chat}/{number}", {"method": "sendMessageDraft", "chat_id": chat,
                                                               "draft_id": number, "text": "正在核对任务状态。"})
+
+    def manage_next(self) -> bool:
+        rows = self.db.bot_commands
+        row = rows.find_one_and_update(
+            {"bot_id": self.access.bot_id, "status": {"$in": ["MANAGE_QUEUED", "MANAGE_APPLYING"]}},
+            {"$set": {"status": "MANAGE_APPLYING"}}, sort=[("number", 1), ("_id", 1)],
+        )
+        if row is None:
+            return False
+        source = string_field(row, "_id")
+        chat = TypeAdapter(int).validate_python(row["chat"])
+        try:
+            ctl = self.control(chat)
+            if row["principal"] != ctl.actor.principal:
+                raise PermissionError("Management identity changed")
+            if row["status"] == "MANAGE_APPLYING":
+                text = "上次配置操作中断。请用 /project 查看当前设置，再决定是否重新发送。"
+            else:
+                check_running()
+                text = edit_project(ctl, string_field(row, "project"), string_field(row, "instruction"),
+                                    f"manage-{self.access.bot_id}-{chat}-{row['number']}",
+                                    workspace=string_field(row, "workspace_key"),
+                                    started=TypeAdapter(int).validate_python(row["manage_epoch"]))
+        except (ScheduleConflict, ProjectDataDenied) as exc:
+            text = str(exc)
+        except WaitingMaster:
+            text = "主控模型暂不可用，请稍后再发送配置要求。"
+        except ProjectLimitReached:
+            text = "主控调用已达项目额度，请在额度恢复后重试。"
+        except (PermissionError, ValueError, KeyError, OSError):
+            text = "配置未获受理，请核对项目、Worker 或共享计划后重试。"
+        reply: Document = {"chat_id": chat, "reply_parameters": {"message_id": row["number"]}, "method": "sendMessage",
+                           "text": page_text(text, 1, "/project")}
+        _ = self.prepare(source, reply)
+        return True
 
     def install_next(self) -> bool:
         """One process under the exclusive bot lock runs a single installer."""
@@ -816,7 +918,7 @@ class Gateway:
                 pref,
                 {
                     "$set": {"project": args},
-                    "$unset": {"resource": "", "permission_view": "", "agent": "", "agent_role": ""},
+                    "$unset": {"resource": "", "permission_view": "", "agent": "", "agent_role": "", "topic_edit": ""},
                 },
                 upsert=True,
             )
@@ -827,8 +929,34 @@ class Gateway:
             if ctl.actor.admin:
                 return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
             return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
+        if cmd == "/manage":
+            ctl.admin()
+            return "用法：/manage worker <实例> <调整要求> 或 /manage schedule <共享计划名> <调整要求>。"
+        if cmd == "/purpose":
+            ctl.admin()
+            if not args or len(args) > 1200:
+                return "用法：/purpose <供项目成员和规划模型读取的公开用途说明，最多 1200 字>。"
+            with membership_access(ctl.actor.principal, project, shared=True), action_window():
+                key = ProjectWorkers.key(project, ctl.context(project).project)
+                _ = ctl.db.project_briefs.update_one({"_id": key}, {"$set": {"purpose": args}}, upsert=True)
+            return f"已更新 {project} 的项目用途。"
+        if cmd == "/project":
+            cfg = ctl.config(project)
+            view = project_overview(ctl.db, cfg.context(project, "overview"), ctl.policy)
+            defaults = cfg.gui_permissions(project)
+            if defaults.browsers or defaults.desktops:
+                permissions = project_permissions(cfg.permission_root(project), cfg.permission_project(project), defaults, None).permissions
+                view["resources"] = {
+                    **{k: ("可访问公开网站" if v.public_web else "按来源白名单") for k, v in permissions.browsers.items()},
+                    **{k: "、".join(v) or "未开放应用" for k, v in permissions.desktops.items()},
+                }
+            else:
+                view["resources"] = {}
+            return view
         if cmd in ("/schedule", "/schedules"):
             return schedule_command(ctl, project, cmd, args)
+        if cmd in ("/topic", "/topics"):
+            return topic_command(ctl, project, pref_id, prefs, cmd, args)
         if cmd == "/skill_install":
             return "请提供 GitHub 地址，或发送带 /skill_install 说明的 SKILL.md、ZIP 附件并填写说明 /skill_install。"
         if cmd == "/skill_remove":
@@ -886,7 +1014,7 @@ class Gateway:
                         "from": {"id": chat, "is_bot": False},
                         "chat": {"id": chat, "type": "private"},
                         "message_id": number,
-                        "text": original["text"],
+                        "text": "/fix " + args if prefs.get("raw_reply") else original["text"],
                     },
                 }
                 receipt = receive_update(self.db, routes, minimal)
@@ -900,7 +1028,7 @@ class Gateway:
                             "project": project,
                             "principal": ctl.actor.principal,
                             "workspace_key": ProjectWorkers.key(project, ctx.project),
-                            "bot_id": self.access.bot_id,
+                            "bot_id": self.access.bot_id, "raw_reply": prefs.get("raw_reply") is True,
                         }
                     },
                     upsert=True,
@@ -934,7 +1062,7 @@ class Gateway:
                 "tasks": ctl.task_count(project),
             }
         if cmd == "/tasks":
-            return ctl.tasks(project)
+            return ctl.tasks(project, summary=prefs.get("raw_reply") is not True)
         if cmd == "/status":
             return ctl.task(project, args, "status")
         if cmd == "/logs":
@@ -1025,11 +1153,23 @@ class Gateway:
                 )
                 .limit(100)
             )
-        if cmd == "/task":
+        if cmd == "/deliver":
+            parts = args.split(maxsplit=1)
+            if len(parts) != 2 or parts[0] not in ("files", "report"):
+                return "用法：/deliver files <要交付的文件及要求> 或 /deliver report <要交付的独立文字报告>。"
+            grade_or_text = parts[1].split(maxsplit=1)
+            if grade_or_text[0] in ("public", "internal", "restricted"):
+                if len(grade_or_text) == 1:
+                    return "请在资料等级后写明要交付的成品。"
+                grade, objective = grade_or_text
+            else:
+                grade, objective = DEFAULT_TASK_DATA_CLASS, parts[1]
+            task: Document = {"objective": objective, "deliverable_kind": parts[0], "data_class": grade}
+        elif cmd == "/task":
             parts = args.split(maxsplit=1)
             if len(parts) != 2 or parts[0] not in ("public", "internal", "restricted"):
                 return "用法：/task <public|internal|restricted> <任务说明>"
-            task: Document = {"objective": parts[1], "data_class": TypeAdapter(DataClass).validate_python(parts[0])}
+            task = {"objective": parts[1], "data_class": TypeAdapter(DataClass).validate_python(parts[0])}
         elif cmd.startswith("/"):
             return "未知命令。发送 /help 查看可用命令。"
         else:
@@ -1048,7 +1188,12 @@ class Gateway:
         if "mode" in prefs:
             task["mode"] = prefs["mode"]
         if "agent" in prefs:
-            kind = TeamRequest.model_validate(task).task_kind()
+            routed = TeamRequest.model_validate(task)
+            if not prefs.get("agent_role") and not routed.kind and not routed.resources:
+                product = ctl.products(project).match(routed)
+                if product is not None:
+                    routed = product.commission(routed)
+            kind = routed.task_kind()
             role = prefs.get("agent_role") or (
                 "engineer"
                 if kind in ("small_change", "development", "bug")
@@ -1069,12 +1214,17 @@ class Gateway:
                         "principal": ctl.actor.principal,
                         "workspace_key": ProjectWorkers.key(project, ctl.context(project, request).project),
                         "bot_id": self.access.bot_id,
-                        "kind": "team",
+                        "kind": "team", "raw_reply": prefs.get("raw_reply") is True,
                     }
                 },
                 upsert=True,
             )
-        return "已收到任务请求。\n任务 " + string_field(status, "run_id")
+        run = string_field(status, "run_id")
+        intake = self.db.team_requests.find_one(
+            {"_id": run, "principal_id": ctl.actor.principal, "project_id": project}, {"project_product": 1}
+        ) or {}
+        label = intake.get("project_product")
+        return "已收到任务请求。" + (f"本次交付品：{label}。" if label else "") + "\n任务 " + run
 
     def routes(self, ctl: Control, chat: int, project: str) -> TelegramRoutes:
         return TelegramRoutes.model_validate(
@@ -1113,7 +1263,7 @@ class Gateway:
             cmd = string_field(row, "command")
             target = row.get("target")
             self.replay(row, chat, cmd, target if isinstance(target, str) and target else None,
-                        initial_draft=cmd in ("", "/task", "/fix") and not row.get("receipt_only"))
+                        initial_draft=cmd in ("", "/task", "/deliver", "/fix") and not row.get("receipt_only"))
             batch -= 1
             chats.append(chat)
 
@@ -1159,21 +1309,24 @@ class Gateway:
                 terminal = self.db.workflow_runs.find_one(
                     {"_id": ctx.run_id, "queue.state": "done"}, {"_id": 1}
                 ) is not None
+                final_result = False
                 if row.get("kind") == "team":
                     report = ctl.team(project, req).result()
                     terminal = terminal or report.get("status") == "cancelled"
                     if report.get("status") == "completed":
-                        reply = {
-                            **address,
-                            "method": "sendDocument",
-                            "caption": "成果材料已核验。",
-                            "document": {
-                                "filename": "result.json",
-                                "content": json.dumps(
-                                    report, ensure_ascii=False, indent=2
-                                ),
-                            },
-                        }
+                        final_result = True
+                        terminal = True
+                        reply = _command_reply(address, "/result", report, raw=row.get("raw_reply") is True,
+                                               as_document=row.get("raw_reply") is True, run=ctx.run_id)
+                    elif report.get("status") == "changes_required" and report.get("mode") == "editorial":
+                        drive = report.get("google_drive")
+                        archiving = is_document(drive) and drive.get("review_status") == "rejected" and drive.get("state") in ("pending", "retry")
+                        terminal = final_result = not archiving
+                        if archiving:
+                            reply = {**address, "method": "sendMessage",
+                                     "text": f"审核失败，正在归档最终退稿。查看原因：/result {ctx.run_id}"}
+                        else:
+                            reply = _command_reply(address, "/result", report, raw=row.get("raw_reply") is True, run=ctx.run_id)
                     elif report.get("status") == "waiting_site":
                         site = document(report["site"])
                         snapshot = document(site["snapshot"])
@@ -1193,11 +1346,17 @@ class Gateway:
                         }
                 else:
                     reply = build_reply(self.db, self.routes(ctl, chat, project), req, raise_verification=True)
+                    if reply["method"] == "sendDocument":
+                        final_result = True
+                        if not row.get("raw_reply"):
+                            report = load_document(string_field(document(reply["document"]), "content"))
+                            reply = _command_reply(address, "/result", report, run=ctx.run_id)
                     if row.get("admission_refused") and not self.db.workflow_runs.find_one({"_id": ctx.run_id}, {"_id": 1}):
                         terminal = True
                         if not self.db.user_requests.find_one({"_id": req, "worker_blocker": {"$exists": True}}, {"_id": 1}):
                             reply = {**address, "method": "sendMessage", "text": f"计划未受理，请核对项目和 Worker 设置。\n任务 {ctx.run_id}"}
             except (RecoveryError, VerifierError, ValueError, KeyError, OSError) as exc:
+                final_result = False
                 terminal = False
                 verification_pending = True
                 text = "成果验证器运行异常" if isinstance(exc, VerifierError) else "任务或成果未能通过核验"
@@ -1205,7 +1364,7 @@ class Gateway:
                     **address, "method": "sendMessage",
                     "text": text + "，已暂缓交付，将自动复核。",
                 }
-            if reply["method"] == "sendMessage" and isinstance(
+            if not final_result and reply["method"] == "sendMessage" and isinstance(
                 sent.get("message_id"), int
             ):
                 _ = reply.pop("reply_parameters", None)
@@ -1228,8 +1387,8 @@ class Gateway:
                 fingerprint = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
                 attachment = reply["method"] == "sendDocument"
                 version = int(str(row.get("notice_version", 0)))
-                key = req + "/result" if attachment else f"{req}/notice/{version + 1}/{fingerprint}"
-                if attachment:
+                key = req + "/result" if final_result or attachment else f"{req}/notice/{version + 1}/{fingerprint}"
+                if final_result or attachment:
                     # Preserve receipts from the content-addressed implementation across upgrades.
                     legacy = self.db.bot_deliveries.find_one({"_id": self.delivery_id(req + "/" + fingerprint)})
                     delivered = string_field(legacy, "status") if legacy else self.deliver(key, reply)
@@ -1380,8 +1539,13 @@ def main() -> None:
                 if not gateway.install_next():
                     _ = finished.wait(1)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            background = (pool.submit(notify), pool.submit(install))
+        def manage() -> None:
+            while not finished.is_set():
+                if not gateway.manage_next():
+                    _ = finished.wait(1)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            background = (pool.submit(notify), pool.submit(install), pool.submit(manage))
             try:
                 while not any(job.done() for job in background):
                     try:

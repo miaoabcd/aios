@@ -17,6 +17,7 @@ type Agent = {
   agent_id: string;
   engine?: string;
   model?: string | null;
+  effort?: string | null;
   roles?: string[];
   eligible_roles?: string[];
   health?: string;
@@ -33,7 +34,11 @@ const COLUMNS: Column<Agent>[] = [
       <div className="grid gap-0.5">
         <span className="mono font-medium">{row.agent_id}</span>
         <span className="hint">
-          {[row.engine, row.model || "CLI 默认模型"]
+          {[
+            row.engine,
+            row.model || "Worker 默认模型",
+            row.effort && `effort ${row.effort}`,
+          ]
             .filter(Boolean)
             .join(" · ")}
         </span>
@@ -95,7 +100,7 @@ export function Agents() {
         {rows.length === 0 && !list.error ? (
           <Empty
             title="此项目没有可用的 Worker"
-            hint="管理员可以在“项目 Worker”中选择本项目使用的 Worker 和模型。"
+            hint="管理员可以在“项目 Worker”中选择实例、模型和推理强度。"
           />
         ) : (
           <>

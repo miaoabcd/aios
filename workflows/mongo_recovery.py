@@ -236,7 +236,10 @@ class MongoFixWorkflow:
                 if worker is None or worker.engine != task["worker_engines"][role]:
                     raise RecoveryError(f"{run_id}: registered {role} engine differs from the admitted plan")
         roster = ProjectWorkers.model_validate({"workers": record.get("project_workers")})
-        workers = {name: replace(worker, model=roster.model_for(name)) for name, worker in self.workers.items() if roster.includes(name)}
+        workers = {
+            name: replace(worker, model=roster.model_for(name), effort=roster.effort_for(name))
+            for name, worker in self.workers.items() if roster.includes(name)
+        }
         result = run_local_fix(
             task["task"], Path(task["project"]), self.log_root,
             source_files=[Path(name) for name in task["sources"]], test_file=Path(task["test"]),
@@ -277,7 +280,7 @@ class MongoFixWorkflow:
         reader = select_worker("reviewer", assignment["id"], self.workers, self.worker_path)
         plan = self.runs.find_one({"_id": run_id}, {"project_workers": 1}) or {}
         roster = ProjectWorkers.model_validate({"workers": plan.get("project_workers")})
-        reader = replace(reader, model=roster.model_for(assignment["id"]))
+        reader = replace(reader, model=roster.model_for(assignment["id"]), effort=roster.effort_for(assignment["id"]))
         if reader.engine != assignment["engine"]:
             raise RecoveryError(f"{run_id}: registered reviewer engine has changed")
 

@@ -97,6 +97,7 @@ class LocalWorker:
     home: Path
     roles: frozenset[Role]
     model: str | None = None
+    effort: str | None = None
 
 
 def select_worker(
@@ -239,7 +240,10 @@ def _checked_sha256(artifact: str, declared: str, **sources: bytes) -> HashCheck
 def request_review(reader: LocalWorker, materials: str, run_dir: Path, worker_path: str,
                     timeout: float, session: NativeSession | None = None) -> WorkerReply:
     run_review = run_claude_review if reader.engine == "claude" else run_codex_review
-    return run_review(materials, run_dir, worker_home=reader.home, worker_path=worker_path, timeout=timeout, session=session, model=reader.model)
+    return run_review(
+        materials, run_dir, worker_home=reader.home, worker_path=worker_path,
+        timeout=timeout, session=session, model=reader.model, effort=reader.effort,
+    )
 
 
 def run_local_fix(
@@ -306,11 +310,15 @@ def run_local_fix(
         instruction = (f"{prompt}{worker_instruction()}\n\nEditable sources: {', '.join(map(str, source_files))}."
                        f" Keep the original test {test_file} unchanged.")
         if writer.engine == "codex":
-            turn = run_codex(instruction, workspace, run_dir, worker_home=writer.home,
-                             worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools, model=writer.model).parse_turn()
+            turn = run_codex(
+                instruction, workspace, run_dir, worker_home=writer.home, worker_path=worker_path,
+                timeout=timeout, session=engineer_session, servers=engineer_tools, model=writer.model, effort=writer.effort,
+            ).parse_turn()
         else:
-            turn = run_claude(instruction, workspace, run_dir, worker_home=writer.home,
-                              worker_path=worker_path, timeout=timeout, session=engineer_session, servers=engineer_tools, model=writer.model)
+            turn = run_claude(
+                instruction, workspace, run_dir, worker_home=writer.home, worker_path=worker_path,
+                timeout=timeout, session=engineer_session, servers=engineer_tools, model=writer.model, effort=writer.effort,
+            )
         if turn.status != "completed":
             return LocalFixResult("implementation_failed", run_dir, before, error=turn.error)
         try:

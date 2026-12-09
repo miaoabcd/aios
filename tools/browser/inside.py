@@ -6,10 +6,13 @@ import os
 import socketserver
 import sys
 import threading
+from contextlib import suppress
 from functools import partial
 
 PROXY_PORT = 8788
 PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
+PUBLIC_SOCKET = "/run/public-browser.sock"
+_active_copies: set[asyncio.Task[None]] = set()
 
 
 def origin_socket(index: int) -> str:
@@ -23,7 +26,39 @@ async def copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> No
             await writer.drain()
     finally:
         if writer.can_write_eof() and not writer.is_closing():
-            writer.write_eof()
+            with suppress(OSError):
+                writer.write_eof()
+
+
+async def relay(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    peer: asyncio.StreamReader, upstream: asyncio.StreamWriter,
+) -> None:
+    streams = (asyncio.create_task(copy(reader, upstream)), asyncio.create_task(copy(peer, writer)))
+    # asyncio keeps only weak references to tasks. CONNECT streams can be idle
+    # while Chromium loads subresources through other connections.
+    _active_copies.update(streams)
+    try:
+        _ = await asyncio.gather(*streams)
+    finally:
+        for task in streams:
+            _ = task.cancel()
+        _ = await asyncio.gather(*streams, return_exceptions=True)
+        _active_copies.difference_update(streams)
+
+
+async def forward_socket(path: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        peer, upstream = await asyncio.open_unix_connection(path)
+        try:
+            await relay(reader, writer, peer, upstream)
+        finally:
+            upstream.close()
+    except OSError:
+        # Chromium can abandon speculative connections while a page is loading.
+        pass
+    finally:
+        writer.close()
 
 
 async def tunnel(
@@ -44,9 +79,7 @@ async def tunnel(
         try:
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
-            _ = await asyncio.gather(
-                copy(reader, remote_writer), copy(remote_reader, writer)
-            )
+            await relay(reader, writer, remote_reader, remote_writer)
         finally:
             remote_writer.close()
     except (
@@ -65,20 +98,8 @@ async def main() -> int:
     destination, *command = sys.argv[1:]
     if destination.startswith("local:"):
 
-        async def forward(
-            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
-            try:
-                peer, upstream = await asyncio.open_unix_connection("/run/origin.sock")
-                try:
-                    _ = await asyncio.gather(copy(reader, upstream), copy(peer, writer))
-                finally:
-                    upstream.close()
-            finally:
-                writer.close()
-
         _ = await asyncio.start_server(
-            forward, "127.0.0.1", int(destination.removeprefix("local:"))
+            partial(forward_socket, "/run/origin.sock"), "127.0.0.1", int(destination.removeprefix("local:"))
         )
     elif destination == "sites":
         split = command.index("--")
@@ -86,7 +107,9 @@ async def main() -> int:
         if "fixture" in routes:
             routes.remove("fixture")
             start_fixture()
-        if routes:
+        if routes == ["public"]:
+            _ = await asyncio.start_server(partial(forward_socket, PUBLIC_SOCKET), "127.0.0.1", PROXY_PORT)
+        elif routes:
             sockets = {
                 route.lower().encode("ascii"): origin_socket(i)
                 for i, route in enumerate(routes)

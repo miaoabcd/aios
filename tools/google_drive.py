@@ -9,6 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from pymongo import MongoClient
@@ -29,6 +30,7 @@ from core.google_drive import (
     OAuthGrant,
     checked,
 )
+from core.team_policy import digest
 from core.vault_keys import VaultKeys, vault_directory
 
 
@@ -40,6 +42,8 @@ class Arguments(argparse.Namespace):
     port: int = 8765
     key_version: int = 1
     folder_name: str = "AIOS 交付"
+    from_project: str = ""
+    date_timezone: str | None = None
 
 
 def authorize(client_id: str, port: int) -> tuple[str, str, str]:
@@ -123,13 +127,38 @@ def project_for(db: Database[Document], args: Arguments) -> DriveProject:
     return DriveProject(db, args.project, paths.pop())
 
 
+def connect_from(source: DriveProject, target: DriveProject, client: httpx.Client, args: Arguments) -> None:
+    if source.key == target.key:
+        raise DriveError("Select a different enrolled source project")
+    with source.lock():
+        binding = source.binding()
+        if binding is None:
+            raise DriveError("The selected source project has no Drive binding")
+        grant = OAuthGrant.model_validate_json(source.vault(binding.connection).for_handler().get_secret_value())
+    drive = Drive(client, grant.access(client))
+    owner = drive.owner_id()
+    root = source.db.drive_folders.find_one({"_id": owner, "created": True})
+    if root is None:
+        raise DriveError("No fixed delivery root for this Google account")
+    parent = string_field(root, "folder")
+    _ = drive.folder_name(parent)
+    if binding.folder != parent and source.db.drive_folders.find_one(
+        {"_id": "project:" + digest([owner, source.key]), "folder": binding.folder, "created": True}, {"_id": 1}
+    ) is None:
+        raise DriveError("Source binding does not belong to this fixed delivery root")
+    _ = target.connect_fixed(drive, grant, args.key_version, string_field(root, "name"), date_timezone=args.date_timezone)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--project", required=True)
     _ = parser.add_argument("--workspace", type=Path)
     commands = parser.add_subparsers(dest="action", required=True)
     connect = commands.add_parser("connect")
-    _ = connect.add_argument("--client-file", type=Path, required=True)
+    grant_source = connect.add_mutually_exclusive_group(required=True)
+    _ = grant_source.add_argument("--client-file", type=Path)
+    _ = grant_source.add_argument("--from-project", help="Reuse this enrolled project's Google account and fixed root")
+    _ = connect.add_argument("--date-timezone", help="Archive new deliveries by date using this IANA time zone")
     _ = connect.add_argument("--port", type=int, default=8765)
     _ = connect.add_argument("--key-version", type=int, default=1)
     _ = connect.add_argument(
@@ -141,6 +170,8 @@ def main() -> None:
     _ = commands.add_parser("disconnect")
     args = parser.parse_args(namespace=Arguments())
     try:
+        if args.date_timezone is not None:
+            _ = ZoneInfo(args.date_timezone)
         with (
             writer_session(),
             MongoClient[Document](
@@ -152,6 +183,9 @@ def main() -> None:
             project = project_for(mongo.get_default_database(), args)
             if args.action == "disconnect":
                 project.disconnect()
+            elif args.action == "connect" and args.from_project:
+                with httpx.Client(timeout=30) as client:
+                    connect_from(project_for(mongo.get_default_database(), Arguments(project=args.from_project)), project, client, args)
             elif args.action == "connect":
                 installed = document(
                     load_document(private_file(args.client_file.absolute()))[
@@ -193,7 +227,7 @@ def main() -> None:
                         refresh_token=string_field(data, "refresh_token"),
                     )
                     _ = project.connect_fixed(
-                        drive, grant, args.key_version, args.folder_name
+                        drive, grant, args.key_version, args.folder_name, date_timezone=args.date_timezone
                     )
             binding = project.binding()
             print(
@@ -203,6 +237,8 @@ def main() -> None:
             )
     except DriveError as exc:
         parser.exit(1, f"{exc}\n")
+    except ZoneInfoNotFoundError:
+        parser.exit(1, "Unknown IANA time zone\n")
     except (KeyError, OSError, TypeError, ValueError, httpx.HTTPError, PyMongoError):
         parser.exit(
             1,

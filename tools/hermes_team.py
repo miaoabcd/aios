@@ -27,6 +27,7 @@ from core.model_manager import WaitingMaster
 from core.native_login import login_path
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied
+from core.project_overview import project_overview
 from core.team_policy import PolicyModel, Proposal, TeamRequest
 from tools.linux_runtime import isolated_command
 from tools.team_gateway import TEAM_TOOLS, PublishReference
@@ -102,6 +103,7 @@ def plan_with_hermes(
     }
     if action is None and team.db.workflow_runs.find_one(team.scope, {"_id": 1}):
         return team.status()
+    project_facts = project_overview(team.db, team.ctx, team.policy, model_grade=req.data_class)
     allowed = load_allowed_operations(TEAM_TOOLS)
     secret = secrets.token_hex(24)
     faults: list[str] = []
@@ -156,6 +158,7 @@ def plan_with_hermes(
                         req.data_class,
                         {
                             "objective": req.objective,
+                            "project_context": project_facts,
                             "kind": req.kind,
                             "supervisor": (ROOT / "config/TEAM_SOUL.md").read_text(),
                             "management_skills": skills,

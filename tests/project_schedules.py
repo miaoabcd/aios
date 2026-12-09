@@ -10,17 +10,24 @@ from playwright.sync_api import expect, sync_playwright
 from pydantic import TypeAdapter
 
 from api.main import application
+from core.agent_registry import Registry, WorkerBlocked
 from core.control import Access, Control, Identity, membership_access
+from core.controller_config import BrowserBinding, BrowserProbe
 from core.documents import Document, document, load_document, string_field
-from core.emergency import mark_stopped
+from core.emergency import epoch, mark_stopped
 from core.project_budget import ProjectLimits
+from core.project_management import Change, Changes, edit_project
 from core.project_models import ProjectModels
+from core.project_overview import project_overview
+from core.project_products import ProjectProduct, ProjectProducts
 from core.project_schedules import (
     DailySchedule,
     fire_due,
     fire_due_batches,
     schedule,
     schedules,
+    set_topic,
+    topic_schedules,
 )
 from core.project_workers import ProjectWorkers
 from core.team_policy import TeamRequest
@@ -49,6 +56,299 @@ def daily(clock: str = "09:00", zone: str = "Asia/Shanghai") -> DailySchedule:
 
 
 class ScheduleTests(ManagementFixture):
+    def test_catalog_freezes_products_and_excludes_questions(self):
+        ctl = self.control()
+        member, _, _ = self.member()
+        product = ProjectProduct(names=("短帖", "short post"), files=("post.md", "sources.md"),
+                                 instructions="Write an English draft with supporting sources.")
+        catalog = ProjectProducts(products=(product,))
+        _ = ctl.products("p", catalog)
+        key = ProjectWorkers.key("p", ctl.context("p").project)
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        self.assertEqual(member.products("p"), catalog)
+        self.assertEqual(ProjectProducts.load(self.db, "another-workspace").products, ())
+        with self.assertRaises(PermissionError):
+            _ = member.products("p", ProjectProducts())
+        for text in ("请写一篇关于电网的短帖", "draft a short post about energy", "draft a short post about how grids work", "写一篇短帖，谈谈今天的热点"):
+            self.assertEqual(catalog.match(TeamRequest(objective=text)), product)
+        for text in ("我之前的短帖在哪里？", "写短帖有哪些要求？", "写一篇短帖，不要上传", "写一段介绍项目短帖的说明",
+                     "draft a short post in chat only", "explain how to write a short post"):
+            self.assertIsNone(catalog.match(TeamRequest(objective=text)))
+        task = TeamRequest(objective="写一篇短帖，谈谈今天的热点")
+        self.assertIsNone(catalog.match(TeamRequest(objective=task.objective, deliverable_kind="none")))
+        team = member.team("p", "catalog-commission")
+        saved = team.intent(task)
+        self.assertEqual(saved.deliverable_kind, "files")
+        self.assertIn("sources.md", saved.objective)
+        with self.assertRaisesRegex(ValueError, "已登记"):
+            _ = member.team("p", "off-catalog").intent(TeamRequest(objective="Save the chat as a report", deliverable_kind="report"))
+        scheduled = TeamRequest(objective="Perform this configured routine", deliverable_kind="files")
+        with self.assertRaisesRegex(ValueError, "已登记"):
+            _ = member.team("p", "unbound-plan").intent(scheduled, schedule_workspace=key)
+        bound = member.team("p", "bound-plan")
+        self.assertEqual(bound.intent(scheduled, schedule_workspace=key, schedule_product="短帖"), scheduled)
+        self.assertEqual((self.db.team_requests.find_one(bound.scope) or {})["product_files"], list(product.files))
+        _ = ctl.products("p", ProjectProducts())
+        self.assertEqual(team.intent(task), saved)
+        self.assertEqual(team.intent(saved), saved)
+        self.assertEqual((self.db.team_requests.find_one(team.scope) or {})["product_files"], list(product.files))
+        self.assertEqual(member.team("p", "another-commission").intent(task).deliverable_kind, "none")
+
+    def test_plain_chat_commissions_registered_product_and_project_questions_stay_in_chat(self):
+        ctl = self.control()
+        member, access, _ = self.member()
+        access = access.model_copy(update={"bot_id": 63517})
+        item = ProjectProduct(names=("短帖",), instructions="Draft one post.", files=("post.md",))
+        _ = ctl.products("p", ProjectProducts(products=(item,)))
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": ProjectWorkers.key("p", ctl.context("p").project)})
+        bot = Bot("fixture", "http://127.0.0.1")
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+        replies: list[str] = []
+
+        def send(method: str, fields: Document) -> Document:
+            if method == "sendMessage":
+                replies.append(string_field(fields, "text"))
+            return {"message_id": 213}
+
+        scope = member.scope("p")
+        before = self.db.team_requests.count_documents(scope)
+        with patch.object(bot, "call", side_effect=send):
+            gateway.message(message(91, 1, "/use p"))
+            gateway.message(message(91, 2, "项目交付品有哪些？"))
+            self.assertIn("短帖（post.md）", replies[-1])
+            self.assertEqual(self.db.team_requests.count_documents(scope), before)
+            gateway.message(message(91, 3, "写一篇短帖，谈谈储能"))
+            self.assertIn("本次交付品：短帖", replies[-1])
+            row = self.db.team_requests.find_one({**scope, "project_product": "短帖"})
+            assert row is not None
+            self.assertEqual(document(row["input"])["deliverable_kind"], "files")
+            self.assertEqual(row["product_files"], ["post.md"])
+            gateway.message(message(91, 4, "写短帖，只在聊天里回复"))
+            self.assertNotIn("本次交付品", replies[-1])
+            self.assertEqual(self.db.team_requests.count_documents({**scope, "project_product": "短帖"}), 1)
+
+    def test_shared_management_uses_callers_scope_and_preserves_creator(self):
+        member, access, _ = self.member()
+        owner = self.control()
+        other = Control(self.db, owner.cfg, owner.policy, Identity(principal="other-admin", admin=True, projects=frozenset({"p"})))
+        original = schedule(owner, "p", "morning-shared", daily())
+        self.addCleanup(self.db.project_schedules.delete_many, {"principal_id": owner.actor.principal, "name": "morning-shared"})
+        with self.assertRaises(ValueError):
+            _ = schedule(other, "p", "morning-shared", shared=True)
+        _ = schedule(owner, "p", "morning-shared", caption="Daily public summary")
+        self.assertEqual([r["name"] for r in schedules(other, "p", shared=True)[0]], ["morning-shared"])
+        with self.assertRaises(PermissionError):
+            _ = schedule(member, "p", "morning-shared", "pause", shared=True)
+        with self.assertRaises(ValueError):
+            _ = schedule(other, "p", "morning-shared", "pause", shared=True, revision=string_field(original, "revision"))
+        key = ProjectWorkers.key("p", other.context("p").project)
+        access = access.model_copy(update={"bot_id": 52317, "telegram": {"91": other.actor, "92": member.actor}})
+        bot = Bot("fixture", "http://127.0.0.1")
+        gateway = Gateway(self.db, owner.cfg, owner.policy, access, bot)
+        with patch.object(bot, "call", return_value={"message_id": 3}), patch("core.model_manager.ModelManager.decide",
+                return_value=Changes(changes=[Change(field="time", value="07:45")])) as model:
+            gateway.message(message(91, 1, "/use p"))
+            gateway.message(message(91, 2, "/manage schedule morning-shared 改到七点四十五"))
+            self.assertTrue(gateway.manage_next())
+            self.assertFalse(gateway.manage_next())
+            model.assert_called_once()
+            gateway.message(message(92, 1, "/use p"))
+            gateway.message(message(92, 2, "/manage schedule morning-shared 改到九点"))
+            self.assertFalse(gateway.manage_next())
+            model.assert_called_once()
+        self.assertEqual(DailySchedule.model_validate(schedule(owner, "p", "morning-shared")["spec"]), daily("07:45"))
+        self.assertEqual(schedules(other, "p")[0], [])
+        _ = schedule(owner, "p", "morning-shared", caption="")
+        with self.assertRaises(ValueError):
+            _ = schedule(other, "p", "morning-shared", "pause", shared=True)
+        with patch("core.model_manager.ModelManager.decide", return_value=Changes(changes=[Change(field="effort", value="medium")])):
+            _ = edit_project(other, "p", "worker worker 改为 medium", "manage-test", workspace=key, started=epoch())
+        self.addCleanup(self.db.project_workers.delete_one, {"_id": key})
+        self.assertEqual(ProjectWorkers.load(self.db, "p", other.context("p").project).effort_for("worker"), "medium")
+        with self.assertRaises(PermissionError):
+            _ = edit_project(other, "p", "worker worker 改为 low", "other-binding", workspace="other", started=epoch())
+
+    def test_overview_exposes_shared_schedule_metadata_without_private_templates(self):
+        member, _, _ = self.member()
+        owner = self.control()
+        private = daily()
+        _ = schedule(owner, "p", "personal-summary", private)
+        _ = schedule(owner, "p", "longform-1", private.model_copy(update={"topic": "Editorial brief"}))
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": ProjectWorkers.key("p", owner.context("p").project)})
+        context = member.context("p")
+        public = project_overview(self.db, context, member.policy, model_grade="public")
+        shared = TypeAdapter(list[Document]).validate_python(public["schedules"])
+        self.assertEqual([r["name"] for r in shared], ["longform-1"])
+        self.assertNotIn("topic", shared[0])
+        self.assertNotIn("description", shared[0])
+        local = TypeAdapter(list[Document]).validate_python(project_overview(self.db, context, member.policy)["schedules"])
+        self.assertEqual(local[0]["topic"], "Editorial brief")
+        self.assertNotIn("description", local[0])
+
+    def test_members_share_only_the_project_topic_brief(self):
+        member, access, _ = self.member()
+        owner = self.control()
+        access = access.model_copy(update={"bot_id": 35642, "telegram": {"91": member.actor, "92": owner.actor}})
+        dispatch_indexes(self.db)
+        blank = DailySchedule(local_time="12:00", timezone="Australia/Sydney", weekdays=(2, 5),
+                              task=TeamRequest(objective="Owner-only editorial instructions"), topic="")
+        name = "longform-1"
+        original = schedule(owner, "p", name, blank)
+        self.addCleanup(self.db.project_schedules.delete_many, {"principal_id":owner.actor.principal, "name":name})
+        bot = Bot("fixture", "http://127.0.0.1")
+        gateway = Gateway(self.db, member.cfg, member.policy, access, bot)
+        replies: list[str] = []
+
+        def send(_method: str, fields: Document) -> Document:
+            replies.append(string_field(fields, "text"))
+            return {"message_id": 210}
+
+        with patch.object(bot, "call", side_effect=send):
+            gateway.message(message(91, 1, "/use p"))
+            gateway.message(message(91, 2, "/topics"))
+            self.assertIn(name, replies[-1])
+            self.assertNotIn("Owner-only", replies[-1])
+            self.assertNotIn("task", document(topic_schedules(member, "p")[0]["spec"]))
+            self.assertEqual(schedules(member, "p")[0], [])
+            with self.assertRaises(ValueError):
+                _ = schedule(member, "p", name, "delete")
+            gateway.message(message(92, 1, "/use p"))
+            gateway.message(message(92, 2, "/topic 1"))
+            gateway.message(message(91, 3, "/topic 1"))
+            gateway.message(message(91, 4, "Coastal transport"))
+            self.assertIn("已保存主题", replies[-1])
+            gateway.message(message(92, 3, "An edit with an old revision"))
+            self.assertIn("计划已变更", replies[-1])
+            changed = schedule(owner, "p", name)
+            self.assertTrue(changed["enabled"])
+            self.assertEqual(changed["spec"], {**document(original["spec"]), "topic": "Coastal transport"})
+            self.assertEqual(schedules(member, "p")[0], [])
+            scoped = {"principal_id": owner.actor.principal, "project_id": "p", "name": name}
+            _ = self.db.project_schedules.update_one(scoped, {"$set": {"pending_at": changed["next_at"]}})
+            with self.assertRaisesRegex(ValueError, "正在登记"):
+                _ = set_topic(member, "p", name, "Overdue topic", revision=string_field(changed, "revision"))
+            _ = self.db.project_schedules.update_one(scoped, {"$unset": {"pending_at": ""}})
+            with patch("core.project_schedules.time.time", return_value=changed["next_at"]):
+                revised = set_topic(member, "p", name, "Overdue topic", revision=string_field(changed, "revision"))
+                self.assertEqual(revised["next_at"], changed["next_at"])
+                self.assertTrue(fire_due(self.db, owner.cfg, owner.policy, access))
+                self.assertFalse(fire_due(self.db, owner.cfg, owner.policy, access))
+            last = document(schedule(owner, "p", name)["last"])
+            intake = self.db.team_requests.find_one({"_id": last["run_id"]})
+            assert intake is not None
+            self.assertEqual(intake["principal_id"], owner.actor.principal)
+            self.assertIn("Overdue topic", string_field(document(intake["input"]), "objective"))
+            gateway.message(message(91, 5, "/topic clear 1"))
+            self.assertEqual(schedule(owner, "p", name)["paused_reason"], "awaiting_topic")
+            _ = schedule(owner, "p", name, "pause")
+            gateway.message(message(91, 6, "/topic 1 Keep the manual pause"))
+            self.assertIsNone(schedule(owner, "p", name)["next_at"])
+            gateway.message(message(91, 7, "/topic 1"))
+            revision = string_field(schedule(owner, "p", name), "revision")
+            _ = owner.assign("p", member.actor.principal, False, access)
+            self.assertNotIn("topic_edit", self.db.bot_preferences.find_one({"_id": "35642/91"}) or {})
+            with self.assertRaises(PermissionError):
+                _ = set_topic(member, "p", name, "No longer assigned", revision=revision)
+            gateway.message(message(91, 8, "No longer assigned"))
+            self.assertEqual(schedule(owner, "p", name)["revision"], revision)
+            other_binding = member.cfg.projects["p"].model_copy(update={"project": self.root / "separate"})
+            other_cfg = member.cfg.model_copy(update={"projects": {"p": other_binding}})
+            other = Control(self.db, other_cfg, member.policy, owner.actor)
+            self.assertEqual(topic_schedules(other, "p"), [])
+            with self.assertRaisesRegex(ValueError, "主题位"):
+                _ = set_topic(other, "p", name, "Another workspace", revision=revision)
+
+    def test_weekly_topic_slots_through_telegram_and_scheduled_intake(self):
+        ctl, access, _ = self.member()
+        access = access.model_copy(update={"bot_id": 35641})
+        dispatch_indexes(self.db)
+        bot = Bot("fixture", "http://127.0.0.1")
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+        replies: list[str] = []
+
+        def send(_method: str, fields: Document) -> Document:
+            replies.append(string_field(fields, "text"))
+            return {"message_id": 210}
+
+        blank = DailySchedule(local_time="12:00", timezone="Australia/Sydney", weekdays=(2, 5),
+                              task=TeamRequest(objective="Write an English article"), topic="")
+        tuesday, friday = stamp("2026-12-08 01:00"), stamp("2026-12-11 01:00")
+        self.assertEqual(blank.occurrence(friday, future=True), stamp("2026-12-15 01:00"))
+        self.assertEqual(blank.occurrence(stamp("2026-12-14 23:00"), future=False), friday)
+        self.assertEqual(blank.occurrence(stamp("2027-07-04 00:00"), future=True), stamp("2027-07-06 02:00"))
+        for invalid in ([], [2, 2], [8], [True]):
+            with self.assertRaises(ValueError):
+                _ = DailySchedule.model_validate({**blank.model_dump(), "weekdays": invalid})
+        with patch.object(bot, "call", side_effect=send), patch("core.project_schedules.time.time", return_value=tuesday-1):
+            for slot in range(1, 4):
+                row = schedule(ctl, "p", f"longform-{slot}", blank)
+                self.assertFalse(row["enabled"])
+                self.assertIsNone(row["next_at"])
+            with self.assertRaisesRegex(ValueError, "其他计划所有者"):
+                _ = schedule(self.control(), "p", "longform-1", blank)
+            with self.assertRaisesRegex(ValueError, "longform-3"):
+                _ = schedule(ctl, "p", "longform-4", blank)
+            gateway.message(message(91, 1, "/use p"))
+            gateway.message(message(91, 2, "/topics"))
+            self.assertEqual(replies[-1].count("待设置主题"), 3)
+            gateway.message(message(91, 3, "/topic 1"))
+            gateway.message(message(91, 4, "Compare city night trains across Europe"))
+            self.assertIn("已保存主题", replies[-1])
+            gateway.message(message(91, 4, "Compare city night trains across Europe"))
+            gateway.message(message(91, 5, "/topic 2 海上风电成本"))
+            gateway.message(message(91, 6, "/topic 3"))
+            gateway.message(message(91, 7, "/topic cancel"))
+            self.assertFalse(schedule(ctl, "p", "longform-3")["enabled"])
+            self.assertEqual(self.db.team_requests.count_documents({"principal_id": ctl.actor.principal}), 0)
+        with patch("core.project_schedules.time.time", return_value=tuesday):
+            self.assertTrue(fire_due(self.db, ctl.cfg, ctl.policy, access))
+            self.assertFalse(fire_due(self.db, ctl.cfg, ctl.policy, access))
+            for slot, brief in [(1, "Compare city night trains across Europe"), (2, "海上风电成本")]:
+                row = schedule(ctl, "p", f"longform-{slot}")
+                self.assertEqual(row["next_at"], friday)
+                last = document(row["last"])
+                intake = self.db.team_requests.find_one({"_id": last["run_id"]})
+                assert intake is not None
+                self.assertIn(brief, string_field(document(intake["input"]), "objective"))
+                self.assertEqual(intake["schedule_day"], "2026-12-08")
+        with patch.object(bot, "call", side_effect=send), patch("core.project_schedules.time.time", return_value=friday-1):
+            gateway.message(message(91, 8, "/topic 3 Hydrogen storage"))
+        with patch("core.project_schedules.time.time", return_value=friday):
+            self.assertTrue(fire_due(self.db, ctl.cfg, ctl.policy, access))
+            self.assertFalse(fire_due(self.db, ctl.cfg, ctl.policy, access))
+            self.assertEqual(self.db.team_requests.count_documents({"principal_id": ctl.actor.principal, "schedule_day": "2026-12-11"}), 3)
+        with patch.object(bot, "call", side_effect=send):
+            gateway.message(message(91, 9, "/topic clear 2"))
+            self.assertIsNone(schedule(ctl, "p", "longform-2")["next_at"])
+            gateway.message(message(91, 10, "/topic 1"))
+            _ = schedule(ctl, "p", "longform-1", "pause")
+            gateway.message(message(91, 11, "A stale topic change"))
+            self.assertIn("计划已变更", replies[-1])
+            self.assertEqual(document(schedule(ctl, "p", "longform-1")["spec"])["topic"], "Compare city night trains across Europe")
+            gateway.message(message(91, 12, "/schedule weekly books 2,5 12:00 Australia/Sydney 阅读新闻"))
+            self.assertIn("周二、周五", replies[-1])
+
+    def test_public_browser_refreshes_expired_scheduled_worker(self):
+        ctl = self.control()
+        key = "browser:p"
+        browser = BrowserBinding(root=self.root / "browser", chrome=chrome_executable(),
+                                 origin="https://example.org", schedule_probe=BrowserProbe(origin="https://example.org", title="Example"))
+        cfg = ctl.cfg.model_copy(update={"project_tools": {"p": {key: browser}}})
+        ctl = Control(self.db, cfg, ctl.policy, ctl.actor)
+        task = TeamRequest(objective="Read a public page", resources=(key,), assignments={"operator":"worker"})
+        with (patch.object(Registry, "verified", return_value=True),
+              patch.object(Registry, "resource_verified", return_value=False) as fresh,
+              patch.object(Registry, "probe", return_value={"health":"ready"}) as probe):
+            ctl.refresh_browser_workers("p", "scheduled-probe", task)
+            probe.assert_called_once()
+            fresh.return_value = True
+            ctl.refresh_browser_workers("p", "scheduled-probe", task)
+            probe.assert_called_once()
+            fresh.return_value = False
+            probe.return_value = {"health":"unavailable"}
+            with self.assertRaises(WorkerBlocked):
+                ctl.refresh_browser_workers("p", "scheduled-probe", task)
+
     def member(self) -> tuple[Control, Access, str]:
         ctl = self.control()
         actor = Identity(principal=self.root.name, projects=frozenset({"p"}))
@@ -184,6 +484,8 @@ class ScheduleTests(ManagementFixture):
             last = document(schedule(ctl, "p", "report")["last"])
             self.assertEqual(last["day"], "2026-11-05")
             run = string_field(last, "run_id")
+            intake = self.db.team_requests.find_one({"_id": run}, {"schedule_day": 1})
+            self.assertEqual((intake or {}).get("schedule_day"), last["day"])
             self.assertEqual(ctl.task("p", run, "status")["status"], "received")
             # Replay the crash boundary between durable intake and the schedule receipt across midnight.
             _ = self.db.project_schedules.update_one(
@@ -355,9 +657,12 @@ class ScheduleTests(ManagementFixture):
                 row.get_by_role("button", name="暂停").click()
                 expect(row).to_contain_text("已暂停")
                 row.get_by_role("button", name="编辑").click()
-                page.get_by_label("每日提交时间").fill("16:00")
+                page.get_by_label("提交时间").fill("16:00")
+                for day in ("周一", "周三", "周四", "周六", "周日"):
+                    page.get_by_role("checkbox", name=day).uncheck()
                 page.get_by_role("button", name="保存", exact=True).click()
                 expect(row).to_contain_text("16:00")
+                expect(row).to_contain_text("周二、周五")
                 row.get_by_role("button", name="恢复").click()
                 expect(row).to_contain_text("下次提交")
                 _ = self.db.project_schedules.update_one(

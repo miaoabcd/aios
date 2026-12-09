@@ -1137,7 +1137,7 @@ permissions:
 | `aios.target` | 启动 API、调度、Worker 和两个定时器。已启用的可选服务按单元依赖加入 |
 | `aios-mongo.service` | 使用本项目专用数据库的部署启动私有 standalone |
 | `aios-api.service` | FastAPI 与构建后的控制台 |
-| `aios-orchestrator.service`、`aios-worker.service` | 调度恢复、提交到期的项目每日计划、领取并执行任务、处理待交付文档 |
+| `aios-orchestrator.service`、`aios-worker.service` | 调度恢复、提交到期的项目定时计划、领取并执行任务、处理待交付文档 |
 | `aios-telegram.service` | 私聊白名单、命令、任务回执和结果 |
 | `aios-desktop.service`、`aios-novnc.service` | 按部署配置启用的虚拟桌面与远程查看；控制台接管也可按需启动查看进程 |
 | `aios-health.timer`、`aios-backup.timer` | 触发健康检查和定时备份 |
@@ -1609,10 +1609,11 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | POST | /projects/{id}/skills/github | 项目成员从公开 GitHub 安装，请求体为 `{"url":"…"}` |
 | DELETE | /projects/{id}/skills/{name} | 安装人或项目超级用户卸载 |
 | GET、PUT | /projects/{id}/model-policy | 超级用户读取或替换项目模型策略。写入两个字段 `profiles`、`data_classes`，每项传 `null` 继承、传列表限制、传空列表全部禁用。返回项目设置和已启用的部署主备配置 |
-| GET、PUT | /projects/{id}/workers | 读取或设置项目 Worker 与模型。写入 `workers: null` 继承，空对象暂停新分配 |
+| GET、PUT | /projects/{id}/workers | 读取或设置项目 Worker、模型和推理强度。写入 `workers: null` 继承，空对象暂停新分配。实例值可为 `null`、模型 ID 字符串，或如 `{"model":"gpt-6.2-sol","effort":"high"}` 的对象。对象内两项均可省略。GET 的 `available[].efforts` 列出各引擎的可选档位 |
 | GET、PUT | /projects/{id}/limits | 查看或设置每日调用、每日事件与磁盘上限 |
 | GET、PUT | /projects/{id}/permissions | 读取和按版本修改项目网站、桌面应用权限；冲突时重新读取 |
-| GET | /projects/{id}/schedules | 当前主体在此项目与工作区的计划。响应含 `items` 和 `next`，每页 10 项；以 `?after=上页next` 继续 |
+| GET、PUT | /projects/{id}/products | 项目成员读取公开成品目录，项目超管替换目录。字段和私聊示例见[交付手册](User_Manual.md#delivery) |
+| GET | /projects/{id}/schedules | 默认列出当前主体的计划。项目超管可在计划列表、详情、编辑、启停和删除接口追加 `shared=true` 管理该工作区共享计划。响应含 `items` 和 `next`，每页 10 项；以 `?after=上页next` 继续 |
 | GET、PUT、DELETE | /projects/{id}/schedules/{name} | 查看、保存、删除自己的计划。PUT 正文含 `local_time`（HH:MM）、`timezone`（IANA 名）、`task`（与 POST /tasks 的 task 相同）。新建即启用，更新保留启停状态。`?create_only=true` 拒绝覆盖不同的同名配置。更新、启停和删除可携带读取时的 `?revision=版本`，版本冲突返回 409 |
 | POST | /projects/{id}/schedules/{name}/{command} | `pause` 或 `resume`。响应含 `enabled`、`next_at`（UTC Unix 秒，暂停为 null）、`last` 和 `paused_reason` |
 | POST | /tasks | 创建任务 |
@@ -1651,7 +1652,7 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 必须验证身份认证及授权，即使监听 loopback。Worker 不得访问审批 API。生产建议使用独立 Unix socket 权限或认证的内部服务、HTTPS/SSH/VPN、CSRF 防护及日志脱敏。
 
-每日计划存放在 MongoDB 的 `project_schedules`，由创建者、项目和工作区绑定隔离。调度服务固定本轮截止时间，按启用状态、`next_at` 和 `_id` 的复合索引分页。每个调度周期最多检查 16 条，从上一页最后的到期时间及 ID 继续，遇锁记录留待下一轮。已失效的计划配置单独暂停，标记 `invalid_schedule`。生成的请求号由计划实例与当地日期确定，先持久化选定时点，再按普通协作请求登记后台规划。重试复用同一次运行。Worker 在规划前复核绑定。最近一次触发在 `last` 返回 `day`、`scheduled_at`、`status`，受理后含 `run_id`，该次任务的实际状态与成果通过普通任务接口读取。[每日计划实现](../core/project_schedules.py) · [时区、补交与恢复规则](User_Manual.md#daily-schedules)
+每日或按星期运行的计划存放在 MongoDB 的 `project_schedules`，由创建者、项目和工作区绑定隔离。调度服务固定本轮截止时间，按启用状态、`next_at` 和 `_id` 的复合索引分页。每个调度周期最多检查 16 条，从上一页最后的到期时间及 ID 继续，遇锁记录留待下一轮。已失效的计划配置单独暂停，标记 `invalid_schedule`。生成的请求号由计划实例与当地日期确定，先持久化选定时点，再按普通协作请求登记后台规划。重试复用同一次运行。Worker 在规划前复核绑定。最近一次触发在 `last` 返回 `day`、`scheduled_at`、`status`，受理后含 `run_id`，该次任务的实际状态与成果通过普通任务接口读取。可选字段 `weekdays` 使用 ISO 星期编号（1–7）；主题计划单独保存 `topic`。新建空位或清空启用的主题时，计划进入 `awaiting_topic`。已手动暂停、撤权或因恢复备份而暂停的计划保留暂停状态。每次受理时保存当时的主题快照。同一项目工作区的三个预设主题位按编号唯一。Telegram 对项目成员共享选题和触发时间，写入时复核成员资格及计划版本。创建者管理自己的计划。项目超管可经 shared 范围管理同工作区的共享计划，执行身份仍为创建者。 [定时计划实现](../core/project_schedules.py) · [时区、补交与恢复规则](User_Manual.md#daily-schedules)
 
 <a id="ref-8-2"></a>
 
@@ -1681,7 +1682,8 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | 创建和分配（超级用户） | `/new`、`/members`、`/assign`、`/unassign` |
 | 技能 | `/skills` 列出全局技能，有当前项目时另列项目技能。项目成员可用 `/skill_install`（文件说明或 GitHub URL）提交后台安装，Bot 按发起时的项目回执；`/skill_remove` 卸载 |
 | 协作与资源 | `/task <等级> <说明>` 声明单次任务资料等级，普通文本默认 `public`。用 `/mode <模式>` 设置本用户在当前项目的模式，`/mode auto` 恢复自动选择。`/agents`、`/agent <Worker ID> [角色]`、`/resource` |
-| 项目每日计划 | `/schedules [游标]`，`/schedule daily 名称 HH:MM 时区 [资料等级] 说明`，`/schedule show\|pause\|resume\|delete 名称`。计划管理限创建者在当前项目操作 |
+| 项目问答与回执 | `/project` 或自然语言获取项目用途、分工和设置。默认以文字返回，`/json /result ID` 读取原始执行记录。 |
+| 项目定时计划 | `/schedules [游标]`，`/schedule daily 名称 HH:MM 时区 [资料等级] 说明`，`/schedule show\|pause\|resume\|delete 名称`。按星期用 `/schedule weekly 名称 2,5 HH:MM 时区 说明`。项目成员共用 `/topics` 和 `/topic 1` 查看、设置和清空预设的长文主题。创建者管理自己的计划，项目超管还可管理同工作区共享计划 |
 | 交办与跟进 | 普通私聊消息、`/fix`、`/status [任务ID]`、`/tasks`、`/logs`、`/result`。结果证据暂缺时通知程序退避复核；若投递后失联，保留未知回执，可用原 ID 手动取回 |
 | 干预执行 | `/pause`、`/resume`、`/stop`，全局急停为 `/stopall`（超级用户） |
 | 会话和 GUI | `/sessions`、`/desktop`、`/screenshot`、`/permissions`（超级用户） |
@@ -1747,7 +1749,7 @@ flowchart TD
 
 审批记录绑定任务 ID、具体动作、参数哈希、授权用户、有效期、一次性 nonce。执行前重新验证，原子消费。GUI 不能可靠识别任意网页里的所有高风险操作，因此默认不给通用浏览器真实付款/交易/发布凭证；高风险动作通过受控 API 或人工接管完成。
 
-浏览器首次访问的申请由受租约约束的 Browser Use 网关记录，控制器冻结项目、浏览器、任务、申请人及 HTTPS 来源。来源按主机和端口区分，跨来源重定向和第三方资源也受白名单约束。Worker 需要新的来源时显式导航并申请。队列将原任务置为 `waiting_site`，等待期间释放执行名额。审批决定存入 `workflow_runs.queue.site`。Worker 服务将通过的来源写入项目权限后，重新调度原任务。相同项目浏览器内已经授权的来源可直接访问。拒绝会结束该任务。
+默认白名单模式下，浏览器首次访问的申请由受租约约束的 Browser Use 网关记录，控制器冻结项目、浏览器、任务、申请人及 HTTPS 来源。来源按主机和端口区分，跨来源重定向和第三方资源也受白名单约束。Worker 需要新的来源时显式导航并申请。队列将原任务置为 `waiting_site`，等待期间释放执行名额。审批决定存入 `workflow_runs.queue.site`。Worker 服务将通过的来源写入项目权限后，重新调度原任务。相同项目浏览器内已经授权的来源可直接访问。拒绝会结束该任务。超级用户可按项目浏览器启用 `public_web`。该模式允许公开 HTTPS 来源及页面的公开 HTTPS 依赖，代理为每次连接校验公网地址；关闭后恢复显式白名单。
 
 普通任务的审批存入 `approvals`。账号动作的审批和执行状态共同存入 `platform_actions` 的同一文档。`GET /approvals` 同时汇总普通动作、发布动作和网站首访申请，对应 `task:<approval_id>`、`platform:<action_id>` 和 `site:<引用标识>`。Web 和 Telegram 的批准、拒绝命令按此标识找到唯一记录，核验用户后更新。账号发布的领取与恢复规则见 [X 账号授权与发布](#ref-8a-7)。
 
@@ -2013,7 +2015,9 @@ Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`
 
 ### 个人 Drive 的文档交付
 
-`tools.google_drive` 将项目名与实际工作目录绑定到应用创建的固定总目录下的项目子目录。授权使用个人账号 OAuth 和 `drive.file`。受理协作任务时冻结目的地，执行阶段冻结声明的文档并记录哈希。成功完成后，交付 Worker 从可信记录核对原件，先保存远端文件 ID 再上传；限流和暂时性故障按同一 ID 重试。文件接口返回 401 时等待重新授权，明确缺少写权限时等待修复权限。重新连接同一项目目录后再继续这两类交付。纯文字报告以运行 ID 命名保存为 Markdown。执行结果与 `google_drive` 的上传结果分别查询。固定修复走原回执入口。[正式连接](Local_Acceptance_and_Deployment.md#google-drive) · [交付状态及排查](User_Manual.md#delivery) · [交付实现](../workflows/drive_delivery.py)
+已登记成品可以绑定 `editorial` 工作流。每轮包含 `draft-N` 和 `fact-check-N`。审核员获得本轮完整 Markdown 与来源说明，在独立浏览器会话中导航并取证。每次交接校验上游工件哈希；审核通过的长文由 `artwork-N` 生成封面和核准数据图。独立设计 Worker 输出构图、配色及图表类型，控制器使用 Pillow 渲染 PNG，数据图保留来源 URL。Drive 按通过审核的具体稿件选择成品。成品设定 `editorial.archive_rejected=true` 时，控制器将授权冻结在受理记录中。对于耗尽轮次的最终退稿，它核验最后一轮正文与审核交接的摘要及审核员身份，校验原文件名后制作带有「审核失败」前缀和最终退稿原因的 Markdown 副本。重试复用原 Drive 文件 ID；任务结果始终为 `changes_required`。具体字段和文件名见[用户手册](User_Manual.md#delivery)。
+
+`tools.google_drive` 将项目名与实际工作目录绑定到应用创建的固定总目录下的项目子目录。授权使用个人账号 OAuth 和 `drive.file`。部署者可复用同一账号原有授权，新项目绑定独立子目录。启用日期归档后，受理时保存目录日期；按项目、父目录和日期登记远端目录 ID，供同日任务和重试复用。仅对 `TeamRequest.deliverable_kind` 明确为 `files` 或 `report` 的任务，在受理时冻结目的地。历史任务按原有声明处理。新任务可按项目成品目录匹配明确的制作指令，受理时保存制作要求和文件名。已配置目录的定时文件交付须绑定已登记的成品。上传前额外比对成品文件名。上传前再核对受理类型与最终阶段声明，执行阶段冻结声明的文档并记录哈希。成功完成后，交付 Worker 从可信记录核对原件，先保存远端文件 ID 再上传；限流和暂时性故障按同一 ID 重试。文件接口返回 401 时等待重新授权，明确缺少写权限时等待修复权限。重新连接同一项目目录后再继续这两类交付。独立报告只读取最终阶段签收的 `delivery.report_markdown`，以运行 ID 命名保存为 Markdown。缺失正文或类型不符时停止交付。执行结果与 `google_drive` 的上传结果分别查询。固定修复走原回执入口。[正式连接](Local_Acceptance_and_Deployment.md#google-drive) · [交付状态及排查](User_Manual.md#delivery) · [交付实现](../workflows/drive_delivery.py)
 
 ## 完整架构
 

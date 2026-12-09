@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from core.documents import document
 from core.identifiers import Name, Objective
 
-Mode = Literal["single", "pipeline", "parallel", "debate", "review_repair", "study"]
+Mode = Literal["single", "pipeline", "parallel", "debate", "review_repair", "study", "editorial"]
 Role = Literal[
     "pm", "architect", "engineer", "reviewer", "qa", "researcher", "operator"
 ]
@@ -277,8 +277,16 @@ class Proposal(PolicyModel):
     mode: Mode | None = None
 
 
+DeliverableKind = Literal["none", "files", "report"]
+
+
+def no_delivery(value: object) -> bool:
+    return value == "none"
+
+
 class TeamRequest(PolicyModel):
     objective: Objective
+    deliverable_kind: DeliverableKind = Field(default="none", exclude_if=no_delivery)
     kind: Kind | None = None
     single_role: Role | None = None
     account_reads: dict[Role, tuple[Name, ...]] = Field(default_factory=dict)
@@ -345,6 +353,8 @@ class TeamRequest(PolicyModel):
         return "researcher"
 
     def planned(self, proposal: Proposal) -> "TeamRequest":
+        if self.mode == "editorial":
+            return self  # The commissioning product already binds every editorial stage.
         mode = self.mode or ("study" if self.requests_study() else proposal.mode)
         kind = self.kind or proposal.kind
         if self.kind is None and self.resources and mode != "study":

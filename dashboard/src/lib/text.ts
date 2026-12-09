@@ -166,7 +166,7 @@ export const MODES: [string, string, string][] = [
 ];
 
 export const modeLabel = (mode: unknown) =>
-  MODES.find(([key]) => key === mode)?.[1] ??
+  (mode === "editorial" ? "撰稿与独立审核" : MODES.find(([key]) => key === mode)?.[1]) ??
   (mode ? String(mode) : "固定修复");
 
 const STAGES: Record<string, string> = {

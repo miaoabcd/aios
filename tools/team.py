@@ -19,6 +19,7 @@ from core.documents import Document, document
 from core.model_manager import WaitingMaster
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied
+from core.project_overview import project_overview
 from core.team_policy import (
     DataClass,
     Management,
@@ -242,7 +243,7 @@ def execute(
             if req.objective.strip() == "/status":
                 return team.status()
             if req.objective.strip() == "/context":
-                return team.store.memory()
+                return {**team.store.memory(), "project": project_overview(team.db, ctx, team.policy, model_grade=req.data_class)}
             if req.objective.strip() == "/agents":
                 return {"agents": team.registry.inventory(req.data_class)}
             if req.objective.strip() == "/result":
@@ -271,7 +272,8 @@ def execute(
                 choice = team.manager.decide(
                     ctx.run_id,
                     req.data_class,
-                    {"objective": req.objective, "kind": req.kind},
+                    {"objective": req.objective, "kind": req.kind,
+                     "project_context": project_overview(team.db, ctx, team.policy, model_grade=req.data_class)},
                     Proposal,
                 )
             except ProjectDataDenied:

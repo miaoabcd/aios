@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -36,6 +37,40 @@ from tools.browser.server import ALLOWED, FIXTURE
 
 
 class BrowserRuntimeTest(WorkspaceTest):
+    def test_public_browser_proxy_allows_https_and_keeps_private_destinations_closed(self):
+        async def check():
+            path = self.root / "public.sock"
+            relay = await asyncio.start_unix_server(server.public_tunnel, path)
+            async with relay:
+                for target in ("localhost:443", "127.0.0.1:443", "example.org:65536", "name@public.example:443"):
+                    reader, writer = await asyncio.open_unix_connection(path)
+                    writer.write(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                    self.assertIn(b"403 Forbidden", await reader.read())
+                    writer.close()
+                    await writer.wait_closed()
+                with patch.object(server, "upstream", autospec=True) as upstream:
+                    reader, writer = await asyncio.open_unix_connection(path)
+                    writer.write(b"CONNECT public.example:8443 HTTP/1.1\r\n\r\n")
+                    _ = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    _ = upstream.assert_awaited_once()
+                    self.assertEqual(upstream.await_args.args[:2] if upstream.await_args else (), ("public.example", 8443))
+                with (
+                    patch.object(server, "public_addresses", autospec=True, return_value=[ipaddress.ip_address("93.184.216.34")]),
+                    patch.object(asyncio, "open_connection", autospec=True) as connect,
+                ):
+                    reader, writer = await asyncio.open_unix_connection(path)
+                    writer.write(b"CONNECT public.example:8443 HTTP/1.1\r\n\r\n")
+                    self.assertIn(b"200 Connection Established", await reader.readuntil(b"\r\n\r\n"))
+                    writer.write(b"plain!")
+                    self.assertEqual(await reader.read(), b"")
+                    writer.close()
+                    await writer.wait_closed()
+                    _ = connect.assert_not_awaited()
+            self.assertEqual(await server.public_addresses("localhost", 443), [])
+        asyncio.run(check())
+
     def test_browser_routes_only_configured_https_dependencies(self):
         site = self.root / "site"
         site.mkdir()

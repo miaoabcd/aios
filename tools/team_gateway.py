@@ -13,6 +13,7 @@ from core.accounts import Accounts
 from core.documents import Document, document, string_field
 from core.identifiers import Name
 from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
+from core.project_overview import project_overview
 from core.team_policy import PolicyModel, Proposal, TeamRequest
 from workers.mcp import StdioTool
 from workflows.collaboration import Collaboration
@@ -99,7 +100,8 @@ def gateway(
             PublishReference.model_json_schema(),
             request_publish,
         ),
-        "get_project_context": (empty, lambda _: team.store.memory()),
+        "get_project_context": (empty, lambda _: {**team.store.memory(),
+            "project": project_overview(team.db, team.ctx, team.policy, model_grade=request.data_class)}),
     }
     server: Server[object, object] = Server(GATEWAY)
 

@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from core.documents import load_document, string_field
+from core.documents import is_string_list, load_document, string_field
 from tests.workspace import WorkspaceTest, override
 from workers._process import CommandOutput
 from workers.claude import (
@@ -61,7 +61,12 @@ sys.exit({exit_code})
                 envelope["structured_output"] = structured
             self.install_reply(json.dumps(envelope))
             reply = run_claude("Observe the page", work, self.root / "logs", worker_home=self.home,
-                               worker_path=str(self.bin_dir), read_only=True, response_schema=schema)
+                               worker_path=str(self.bin_dir), read_only=True, response_schema=schema,
+                               model="worker-model", effort="high")
+            args = load_document(reply.output.stderr_path.read_bytes())["args"]
+            assert is_string_list(args)
+            self.assertEqual(args[args.index("--model") + 1], "worker-model")
+            self.assertEqual(args[args.index("--effort") + 1], "high")
             if structured is None:
                 self.assertEqual(reply.status, "invalid_output")
             else:

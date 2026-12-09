@@ -90,7 +90,7 @@ UMask=0077
 NoNewPrivileges=yes
 MemoryMax=8G
 CPUQuota=400%
-TasksMax=512
+TasksMax={1024 if name == "worker" else 512}
 
 [Install]
 WantedBy=aios.target

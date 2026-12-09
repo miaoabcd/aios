@@ -77,6 +77,7 @@ type TaskStatus = {
   feedback?: { stage?: string; text?: string };
   cancel_requested?: boolean;
   google_drive?: {
+    review_status?: "rejected";
     state?: string;
     error?: string;
     files?: { name?: string; url?: string }[];
@@ -149,6 +150,7 @@ function Composer({
   const [advanced, setAdvanced] = useState(false);
   const [mode, setMode] = useState("");
   const [dataClass, setDataClass] = useState("public");
+  const [deliverable, setDeliverable] = useState("auto");
   const [resource, setResource] = useState("");
   const [role, setRole] = useState("");
   const [agent, setAgent] = useState("");
@@ -185,6 +187,7 @@ function Composer({
   const chosen = [
     mode,
     dataClass !== "public",
+    deliverable !== "auto",
     resource,
     (single || worker) && role,
     worker,
@@ -198,6 +201,7 @@ function Composer({
     const task = {
       objective: text,
       data_class: dataClass,
+      ...(deliverable !== "auto" ? { deliverable_kind: deliverable } : {}),
       ...(resource ? { resources: [resource] } : {}),
       ...(mode ? { mode } : {}),
       ...(single && role ? { single_role: role } : {}),
@@ -221,6 +225,7 @@ function Composer({
       // Planning takes a while, and the next task may already be half written.
       setObjective((now) => (now === sent ? "" : now));
       setDataClass((now) => (now === dataClass ? "public" : now));
+      setDeliverable((now) => (now === deliverable ? "auto" : now));
       if (result.status === "conversation") setReply(result.text ?? "");
       else {
         toast(
@@ -274,6 +279,15 @@ function Composer({
             </label>
             <p className="hint">{MODES.find(([key]) => key === mode)?.[2]}</p>
           </div>
+          <label className="field">
+            项目交付物
+            <select value={deliverable} onChange={(e) => setDeliverable(e.target.value)}>
+              <option value="auto">按项目交付品识别</option>
+              <option value="none">无，仅回复</option>
+              <option value="files">最终文件（已绑定时上传 Drive）</option>
+              <option value="report">独立文字报告（Markdown）</option>
+            </select>
+          </label>
           <label className="field content-start">
             资料等级
             <select
@@ -956,6 +970,7 @@ function TaskDetail({
           )}
           {drive?.state && (
             <Section title="Google Drive 交付">
+              {drive.review_status === "rejected" && <p>审核失败 · 最终退稿归档</p>}
               <p>{own(DRIVE, drive.state) ?? drive.state}</p>
               {drive.error && <p className="hint">{drive.error}</p>}
               <ul className="mt-1 grid gap-1">

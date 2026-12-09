@@ -18,7 +18,7 @@ from pymongo.collection import Collection
 from pymongo.database import Database
 
 from core.accounts import Accounts
-from core.agent_registry import Registry
+from core.agent_registry import Registry, WorkerBlocked
 from core.approvals import (
     Approval,
     ApprovalView,
@@ -27,7 +27,12 @@ from core.approvals import (
     waiting_actions,
 )
 from core.browser_access import SiteApproval
-from core.controller_config import Config, ProjectTools, managed_projects_root
+from core.controller_config import (
+    BrowserBinding,
+    Config,
+    ProjectTools,
+    managed_projects_root,
+)
 from core.documents import Document, document, is_document, string_field
 from core.emergency import (
     action_window,
@@ -43,8 +48,9 @@ from core.model_manager import PROBE, ModelManager
 from core.project_budget import ProjectBudget, ProjectLimits
 from core.project_models import ProjectModels
 from core.project_permissions import PermissionEdit, PermissionView, project_permissions
+from core.project_products import ProjectProducts
 from core.project_skills import Package, ProjectSkills
-from core.project_workers import ProjectWorkers
+from core.project_workers import WORKER_EFFORTS, ProjectWorkers
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 from tools.team import Arguments, execute
 from workflows.collaboration import Collaboration
@@ -166,7 +172,7 @@ def _withdraw_work(
     """Finish unstarted work; a running stage acknowledges cancellation itself."""
     scope: Document = {"principal_id": principal, "project_id": project}
     _ = db.project_schedules.update_many(
-        {**scope, "enabled": True},
+        {**scope, "$or": [{"enabled": True}, {"paused_reason": "awaiting_topic"}]},
         {"$set": {"enabled": False, "next_at": None, "paused_reason": "access_revoked"}, "$unset": {"pending_at": ""}},
     )
     with locked(private_state_dir() / "team-admission.lock"):
@@ -206,10 +212,14 @@ def _withdraw_work(
             {"$set": {"drive_delivery.state": "blocked", "drive_delivery.error": "Project membership revoked"}},
         )
 
+    chats = [chat for chat, who in access.telegram.items() if chat.isdecimal() and who.principal == principal]
+    _ = db.bot_preferences.update_many(
+        {"_id": {"$in": [f"{access.bot_id}/{chat}" for chat in chats]}, "topic_edit.project": project},
+        {"$unset": {"topic_edit": ""}},
+    )
     _ = db.bot_jobs.update_many(
         {"project": project, "done": {"$ne": True}, "bot_id": access.bot_id, "$or": [
-            {"principal": principal}, {"chat": {"$in": [int(chat) for chat, who in access.telegram.items()
-                                                       if chat.isdecimal() and who.principal == principal]}},
+            {"principal": principal}, {"chat": {"$in": [int(chat) for chat in chats]}},
         ]},
         {"$set": {"done": True, "delivery_status": "MEMBERSHIP_REVOKED"}},
     )
@@ -220,7 +230,7 @@ def _withdraw_work(
                       {"reply_project": {"$exists": False}, "project": project,
                        "command": {"$nin": ["/help", "/start", "/skills", "/projects", "/use"]}},
                       {"command": "/use", "target": project}]},
-             {"$or": [{"status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING"]}},
+             {"$or": [{"status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"]}},
                       {"send_after": {"$exists": True}}]},
          ]},
         {"$set": {"status": "WITHDRAWN"}, "$unset": {"send_after": ""}},
@@ -585,6 +595,30 @@ class Control:
                 name, self.actor.principal, self.actor.admin
             )
 
+    def products(self, project: str, edit: ProjectProducts | None = None) -> ProjectProducts:
+        self.human()
+        with membership_access(self.actor.principal, project, shared=True):
+            cfg = self.config(project)
+            key = ProjectWorkers.key(project, cfg.context(project, "products").project)
+            if edit is None:
+                return ProjectProducts.load(self.db, key)
+            self.admin()
+            if any(p.browser and p.browser not in cfg.project_tools.get(project, {}) for p in edit.products):
+                raise ValueError("Product references an unavailable project browser")
+            roster = ProjectWorkers.load(self.db, project, cfg.context(project, "products").project)
+            for product in edit.products:
+                if staff := product.editorial:
+                    duties = [(staff.writer, {"operator"}), (staff.fact_checker, {"operator", "researcher"})]
+                    if staff.designer:
+                        duties.append((staff.designer, {"architect"}))
+                    for name, required in duties:
+                        agent = self.policy.agents.get(name)
+                        if not agent or not agent.enabled or not roster.includes(name) or not required.issubset(agent.roles):
+                            raise ValueError("Editorial worker lacks a required project role: " + name)
+            with action_window():
+                _ = self.db.project_briefs.update_one({"_id": key}, {"$set": edit.model_dump(mode="json")}, upsert=True)
+            return edit
+
     def workers(self, project: str, edit: ProjectWorkers | None = None) -> Document:
         self.admin()
         ctx = self.context(project)
@@ -600,6 +634,7 @@ class Control:
                     "engine": agent.engine,
                     "roles": sorted(agent.roles),
                     "models": sorted(agent.models),
+                    "efforts": list(WORKER_EFFORTS[agent.engine]),
                 }
                 for name, agent in self.policy.agents.items()
                 if agent.enabled
@@ -668,10 +703,36 @@ class Control:
             self.db, cfg.context(project, request), self.policy, cfg.timeout
         )
 
+    def refresh_browser_workers(self, project: str, request: str, task: TeamRequest) -> None:
+        worker = task.assignments.get("operator")
+        if not worker or task.data_class != "public" or len(task.resources) != 1:
+            return
+        cfg = self.config(project)
+        key = task.resources[0]
+        browser = cfg.project_tools.get(project, {}).get(key)
+        if not isinstance(browser, BrowserBinding) or browser.persistent or browser.schedule_probe is None:
+            return
+        team = self.team(project, request)
+        team.budget.model_policy().check_data(task.data_class)
+        tool = cfg.tool_servers()[project][key]
+        probe = browser.schedule_probe
+        operators = [worker]
+        if task.mode == "editorial" and (checker := task.assignments.get("researcher")):
+            operators.append(checker)
+        for worker in operators:
+            if team.registry.verified(worker, "operator") and team.registry.resource_verified(worker, key, tool):
+                continue
+            if worker not in self.policy.agents or team.ctx.artifact_root is None:
+                raise WorkerBlocked("Scheduled browser worker unavailable")
+            result = team.registry.probe(worker, "operator", team.ctx.artifact_root / "probes", key, tool,
+                                         probe.title, url=probe.origin + "/", data_class="public", timeout=cfg.timeout)
+            if result["health"] != "ready":
+                raise WorkerBlocked("Scheduled browser check did not pass")
+
     def submit(
         self, project: str, request: str, task: TeamRequest, *, planned: bool = False,
         telegram_chat: int | None = None, retry_planning: bool = False, dispatching: bool = False,
-        schedule_workspace: str | None = None,
+        schedule_workspace: str | None = None, schedule_day: str | None = None, schedule_product: str | None = None,
     ) -> Document:
         # Register the request while membership is stable. Remote model calls run after release.
         with locked(private_state_dir() / "create-project.lock", shared=True):
@@ -688,7 +749,7 @@ class Control:
                 ]
                 if len(matches) == 1:
                     task = task.model_copy(update={"resources": tuple(matches)})
-            task = team.intent(task, schedule_workspace=schedule_workspace)
+            task = team.intent(task, schedule_workspace=schedule_workspace, schedule_day=schedule_day, schedule_product=schedule_product)
             if schedule_workspace is not None:
                 return team.status()
             if telegram_chat is not None:
@@ -710,6 +771,11 @@ class Control:
                 not planned and not dispatching and document(intake.get("planning", {})).get("state") in ("queued", "running")
             ):
                 return team.status()
+        if task.mode == "editorial" and not (planned or dispatching):
+            try:
+                self.refresh_browser_workers(project, request, task)
+            except WorkerBlocked:
+                return team.waiting("waiting_worker")
         if not planned and self.policy.primary:
             from tools.hermes_team import plan_with_hermes
 

@@ -39,6 +39,7 @@ from core.project_permissions import (
     RevisionChanged,
     SiteCapacity,
 )
+from core.project_products import ProductConflict, ProjectProducts
 from core.project_schedules import DailySchedule, ScheduleConflict, schedule, schedules
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
@@ -162,6 +163,10 @@ def application(
     @app.exception_handler(SitePermissionsBusy)
     async def site_busy(_: Request, exc: SitePermissionsBusy) -> JSONResponse:
         return JSONResponse({"code": "site_permissions_busy", "detail": str(exc)}, status_code=423)
+
+    @app.exception_handler(ProductConflict)
+    async def product_conflict(_: Request, exc: ProductConflict) -> JSONResponse:
+        return JSONResponse({"code": "project_product_conflict", "detail": str(exc)}, status_code=422)
 
     @app.exception_handler(ScheduleConflict)
     async def schedule_conflict(_: Request, exc: ScheduleConflict) -> JSONResponse:
@@ -292,6 +297,14 @@ def application(
     ) -> Document:
         return control.planning_policy(project, body)
 
+    @app.get("/projects/{project}/products")
+    def get_products(project: str, control: Annotated[Control, Depends(session)]) -> ProjectProducts:
+        return control.products(project)
+
+    @app.put("/projects/{project}/products")
+    def put_products(project: str, body: ProjectProducts, control: Annotated[Control, Depends(session)]) -> ProjectProducts:
+        return control.products(project, body)
+
     @app.get("/projects/{project}/workers")
     def project_workers(
         project: str, control: Annotated[Control, Depends(session)]
@@ -336,28 +349,28 @@ def application(
             raise HTTPException(423, "Project GUI permissions are in use") from None
 
     @app.get("/projects/{project}/schedules")
-    def list_schedules(project: str, control: Annotated[Control, Depends(session)], after: str = "") -> Document:
-        items, cursor = schedules(control, project, after)
+    def list_schedules(project: str, control: Annotated[Control, Depends(session)], after: str = "", shared: bool = False) -> Document:
+        items, cursor = schedules(control, project, after, shared=shared)
         return {"items": items, "next": cursor}
 
     @app.get("/projects/{project}/schedules/{name}")
-    def get_schedule(project: str, name: Name, control: Annotated[Control, Depends(session)]) -> Document:
-        return schedule(control, project, name)
+    def get_schedule(project: str, name: Name, control: Annotated[Control, Depends(session)], shared: bool = False) -> Document:
+        return schedule(control, project, name, shared=shared)
 
     @app.put("/projects/{project}/schedules/{name}")
     def save_schedule(project: str, name: Name, body: DailySchedule, control: Annotated[Control, Depends(session)],
-                      create_only: bool = False, revision: str | None = None) -> Document:
-        return schedule(control, project, name, body, create_only=create_only, revision=revision)
+                      create_only: bool = False, revision: str | None = None, shared: bool = False) -> Document:
+        return schedule(control, project, name, body, create_only=create_only, revision=revision, shared=shared)
 
     @app.post("/projects/{project}/schedules/{name}/{command}")
     def switch_schedule(project: str, name: Name, command: Literal["pause", "resume"],
-                        control: Annotated[Control, Depends(session)], revision: str | None = None) -> Document:
-        return schedule(control, project, name, command, revision=revision)
+                        control: Annotated[Control, Depends(session)], revision: str | None = None, shared: bool = False) -> Document:
+        return schedule(control, project, name, command, revision=revision, shared=shared)
 
     @app.delete("/projects/{project}/schedules/{name}")
     def delete_schedule(project: str, name: Name, control: Annotated[Control, Depends(session)],
-                        revision: str | None = None) -> Document:
-        return schedule(control, project, name, "delete", revision=revision)
+                        revision: str | None = None, shared: bool = False) -> Document:
+        return schedule(control, project, name, "delete", revision=revision, shared=shared)
 
     @app.post("/tasks")
     def submit(body: Task, control: Annotated[Control, Depends(session)]) -> Document:

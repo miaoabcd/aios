@@ -773,11 +773,22 @@ class ControlTests(ManagementFixture):
     def test_claude_cli_model_settings_and_dispatch(self):
         ctl = self.control()
         (Path.home() / ".claude").mkdir(parents=True)
+        login = Path.home() / ".claude/.credentials.json"
+        _ = login.write_text("fixture")
+        login.chmod(0o600)
+        personal = login.with_name("settings.json")
+        _ = personal.write_text('{"effortLevel":"xhigh"}')
         exe = self.root / "claude"
         _ = exe.write_text("""#!/usr/bin/python3
 import json, os, sys
 args = sys.argv[1:]
+from pathlib import Path
+config = Path.home() / ".claude"
+assert not (config / "settings.json").exists()
+(config / "settings.json").write_text("{}")
+assert (config / ".credentials.json").read_text() == "fixture"
 assert args[args.index("--tools") + 1] == ""
+assert args[args.index("--effort") + 1] == "medium"
 assert "--safe-mode" in args and "--strict-mcp-config" in args
 assert "AIOS_MONGO_URI" not in os.environ and os.getcwd() == "/job"
 prompt = json.load(sys.stdin)
@@ -819,6 +830,7 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
                 ).status_code,
                 200,
             )
+            self.assertEqual(personal.read_text(), '{"effortLevel":"xhigh"}')
             # The check serves no task, yet it spent the project's quota and is part of its usage.
             checked = ctl.usage("p")
             self.assertEqual(
@@ -1168,6 +1180,12 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
             result = http.put(path, headers=headers, json={"workers": {"worker": "project-model"}})
             self.assertEqual(result.status_code, 200)
             self.assertEqual(ctl.team("p", "task").registry.roster.model_for("worker"), "project-model")
+            selection = {"worker": {"model": "project-model", "effort": "high"}}
+            self.assertEqual(http.put(path, headers=headers, json={"workers": selection}).status_code, 200)
+            self.assertEqual(load_document(http.get(path, headers=headers).content)["workers"], selection)
+            invalid = http.put(path, headers=headers, json={"workers": {"worker": {"effort": "minimal"}}})
+            self.assertEqual(invalid.status_code, 409)
+            self.assertEqual(ctl.team("p", "task").registry.roster.effort_for("worker"), "high")
             self.assertEqual(http.put(path, headers=headers, json={"workers": {}}).status_code, 200)
             self.assertFalse(ctl.team("p", "task").registry.inventory("internal"))
             self.assertEqual(http.put(path, headers=headers, json={"workers": None}).status_code, 200)

@@ -126,6 +126,10 @@ AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" AIOS_BROWSER_EVIDENCE="$PWD/art
 
 ## 第 47–48 步 · 模型、委派与协作
 
+项目配置管理使用发指令者的工作区绑定。Telegram 的 `/manage worker` 和 `/manage schedule` 把单一目标及允许调整的字段交给本项目规划模型。控制层复核权限、版本和 Worker 配置后应用变更。计划仍以创建者的身份提交。工作区的成品目录供临时制作请求和定时计划复用，文件范围在受理时保存，Drive 交付时按阶段回执和文件名再次核对。[管理和交付手册](User_Manual.md#daily-schedules)
+
+工作区成品可选择 `editorial` 模式。临时交办和定时触发都使用成品登记的撰稿人与独立审核员。要求配图的长文增加一名设计 Worker，审核通过后才生成封面及可选数据图。[成品配置、工作分配与文件命名](User_Manual.md#delivery)
+
 `tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后，将每个 Worker 的 `home` 改成已为该实例准备的绝对路径，再填写模型等本机参数。此阶段的兼容性复验使用 Gemini CLI 0.71.1。仅启用 Codex 和 Claude 的部署可以使用自己的两个引擎；复现 Gemini 用例时才需安装相应 CLI。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
 
 ```bash
@@ -307,7 +311,7 @@ JSON
 
 回复目标由原私聊和消息 ID 决定。刚收到请求时显示“已收到任务请求”。提交计划时，如果指定的 Worker 未注册、岗位未获授权、引擎配置无效、运行目录不可访问或 CLI 不可执行，控制层会在原请求上记录失败的岗位和原因。网关重启或同一消息重投后，原私聊仍可查询这条记录。恢复 Worker 后可重新提交计划，受理成功后沿用原 `run_id` 并显示执行进度。
 
-收到审核意见后，控制层重新校验本次成果，将补丁全文、SHA-256、原测试文件及前后退出码、审核者和意见正文放在一份 UTF-8 附件 `result.json` 中。审核者要求修改时，附件保留其原文。模拟发送记录的 `document.content` 是完整附件内容。[Telegram 文本消息](https://core.telegram.org/bots/api#sendmessage) · [Telegram 文件消息](https://core.telegram.org/bots/api#senddocument)
+收到审核意见后，控制层重新校验本次成果，Telegram 默认发送审核、测试和补丁的文字内容。显式请求原始 JSON 时，可取得补丁全文、SHA-256、原测试文件及前后退出码、审核者和意见正文。固定流程的原始模拟回执将这些字段放在 UTF-8 附件 `result.json` 中。审核者要求修改时，附件保留其原文。模拟发送记录的 `document.content` 是完整附件内容。[Telegram 文本消息](https://core.telegram.org/bots/api#sendmessage) · [Telegram 文件消息](https://core.telegram.org/bots/api#senddocument)
 
 每次运行都会重新读取状态和核验证据。成果被更改时只生成“已暂缓交付”的状态消息。请求不存在、Bot 不匹配或管理员已变更绑定时，命令返回非零，标准输出为空。
 

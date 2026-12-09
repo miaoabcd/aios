@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from typing_extensions import override
 
+from core.documents import document, load_document
 from core.team_policy import Agent
 from tools.stdio_binding import serve_local
 from workers.native_runtime import codex_permissions, native_runtime
@@ -217,6 +218,7 @@ class NativeModelTests(unittest.TestCase):
 
     def test_installed_gemini_uses_only_bound_provider(self):
         paths: list[str] = []
+        levels: list[object] = []
 
         class Endpoint(BaseHTTPRequestHandler):
             @override
@@ -225,7 +227,10 @@ class NativeModelTests(unittest.TestCase):
 
             def do_POST(self) -> None:
                 paths.append(self.path)
-                _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body_in = load_document(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if ":streamGenerateContent" in self.path:
+                    generation = document(body_in.get("generationConfig", {}))
+                    levels.append(document(generation.get("thinkingConfig", {})).get("thinkingLevel"))
                 streaming = ":streamGenerateContent" in self.path
                 result = {
                     "candidates": [
@@ -284,7 +289,7 @@ class NativeModelTests(unittest.TestCase):
                     max_calls=10,
                     max_concurrent=1,
                     model_origin=origin,
-                    models=frozenset({"gemini-2.5-flash"}),
+                    models=frozenset({"gemini-3-flash-preview"}),
                 )
                 reply = run_turn(
                     agent,
@@ -293,8 +298,10 @@ class NativeModelTests(unittest.TestCase):
                     root / "logs",
                     os.environ["PATH"],
                     50,
-                    model="gemini-2.5-flash",
+                    model="gemini-3-flash-preview",
+                    effort="low",
                 )
+                self.assertIn("LOW", levels, str(paths))
                 self.assertEqual(
                     reply.text,
                     "Gemini verified",
