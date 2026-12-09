@@ -1,6 +1,7 @@
 """Retry verified final document delivery independently of worker execution."""
 
 import hashlib
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -9,6 +10,7 @@ import httpx
 from pydantic import TypeAdapter
 from pymongo.database import Database
 
+from core.attachments import attachment_bytes
 from core.controller_config import Config
 from core.documents import Document, document, string_field
 from core.emergency import EmergencyStop, action_window, private_state_dir
@@ -101,7 +103,9 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
                         Management.model_validate(current["policy_snapshot"]),
                         cfg.timeout,
                     )
-                    if document(current["queue"])["outcome"] == "changes_required":
+                    if delivery.get("review_each_post") is True:
+                        files = deliver_posts(team, project, binding, delivery)
+                    elif document(current["queue"])["outcome"] == "changes_required":
                         files = archive_rejection(team, project, binding, delivery)
                     else:
                         result = team.result()
@@ -153,6 +157,63 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
             return True
     except (ResourceBusy, EmergencyStop):
         return False
+
+
+def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBinding, delivery: Document) -> list[Document]:
+    result = team.result()
+    reviews = TypeAdapter(list[Document]).validate_python(result["post_reviews"])
+    grant = OAuthGrant.model_validate_json(project.vault(binding.connection).for_handler().get_secret_value())
+    previous = {string_field(f, "slot"): f for f in TypeAdapter(list[Document]).validate_python(delivery.get("files", []))}
+    with httpx.Client(timeout=60) as client, tempfile.TemporaryDirectory(dir=team.ws.root) as staging:
+        drive = Drive(client, grant.access(client))
+        day = project.day_folder(drive, binding.folder, string_field(delivery, "day")) if "day" in delivery else binding.folder
+        slots = [string_field(p, "slot") for p in reviews] + ["sources"]
+        ids: Document = document(delivery.get("post_ids", {}))
+        if not ids:
+            ids = {slot: ident for slot, ident in zip(slots, drive.allocate(len(slots)), strict=True)}
+            if not team.db.workflow_runs.update_one({**team.scope, "drive_delivery.post_ids": {"$exists": False}},
+                    {"$set": {"drive_delivery.post_ids": ids}}).matched_count:
+                raise RecoveryError("Post ID allocation changed")
+        if set(ids) != set(slots):
+            raise RecoveryError("Post ID allocation differs from the batch")
+        files: list[Document] = []
+        def put(slot: str, folder: str, name: str, body: bytes) -> None:
+            ident = string_field(ids, slot)
+            path = Path(staging) / slot
+            _ = path.write_bytes(body)
+            sha = hashlib.sha256(body).hexdigest()
+            item: Document = {"slot": slot, "folder": folder, "name": name, "sha256": sha, "url": "https://drive.google.com/open?id=" + ident}
+            if prior := previous.get(slot):
+                if prior != item:
+                    drive.replace_markdown(ident, folder, name, path, sha, prior)
+            else:
+                drive.upload(ident, folder, name, path, sha)
+            files.append(item)
+        notes = ["# 热点与来源"]
+        rejected_folder = ""
+        for post in reviews:
+            slot, title = string_field(post, "slot"), string_field(post, "title")
+            passed = post["verdict"] == "pass"
+            reason = string_field(post, "reason")
+            state = "通过" if passed else "审核失败"
+            notes.append(f"## {slot} · {title} · {state}\n\n" + string_field(post, "sources"))
+            if not passed:
+                notes[-1] += "\n\n退稿原因：" + reason
+                if delivery.get("archive_rejected") is not True:
+                    continue
+                rejected_folder = rejected_folder or project.rejected_folder(drive, day)
+            stem = re.sub(r"[^\w-]+", "-", title).strip("-")[:65] or "短帖"
+            name = ("" if passed else "审核失败-") + slot + "-" + stem + ".md"
+            relative = "deliverables/" + string_field(post, "draft") + "/" + string_field(post, "filename")
+            body = attachment_bytes(team.ws.root, relative, 120_000)
+            if hashlib.sha256(body).hexdigest() != post["sha256"]:
+                raise RecoveryError("Post changed after review")
+            if not passed:
+                body = ("# 审核失败 · " + title + "\n\n退稿原因：" + reason + "\n\n---\n\n").encode() + body
+            put(slot, day if passed else rejected_folder, name, body)
+            notes[-1] += "\n\n[" + ("打开短帖" if passed else "查看退稿及原因") + "](" + string_field(files[-1], "url") + ")"
+        put("sources", day, "热点与来源.md", ("\n\n".join(notes) + "\n").encode())
+        return files
 
 
 def archive_rejection(

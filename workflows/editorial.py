@@ -12,6 +12,7 @@ from pydantic import Field, model_validator
 
 from core.attachments import attachment_bytes
 from core.documents import Document, document, string_field
+from core.project_products import source_note
 from core.team_policy import PolicyModel
 from workflows.verification import RecoveryError
 
@@ -23,6 +24,20 @@ PALETTES = {
     "forest": ("#12392F", "#FBF5DE", "#ACD87D", "#F1A38F"),
     "violet": ("#30203C", "#FFF2DE", "#D2B1F0", "#F5AF73"),
 }
+
+
+class PostDecision(PolicyModel):
+    filename: str = Field(min_length=4, max_length=120)
+    title: Label
+    verdict: Literal["pass", "revise"]
+    reason: str = Field(min_length=1, max_length=1500, pattern=r"\S")
+    sources: str = Field(min_length=1, max_length=6000, pattern=r"\S")
+
+    @model_validator(mode="after")
+    def cited(self):
+        if self.verdict == "pass" and not re.search(r"https://[^\s]+", self.sources):
+            raise ValueError("An approved post requires a cited source note")
+        return self
 
 
 class Datum(PolicyModel):
@@ -102,12 +117,6 @@ def draft_texts(root: Path, proof: Document) -> dict[str, str]:
     if not texts or any(not body.strip() for body in texts.values()):
         raise RecoveryError("Empty editorial handoff")
     return texts
-
-
-def source_note(name: str) -> bool:
-    return bool(
-        re.search(r"(?:^|[-_])sources?(?:[-_]notes)?\.md$", name, re.IGNORECASE)
-    )
 
 
 def article(texts: dict[str, str]) -> tuple[str, str]:

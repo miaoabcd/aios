@@ -3,7 +3,7 @@
 import re
 from typing import cast
 
-from core.documents import is_document
+from core.documents import Document, document, is_document
 from core.project_overview import overview_text
 
 _LABELS = {"project": "项目", "project_id": "项目", "mode": "协作模式", "agent": "Worker", "role": "职责",
@@ -69,6 +69,26 @@ def readable(cmd: str, value: object) -> str:
         return overview_text(value)
     if cmd == "/use" and "project" in value:
         return f"已切换到项目 {value['project']}。"
+    if cmd in ("/result", "/status") and isinstance(value.get("post_reviews"), list):
+        posts = cast(list[Document], value["post_reviews"])
+        drive = document(value["google_drive"]) if is_document(value.get("google_drive")) else {}
+        files = {str(f.get("slot")): f for f in cast(list[Document], drive.get("files", []))}
+        passed = sum(p["verdict"] == "pass" for p in posts)
+        lines = [f"英文短帖 · {passed}/{len(posts)} 篇通过"]
+        for p in posts:
+            slot = str(p["slot"])
+            decision = "通过" if p["verdict"] == "pass" else "退稿"
+            lines.append(f"{slot} · {p['title']} · {decision}")
+            if slot in files and drive.get("state") == "uploaded":
+                lines.append(str(files[slot]["url"]))
+            if p["verdict"] == "revise":
+                reason = " ".join(str(p["reason"]).split())
+                lines.extend([reason if len(reason) <= 120 else reason[:119] + "…", f"/retry_post {value['run_id']} {slot}"])
+        if drive.get("state") == "uploaded" and "sources" in files:
+            lines.append("热点与来源 " + str(files["sources"]["url"]))
+        elif drive:
+            lines.append("Drive 交付：" + str(drive.get("error") or drive.get("state")))
+        return "\n".join(lines)
     if cmd in ("/result", "/status") and value.get("status") == "changes_required" and value.get("mode") == "editorial":
         feedback = value.get("feedback")
         reason = feedback.get("text") if is_document(feedback) else None

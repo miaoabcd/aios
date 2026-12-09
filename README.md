@@ -34,7 +34,7 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目的每个 Worker 分别选择执行模型和推理强度，并管理允许访问的网站和桌面应用。超级用户可以为每个项目限定可用的主备规划模型，以及规划器和 Worker 可接收的任务资料等级。新协作任务默认按公开资料（`public`）处理。内部或受限任务可在 Web 显式选择等级，或在 Telegram 发送 `/task internal <说明>`、`/task restricted <说明>`。Telegram 为每位用户分别记住各项目的协作模式，发 `/mode auto` 可恢复自动选择。项目的每日调用、每日事件和磁盘限额默认不限。自动化客户端可用个人令牌通过 FastAPI 提交和查询任务。部署者也可在可信主机用本地 CLI 按控制器配置操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
-项目可为短帖、长文等成品设置独立审核。撰稿 Worker 提交正文与来源，另一名 Worker 在浏览器复核，提出修改或放行。长文还可指定第三名 Worker 设计封面，并根据核准的数据制作图表。通过的成品可一起交付到项目 Drive 日期目录。项目也可按成品启用退稿归档，在最终退稿的文件名和正文中标明审核失败，并附审核员给出的原因。
+项目可为短帖、长文等成品设置独立审核。撰稿 Worker 提交正文与来源，另一名 Worker 在浏览器复核，提出修改或放行。长文还可指定第三名 Worker 设计封面，并根据核准的数据制作图表。通过的成品可一起交付到项目 Drive 日期目录。短帖批次可以逐篇审核，已通过的稿件保留版本，退稿可按编号单独重试。Telegram 可只发送最终汇总，Drive 日期目录区分通过稿和退稿。项目也可按成品启用退稿归档，在最终退稿的文件名和正文中标明审核失败，并附审核员给出的原因。
 
 部署者可在可信主机上为项目启用 Google Drive 交付。首次授权时，AIOS 在个人网盘根目录创建固定文件夹（默认名为「AIOS 交付」）。每个启用交付的项目都有以项目名命名的子目录。部署者可复用既有 Google 授权，并按项目启用日期子目录。项目可预先登记成品及文件要求。成员可直接交办“写一篇短帖”，定时计划也可绑定成品。Drive 只接收通过核验的项目交付物。没有预设成品的项目可在 Telegram 用 `/deliver files <要求>` 交付最终文件，或用 `/deliver report <要求>` 交付 Markdown 报告。Web 在任务或计划中设置「项目交付物」。私聊问答、日志和运行回执留在系统内。用 `/status <任务ID>` 或控制台可查看上传状态和文件链接。[配置 Google Drive](doc/Local_Acceptance_and_Deployment.md#google-drive)
 
@@ -62,7 +62,7 @@ Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务
 
 Personal AI OS turns a Linux host into a multi-agent workstation you can direct from **Telegram**. Send a goal in a private chat and assign agents to operate websites, use desktop software, research a question, or change code. The same chat carries task updates, approval requests, and results. The web dashboard offers a task timeline and desktop takeover. Each deliverable is tied to the task, worker, and execution record that produced it.
 
-Projects can assign separate workers to write and fact-check publications. The checker reads the actual draft and opens its sources. An article can also have a dedicated designer who creates its cover and charts from verified data. The approved files can be delivered together to the project’s dated Drive folder. A project can also archive the last rejected draft and its source notes, with the failure marked in each filename and the reviewer’s reason at the top of each document.
+Projects can assign separate workers to write and fact-check publications. The checker reads the actual draft and opens its sources. An article can also have a dedicated designer who creates its cover and charts from verified data. The approved files can be delivered together to the project’s dated Drive folder. A project can also archive the last rejected draft and its source notes, with the failure marked in each filename and the reviewer’s reason at the top of each document. Short-post batches support individual decisions and single-post retries. Telegram delivers the final summary, and Drive separates approved posts from rejected drafts.
 
 **Your first task.** In a private chat, send `/help`, then `/projects` and `/use PROJECT`. Describe your goal and what you want delivered. In the web dashboard, select that project and open Tasks to follow the run. Both interfaces show your tasks when registered to the same principal. [First task walkthrough (Chinese)](doc/User_Manual.md#first-task) · [Dashboard guide (Chinese)](doc/User_Manual.md#access)
 

@@ -38,7 +38,12 @@ from core.locks import locked
 from core.model_manager import ModelManager
 from core.project_budget import ProjectBudget
 from core.project_overview import project_overview
-from core.project_products import ProductConflict, ProjectProducts, scheduled_filename
+from core.project_products import (
+    ProductConflict,
+    ProjectProducts,
+    scheduled_filename,
+    source_note,
+)
 from core.project_skills import ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
@@ -57,11 +62,11 @@ from workers.team_turn import run_turn
 from workflows.deliverables import Delivery, freeze, output_folders, producing_stage
 from workflows.editorial import (
     ArtDirection,
+    PostDecision,
     Series,
     article,
     draft_texts,
     render_artwork,
-    source_note,
     verify_series,
 )
 from workflows.pipeline import frozen_cargo_inputs, read_regular_file, run_regression
@@ -121,11 +126,24 @@ class EditorialReview(Answer):
     charts: list[Series] = Field(default_factory=list, max_length=3)
 
 
+class PostReview(EditorialReview):
+    posts: list[PostDecision] = Field(min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def consistent(self):
+        expected = "pass" if all(p.verdict == "pass" for p in self.posts) else "revise"
+        if self.verdict != expected or self.charts or len({p.filename for p in self.posts}) != len(self.posts):
+            raise ValueError("Batch verdict must agree with distinct per-post decisions")
+        return self
+
+
 class CoverDesign(Answer):
     art: ArtDirection
 
 
 def answer_schema(stage: str, delivery: bool) -> type[Answer]:
+    if stage.startswith("fact-check-posts-"):
+        return PostReview
     if stage.startswith("fact-check-"):
         return EditorialReview
     if stage.startswith("artwork-"):
@@ -245,6 +263,8 @@ class Collaboration:
                     initial["product_files"] = list(product.files)
             elif catalog.products and req.deliverable_kind != "none":
                 raise ProductConflict("这个项目只接收已登记的交付品。用 /project 查看，再交办对应的成品。")
+            if product and product.editorial and product.editorial.review_each_post:
+                initial["review_each_post"] = True
             if product and product.editorial and product.editorial.archive_rejected:
                 initial["archive_rejected"] = True
         self.budget.reserve(self.ctx.run_id + "/admission")
@@ -473,7 +493,7 @@ class Collaboration:
         if "engineer" in roles:
             _ = self.ctx.regression_test()
         drive = None if req.deliverable_kind == "none" else DriveProject(self.db, self.ctx.project_id, self.ctx.project).pending_delivery(self.scope)
-        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1}) or {}
+        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1, "review_each_post": 1}) or {}
         if drive is not None:
             drive.update(intake)
         row = {
@@ -563,7 +583,7 @@ class Collaboration:
                     {"run_id": self.ctx.run_id}, {"stage": 1, "state": 1}
                 ).sort("$natural", 1)
             ]
-            if status["status"] == "changes_required":
+            if status["status"] == "changes_required" and not row.get("post_baseline"):
                 stage = string_field(document(row["report"]), "decision_stage")
                 proof = self.proof(stage)
                 status["feedback"] = {
@@ -576,7 +596,7 @@ class Collaboration:
             and is_document(delivery) and delivery.get("archive_rejected") is True
         )
         if rejected_archive and is_document(drive_status := status.get("google_drive")):
-            drive_status["review_status"] = "rejected"
+            drive_status["review_status"] = "per_post" if row.get("post_baseline") else "rejected"
         if (is_document(drive_status := status.get("google_drive")) and drive_status["state"] == "pending"
                 and queue["state"] == "done" and status["status"] != "completed" and not rejected_archive):
             drive_status["state"] = "not_delivered"
@@ -629,7 +649,8 @@ class Collaboration:
 
     def result(self) -> Document:
         state = self.status()
-        if state["status"] != "completed":
+        if state["status"] != "completed" and not (state["status"] == "changes_required" and
+                self.db.workflow_runs.find_one({**self.scope, "post_baseline": {"$exists": True}}, {"_id": 1})):
             return state
         row = self.record()
         report = document(row["report"])
@@ -701,9 +722,91 @@ class Collaboration:
             result.update(self.editorial_result(row, proofs))
         return result
 
+    @action_window()
+    def retry_post(self, slot: str, command_id: str) -> None:
+        row = self.record()
+        if not (document(row.get("editorial_files", {})).get("review_each_post") or row.get("post_baseline")):
+            raise ProductConflict("该记录没有逐篇审核结果。")
+        prior_commands = document(row.get("post_retry_ids", {}))
+        command_key = digest([command_id])
+        if command_key in prior_commands:
+            if prior_commands[command_key] != slot:
+                raise ProductConflict("该重试标识已用于其他短帖。")
+            return
+        queue = document(row["queue"])
+        drive = document(row.get("drive_delivery", {}))
+        settled = queue.get("outcome") == "completed" or (row.get("post_baseline") and queue.get("outcome") == "changes_required")
+        if not settled or queue["state"] != "done" or (drive and drive["state"] != "uploaded"):
+            raise ProductConflict("请在本次审核和交付结束后重试退稿。")
+        self.budget.model_policy().check_data(TeamRequest.from_record(row["team_request"]).data_class)
+        report = document(row["report"])
+        evidence = TypeAdapter(list[str]).validate_python(report["evidence"])
+        posts = self.final_posts(row, [self.proof(stage) for stage in evidence])
+        post = next((p for p in posts if p["slot"] == slot and p["verdict"] == "revise"), None)
+        if not post:
+            raise ProductConflict("请选择审核未通过的短帖编号。")
+        number = max(int(stage.split("-")[-1]) for stage in evidence) + 1
+        updates: Document = {"post_retry_ids." + command_key: slot, "queue": {"state": "queued", "created": time.time()},
+                             "post_retry": {"round": number, "command": command_id, "filename": post["filename"],
+                                            "inputs": [post["draft"], post["review"]], "evidence": evidence}}
+        if drive:
+            updates.update({"drive_delivery.state": "pending", "drive_delivery.next": 0})
+        if not self.db.workflow_runs.update_one({**self.scope, "queue": queue, "report": report},
+                {"$set": updates, "$unset": {"decision": "", "drive_delivery.error": ""}}).matched_count:
+            raise ProductConflict("该批次已发生变化，请重新查看结果。")
+
+    def post_decisions(self, stage: str, baseline: Document) -> list[PostDecision]:
+        if stage == baseline.get("review"):
+            proof = self.proof(stage)
+            if digest(proof["hashes"]) != baseline.get("review_hash"):
+                raise RecoveryError("Migrated review differs from its verified source")
+            posts = TypeAdapter(list[PostDecision]).validate_python(baseline["posts"])
+            lines = string_field(proof, "text").splitlines()
+            for number, post in enumerate(posts, 1):
+                prefix = f"{number:02} — " + ("Pass." if post.verdict == "pass" else "Revise.")
+                if not any(line.startswith(prefix) and line == post.reason for line in lines):
+                    raise RecoveryError("Migrated decision differs from the independent review")
+            return posts
+        review = PostReview.model_validate_json(attachment_bytes(self.ws.root, stage + ".json", 1_000_000))
+        return review.posts
+
+    def final_posts(self, row: Document, proofs: list[Document]) -> list[Document]:
+        req = TeamRequest.from_record(row["team_request"])
+        files = TypeAdapter(list[str]).validate_python(document(row["editorial_files"])["product_files"])
+        slots = [n for n in files if not source_note(n)]
+        decisions: dict[str, Document] = {}
+        by_stage = {string_field(p, "task_id"): p for p in proofs}
+        baseline = document(row.get("post_baseline", {}))
+        for check_stage, check in by_stage.items():
+            if not check_stage.startswith("fact-check-posts-") and check_stage != baseline.get("review"):
+                continue
+            draft_stage = "draft-" + check_stage.rsplit("-", 1)[1]
+            draft = by_stage[draft_stage]
+            texts = draft_texts(self.ws.root, draft)
+            posts = self.post_decisions(check_stage, baseline)
+            if check_stage == baseline.get("review") and [p.filename for p in posts] != slots:
+                raise RecoveryError("Migrated review order differs from commissioned files")
+            verdict = "pass" if all(p.verdict == "pass" for p in posts) else "revise"
+            self.verify_editorial_review(req, document(row["team_roles"]), draft, check, verdict)
+            if {p.filename for p in posts} != {n for n in texts if not source_note(n)}:
+                raise RecoveryError("Post reviews differ from the verified drafts")
+            for post in posts:
+                if post.filename not in slots or decisions.get(post.filename, {}).get("verdict") == "pass":
+                    raise RecoveryError("An accepted post cannot be replaced")
+                decisions[post.filename] = {**post.model_dump(), "slot": f"{slots.index(post.filename)+1:02}",
+                                            "draft": draft_stage, "review": check_stage,
+                                            "sha256": hashlib.sha256(texts[post.filename].encode()).hexdigest()}
+        if set(decisions) != set(slots):
+            raise RecoveryError("Missing final decision for a post")
+        return [decisions[n] for n in slots]
+
     def editorial_result(self, row: Document, proofs: list[Document]) -> Document:
         roles = document(row["team_roles"])
         req = TeamRequest.from_record(row["team_request"])
+        if document(row.get("editorial_files", {})).get("review_each_post") is True or row.get("post_baseline"):
+            items = self.final_posts(row, proofs)
+            passed = sum(p["verdict"] == "pass" for p in items)
+            return {"post_reviews": items, "summary": f"短帖审核完成，{passed}/{len(items)} 篇通过。"}
         tail = string_field(proofs[-1], "task_id")
         round_no = tail.rsplit("-", 1)[-1]
         if round_no not in {str(i) for i in range(1, req.rounds + 1)}:
@@ -827,6 +930,25 @@ class Collaboration:
         editorial = row["mode"] == "editorial"
         texts: dict[str, str] = {}
         charts: list[Series] = []
+        contract = document(row.get("editorial_files", {}))
+        baseline = document(row.get("post_baseline", {}))
+        per_post = contract.get("review_each_post") is True or bool(baseline)
+        targets: list[str] = []
+        post_feedback: list[Document] = []
+        if per_post:
+            targets = TypeAdapter(list[str]).validate_python(contract["product_files"])
+            sources_name = next(n for n in targets if source_note(n))
+            for upstream in inputs:
+                if upstream.startswith("fact-check-posts-") or upstream == baseline.get("review"):
+                    _ = self.proof(upstream)
+                    pending_posts = [p for p in self.post_decisions(upstream, baseline) if p.verdict == "revise"]
+                    retry = document(row.get("post_retry", {}))
+                    if stage == "draft-" + str(retry.get("round")):
+                        pending_posts = [p for p in pending_posts if p.filename == retry["filename"]]
+                    if not pending_posts:
+                        raise RecoveryError("No rejected post selected")
+                    post_feedback = [p.model_dump() for p in pending_posts]
+                    targets = [p.filename for p in pending_posts] + [sources_name]
         for upstream in inputs:
             evidence = self.proof(upstream)
             handoff: Document = {
@@ -840,13 +962,16 @@ class Collaboration:
                 handoff["test"] = upstream_test
             if editorial and upstream.startswith("draft-"):
                 texts = draft_texts(self.ws.root, evidence)
+                if per_post and stage.startswith("draft-"):
+                    texts = {n: body for n, body in texts.items() if n in targets}
                 handoff["draft_documents"] = texts
             if editorial and upstream.startswith("fact-check-"):
-                review = EditorialReview.model_validate_json(attachment_bytes(self.ws.root, upstream + ".json", 1_000_000))
+                review_type = PostReview if upstream.startswith("fact-check-posts-") else EditorialReview
+                review = review_type.model_validate_json(attachment_bytes(self.ws.root, upstream + ".json", 1_000_000))
                 charts = review.charts
                 handoff["approved_charts"] = [c.model_dump(mode="json") for c in charts]
             if editorial or row["mode"] == "study":
-                handoff["text"] = evidence["text"]
+                handoff["text"] = ("See post_feedback for the requested corrections." if per_post and post_feedback else evidence["text"])
                 handoff["observations"] = evidence["gui_observations"]
                 input_artifacts[upstream] = digest(evidence["hashes"]) if editorial else string_field(
                     document(evidence["hashes"]), upstream + ".json"
@@ -925,6 +1050,23 @@ class Collaboration:
                     + "The controller typesets the exact approved heading. Choose a palette and composition and describe a coherent visual motif "
                     + "using layered polygon, ellipse and line shapes in a 0..100 square. Each point is an object with x and y. "
                     + "Choose exactly one bar or line style per approved chart in its original order, [] if none. Return your direction in art.")
+        if per_post and stage.startswith("draft-"):
+            material["required_files_this_turn"] = targets
+            material["post_feedback"] = post_feedback
+            material["role_guide"] = (
+                "Deliver ONLY required_files_this_turn. Each numbered file contains one standalone English post (max 260 characters). "
+                "Preserve each story on revision; address only the specified findings. Include one Markdown sources file covering "
+                "the posts in this turn, with dated URLs, UTC observation time, geographic scope, attention signal and supported facts. "
+                "These filenames override full-batch instructions when revising."
+            )
+        if per_post and stage.startswith("fact-check-"):
+            material["review_schema"] = PostReview.model_json_schema()
+            material["role_guide"] = (
+                "Independently open sources. Return one posts entry per attached post filename. Give a short topic title, "
+                "pass/revise, a concise reason and a self-contained source note with exact URLs, scope, attention signal, observation "
+                "time and supported facts. Approve well-supported posts individually. A source problem applies only to the affected "
+                "post. Overall verdict is pass iff every post in this turn passes. charts=[]."
+            )
         if accounts := req.account_reads.get(role):
             from core.accounts import Accounts
             from workflows.publishing import Publishing
@@ -1138,12 +1280,19 @@ class Collaboration:
                     raise RecoveryError("Editorial requires Markdown drafts and a separate source note")
                 contract = document(row.get("editorial_files", {}))
                 names = {p.name for p in paths}
-                if is_string_list(required := contract.get("product_files")) and names != set(required):
+                if per_post and names != set(targets):
+                    raise RecoveryError("Only the requested posts and their sources may be returned")
+                if not per_post and is_string_list(required := contract.get("product_files")) and names != set(required):
                     raise RecoveryError("Draft filenames differ from the commissioned product")
                 if is_string_list(patterns := contract.get("scheduled_filenames")) and any(not scheduled_filename(n, patterns) for n in names):
                     raise RecoveryError("Draft contains a file outside the scheduled product")
                 if "architect" in document(row["team_roles"]):
                     _ = article({p.name: attachment_bytes(self.ws.root, str(p.relative_to(self.ws.root)), 120_000).decode() for p in paths})
+            if isinstance(answer, PostReview):
+                if {p.filename for p in answer.posts} != {n for n in texts if not source_note(n)}:
+                    raise RecoveryError("Expected one independent decision per supplied post")
+                if any(p.verdict == "pass" and len(texts[p.filename].strip()) > 260 for p in answer.posts):
+                    raise RecoveryError("Approved short post exceeds 260 characters")
             if isinstance(answer, EditorialReview):
                 if answer.charts and "architect" not in document(row["team_roles"]):
                     raise RecoveryError("Short post reviews do not commission artwork")
@@ -1153,7 +1302,7 @@ class Collaboration:
                 stem, title = article(texts)
                 proof_files.extend(render_artwork(self.ws.root / "deliverables" / stage, stem, title, answer.art, charts))
             observed = {key: observations(path, key) for key, path in audits.items()}
-            if isinstance(answer, EditorialReview) and answer.verdict == "pass" and (
+            if isinstance(answer, EditorialReview) and (answer.verdict == "pass" or isinstance(answer, PostReview)) and (
                 not observed or any(not any(entry["operation"] == "browser_navigate" for entry in receipts)
                                     for receipts in observed.values())
             ):
@@ -1343,6 +1492,10 @@ class Collaboration:
 
             return node
 
+        per_post = document(row.get("editorial_files", {})).get("review_each_post") is True or bool(row.get("post_baseline"))
+        retry = document(row.get("post_retry", {}))
+        first_round = int(str(retry.get("round", 1)))
+
         def decisions(s: StepState) -> Literal["pass", "repair", "stop"]:
             info = self.proof(s["last"][0])
             test = info["controller_test"]
@@ -1352,7 +1505,7 @@ class Collaboration:
                 return "pass"
             return (
                 "repair"
-                if mode in ("study", "review_repair", "editorial") and s["round"] < req.rounds
+                if mode in ("study", "review_repair", "editorial") and s["round"] < first_round + req.rounds - 1
                 else "stop"
             )
 
@@ -1370,7 +1523,7 @@ class Collaboration:
             return {**s, "round": s["round"] + 1, "last": previous}
 
         def stop(s: StepState) -> StepState:
-            return {**s, "status": "changes_required"}
+            return {**s, "status": "completed" if per_post else "changes_required"}
 
         assignments = document(row["team_roles"])
         study_origin = ["browse", "research"] if req.resources else ["research"]
@@ -1379,7 +1532,8 @@ class Collaboration:
                 return perform("architect", f"artwork-{s['round']}", {**s, "last": [f"draft-{s['round']}", *s["last"]]})
 
             _ = graph.add_node("draft", lambda s: perform("operator", f"draft-{s['round']}", s))
-            _ = graph.add_node("check", lambda s: perform("researcher", f"fact-check-{s['round']}", s))
+            check_prefix = "fact-check-posts-" if per_post else "fact-check-"
+            _ = graph.add_node("check", lambda s: perform("researcher", check_prefix + str(s["round"]), s))
             _ = graph.add_node("repair", repair)
             _ = graph.add_node("stop", stop)
             _ = graph.add_edge(START, "draft")
@@ -1497,16 +1651,16 @@ class Collaboration:
                     _ = graph.add_edge(role, next_node)
         initial: StepState = {
             "revision": rev,
-            "round": 1,
+            "round": first_round,
             "status": "completed",
-            "last": [],
-            "evidence": [],
+            "last": TypeAdapter(list[str]).validate_python(retry.get("inputs", [])),
+            "evidence": TypeAdapter(list[str]).validate_python(retry.get("evidence", [])),
         }
         compiled = graph.compile(
             checkpointer=MongoDBSaver(self.db.client, db_name=self.db.name)
         )
         config: RunnableConfig = {
-            "configurable": {"thread_id": "team-" + self.ctx.run_id}
+            "configurable": {"thread_id": "team-" + self.ctx.run_id + (f"-retry-{first_round}" if retry else "")}
         }
         snapshot = compiled.get_state(config)
         values: object = snapshot.values

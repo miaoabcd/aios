@@ -244,6 +244,8 @@ Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，
 
 沿用现有 MongoDB 和 Linux 时区数据库。启用新版时按[发布步骤](#dashboard-release)更新前端，使 API、Telegram、调度服务 `aios-orchestrator` 和 `aios-worker` 加载同一版本。调度和 Worker 启动时建立索引。部署定时器仍负责健康检查和备份；业务计划由常驻调度服务直接查询数据库。安装按星期运行的长文计划时，选定一个有该项目权限的计划创建者，以其身份在项目工作区预设最多三个空主题位。已分配该项目的普通成员和可管理该项目的超级用户随后可在 Telegram 私聊中共同选题。计划继续按创建者的身份触发。项目权限、Worker 和按日期交付的 Drive 绑定在任务运行时分别生效。[选题设置与 API 字段](User_Manual.md#daily-schedules)
 
+逐篇短帖的定时通知按计划单独启用。部署者在该计划的 `project_schedules` 记录设置整数 `final_chat`，取值为已加入本项目的 Telegram 超管私聊 ID。用计划所有者、项目、工作区、计划名及实例定位记录。计划须已有 `shared_caption`，资料等级为 `public`，并且没有账号读取授权。下次受理后，调度器为该次运行创建一份最终通知。Bot 在发送前复核项目权限、计划实例及受理记录。移除 `final_chat` 可停止该计划的最终通知。
+
 2026-12-09 的隔离实测使用独立认证 MongoDB、真实调度与 Worker 服务入口，以及本地测试 Worker。通过普通成员的 API 把公开任务定在 00:11 UTC。到点只登记了一次运行，00:11:03 UTC 已通过普通成果接口取回带 Worker 证据的已完成结果。
 
 可用已分配项目的普通成员建一份几分钟后到期的公开资料计划，核对下次时间、上次记录中的运行 ID 与该主体的任务列表；结束后暂停或删除测试计划。恢复备份时所有原先启用的计划会暂停，激活恢复并重开服务后，由创建者逐项恢复，项目超管也可恢复共享计划。[用户操作](User_Manual.md#daily-schedules) · [自动化验收](../tests/project_schedules.py)
@@ -261,6 +263,10 @@ Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，
 2026-12-09，项目配置管理和成品目录已上线。244 项全仓测试通过，另从私聊入口复核了项目说明、生产任务回执及共享计划权限。真实主控模型的一次只读演练正确提出单字段时间调整。上线后通过鉴权 API 回读三类成品，核对四份线上计划的所有者、分工、下次时间及启停状态。API、调度、Worker 和 Telegram 四个服务均在运行。每日短帖计划已启用，三个长文位均为 `awaiting_topic`。[项目回归](../tests/project_schedules.py) · [交付回归](../tests/drive_delivery.py)
 
 2026-12-09，`x-materials` 已启用独立审核。线上四份计划保留原来的时间和启停状态，每日短帖由 `claude` 撰稿、`codex` 浏览器复核。三个长文位在复核通过后还由 `claude-2` 制作封面及可选的数据图。隔离验收中，真实审核员指出两项超出来源的推断，原作者修改，复审通过后生成 1600 × 640 PNG 封面。另用虚构数据验证了设计 Worker 的柱状图和图中来源信息。248 项全仓测试通过，线上鉴权 API 已回读成品配置，API、Worker、调度和 Telegram 四项服务运行正常。[审核与交付回归](../tests/editorial_runtime.py)
+
+2026-12-09，`x-materials` 的手动短帖成品和每日 07:00（悉尼）计划调整为五个不同热点、五篇英文观点短帖，加一份按编号对应的来源说明。已通过鉴权接口回读两项配置，并逐一验证六个必需文件缺少任何一个都会被拒收。当天的首次执行和后续修订均以 `changes_required` 结束。修订版最终逐篇核查中四篇通过，第 04 篇仍有一句历史表述缺少审核员能独立读取的依据。按当时的整批退稿规则，两版均已带失败标记归档，六份修订版文件已从 Drive 回读并与审核原件核对。[短帖交付与审核](User_Manual.md#delivery)
+
+同日，`x-materials` 的短帖成品和每日计划已切换到逐篇审核。按原审核员对每个编号的最终结论回读本批六份 Drive 文件，01、02、03、05 的正文逐字节匹配通过稿，04 的最终稿和原因位于「退稿」，「热点与来源.md」链接五篇结果。两批旧版整批退稿的十二个文件已按运行分存在项目的「旧版短帖归档」。线上 API 回读为四篇通过、一篇退稿。下一次触发为悉尼时间 12 月 10 日 07:00，该公开计划的最终私聊通知已配置。254 项回归通过，另在隔离环境验证了从计划触发到单条最终通知，以及单篇重试保留其他稿件链接。[审核回归](../tests/editorial_runtime.py) · [Telegram 通知回归](../tests/telegram_delivery.py)
 
 **业务项目 `x-materials` 第 3 步。** 项目成员可在 Telegram 用 `/topic 1` 填写第一个长文主题。该位启用后，核对首次长文、来源说明及封面是否交付到项目的日期目录；若审核员确认有适合绘图的数据，一并核对数据图与来源。其余两个主题位可继续留空。[选题和交付操作](User_Manual.md#daily-schedules)
 
@@ -456,7 +462,7 @@ systemctl --user start aios-desktop.service
 
 同一 Google 账号已有有效授权时，可在可信部署终端使用 `connect --from-project 已绑定项目` 复用固定总目录。可选参数 `--date-timezone UTC` 为目标项目启用日期目录。授权由各项目的凭证库独立保存，在 Google 端撤销共用的授权会影响使用它的项目。[两种绑定方式和日期规则](User_Manual.md#delivery)
 
-连接按项目名和实际工作目录绑定，适用于绑定后受理的协作任务。没有成品目录的项目在任务或计划中明确选择 `files` 或 `report`。已登记成品目录的项目按制作请求或计划的 `product` 绑定冻结文件要求，上传前核对整批文件名。Worker 在最终交付中标明文件。成品可在 `editorial.archive_rejected` 启用受理后的最终退稿归档；退稿与来源说明均带失败标记和最终审核原因，复用本项目日期目录与上传重试。已有计划启用成品目录时，请同时登记成品并为需要交付的计划绑定对应的成品名。控制器从本次任务的桌面、浏览器输出或结构化响应取得原件，核对执行记录中的 SHA-256，再将原件上传到 `AIOS 交付/<项目名>/`，启用日期归档时再进入对应的 `YYYY-MM-DD/` 子目录。首次连接时，AIOS 在该 Google 账号的「我的云端硬盘」中创建总目录「AIOS 交付」。如需自定义总目录名称，可在首次 `connect` 命令后加 `--folder-name "交付成果"`。每个项目首次启用交付时创建自己的子目录，后续按目录 ID 复用，在 Drive 中改名也能继续交付。纯文字报告以 UTF-8 保存为 `<运行ID>.md`，本地副本在该次运行的 `deliverables/final/` 下。代码修复专用的 `/fix` 流程仍通过原入口交付补丁与测试回执。
+连接按项目名和实际工作目录绑定，适用于绑定后受理的协作任务。没有成品目录的项目在任务或计划中明确选择 `files` 或 `report`。已登记成品目录的项目按制作请求或计划的 `product` 绑定冻结文件要求，上传前核对整批文件名。Worker 在最终交付中标明文件。成品可用 `editorial.archive_rejected` 启用最终退稿归档。整篇审核失败时，退稿与来源说明均标注该次退稿原因。短帖可另设 `editorial.review_each_post=true` 按篇审核，来源索引放在日期目录，最终退稿单独放入「退稿」子目录。已有计划启用成品目录时，请同时登记成品并为需要交付的计划绑定对应的成品名。控制器从本次任务的桌面、浏览器输出或结构化响应取得原件，核对执行记录中的 SHA-256，再将原件上传到 `AIOS 交付/<项目名>/`，启用日期归档时再进入对应的 `YYYY-MM-DD/` 子目录。首次连接时，AIOS 在该 Google 账号的「我的云端硬盘」中创建总目录「AIOS 交付」。如需自定义总目录名称，可在首次 `connect` 命令后加 `--folder-name "交付成果"`。每个项目首次启用交付时创建自己的子目录，后续按目录 ID 复用，在 Drive 中改名也能继续交付。纯文字报告以 UTF-8 保存为 `<运行ID>.md`，本地副本在该次运行的 `deliverables/final/` 下。代码修复专用的 `/fix` 流程仍通过原入口交付补丁与测试回执。
 
 1. 在自己的 Google Cloud 项目中启用 Google Drive API，配置 OAuth 同意屏幕，申请 `https://www.googleapis.com/auth/drive.file`。选 **Desktop app** 创建 OAuth 客户端。若应用处于 Testing，先把自己的 Google 账号加入测试用户。将下载的客户端 JSON 放到部署主机的 `secrets/local/drive-desktop.json`，并设置 `chmod 600 secrets/local/drive-desktop.json`。Google 对外部 Testing 应用的此类刷新令牌通常设置七天有效期；长期运行时应按 Google 的要求配置发布状态。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [刷新令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
 2. 如果浏览器和 AIOS 在不同机器上，在浏览器所在机器打开 SSH 转发，将 `USER@HOST` 替换为部署用户和 SSH 主机。保持连接，直到部署终端显示目录链接。

@@ -38,7 +38,7 @@ from core.project_models import ProjectDataDenied, ProjectModels
 from core.project_overview import project_overview
 from core.project_permissions import SiteCapacity, project_permissions
 from core.project_products import ProductConflict
-from core.project_schedules import ScheduleConflict
+from core.project_schedules import ScheduleConflict, human_control
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
@@ -244,6 +244,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
         "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
         "/pause <任务ID> 暂停，/resume <任务ID> 恢复，/stop <任务ID> 停止。",
+        "/retry_post <任务ID> <编号> 只重试该批次中指定的退稿。",
         "/sessions 列出会话，/desktop 查看接管方式，/screenshot [桌面资源] 获取截图。",
         "",
         "审批和发布",
@@ -393,6 +394,8 @@ class Gateway:
         self.access: Access = access
         self.bot: Bot = bot
         _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
+        _ = db.bot_jobs.create_index([("bot_id", 1), ("chat", 1), ("project", 1), ("run_id", 1)],
+                                     partialFilterExpression={"schedule_key": {"$exists": True}}, name="scheduled_final_recipient")
         _ = db.bot_commands.create_index([("bot_id", 1), ("status", 1), ("number", 1)])
         _ = db.bot_commands.create_index([("bot_id", 1), ("send_after", 1)], partialFilterExpression={"send_after": {"$exists": True}})
         _ = db.bot_commands.create_index(
@@ -598,7 +601,7 @@ class Gateway:
                 return
         except DuplicateKeyError:
             row = self.db.bot_commands.find_one({"_id": source, "hash": signature})
-            if not row or row["status"] in ("RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"):
+            if not row or row["status"] in ("FINAL_ONLY", "RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"):
                 return
             if row.get("principal", control.actor.principal) != control.actor.principal:
                 return
@@ -626,7 +629,7 @@ class Gateway:
                             {"$set": {"send_after": (receipt or {}).get("retry_at", time.time())}},
                         )
                 return
-            if cmd.startswith("/") and cmd not in ("/fix", "/task", "/deliver", "/result"):
+            if cmd.startswith("/") and cmd not in ("/fix", "/task", "/deliver", "/result", "/retry_post"):
                 reply = {
                     **address,
                     "method": "sendMessage",
@@ -653,6 +656,9 @@ class Gateway:
             result = rejected_install or self.command(
                 control, chat, number, project, prefs, cmd, args, update, assignment
             )
+            if self.db.bot_jobs.find_one({"_id": f"tg-{self.access.bot_id}-{chat}-{number}", "final_only": True}, {"_id": 1}):
+                _ = self.db.bot_commands.update_one({"_id": source, "status": "STARTED"}, {"$set": {"status": "FINAL_ONLY"}})
+                return
             reply = _command_reply(address, cmd, result, raw=raw, page=page, run=args)
             if cmd == "/result" and is_document(result) and (reply["method"] == "sendDocument" or page > 1 or "\n\n继续阅读：" in str(reply.get("text", ""))):
                 result_ref = {"run": args, "evidence_sha256": _result_evidence(result), "raw": raw, "page": page}
@@ -1049,6 +1055,22 @@ class Gateway:
                     # The fixed workflow has no background planner to retry a rejected admission.
                     _ = self.db.bot_jobs.update_one({"_id": request}, {"$set": {"admission_refused": True}})
                 return "已收到任务请求。\n任务 " + receipt["run_id"]
+        if cmd == "/retry_post":
+            words = args.split()
+            if len(words) != 2 or not words[1].isascii() or not words[1].isdigit() or len(words[1]) > 2:
+                return "用法：/retry_post <任务ID> <退稿编号>，例如 04。"
+            shared_job = (self.db.bot_jobs.find_one({"bot_id": self.access.bot_id, "chat": chat, "project": project,
+                          "run_id": words[0], "schedule_key": {"$exists": True}, "principal": ctl.actor.principal})
+                          if ctl.actor.admin else None)
+            owner = self.final_job_owner(shared_job, ctl, chat) if shared_job else ctl
+            watched = owner.retry_post(project, words[0], words[1].zfill(2), request)
+            shared_fields = {k: shared_job[k] for k in ("schedule_key", "schedule_owner", "schedule_instance", "run_id")} if shared_job else {}
+            _ = self.db.bot_jobs.update_one({"_id": request}, {"$setOnInsert": {
+                "chat": chat, "number": number, "project": project, "principal": ctl.actor.principal,
+                "workspace_key": ProjectWorkers.key(project, ctl.context(project).project),
+                "bot_id": self.access.bot_id, "kind": "team", "final_only": True, "watched_request": watched, **shared_fields,
+            }}, upsert=True)
+            return "已受理单篇重试。"
         if cmd == "/result":
             return _manual_result(ctl, project, args, chat)
         if cmd in ("/pause", "/resume", "/stop"):
@@ -1204,6 +1226,7 @@ class Gateway:
             task["assignments"] = {str(role): prefs["agent"]}
         with membership_access(ctl.actor.principal, project, shared=True):
             status = ctl.submit(project, request, TeamRequest.model_validate(task), telegram_chat=chat)
+            intake = self.db.team_requests.find_one({"_id": status["run_id"], "principal_id": ctl.actor.principal}, {"review_each_post": 1}) or {}
             _ = self.db.bot_jobs.update_one(
                 {"_id": request},
                 {
@@ -1214,6 +1237,7 @@ class Gateway:
                         "principal": ctl.actor.principal,
                         "workspace_key": ProjectWorkers.key(project, ctl.context(project, request).project),
                         "bot_id": self.access.bot_id,
+                        "final_only": intake.get("review_each_post") is True,
                         "kind": "team", "raw_reply": prefs.get("raw_reply") is True,
                     }
                 },
@@ -1267,6 +1291,29 @@ class Gateway:
             batch -= 1
             chats.append(chat)
 
+    def final_job_owner(self, job: Document, recipient: Control, chat: int) -> Control:
+        if "schedule_key" not in job:
+            return recipient
+        recipient.admin()
+        project, workspace = string_field(job, "project"), string_field(job, "workspace_key")
+        if ProjectWorkers.key(project, recipient.context(project).project) != workspace:
+            raise PermissionError("Recipient workspace changed")
+        owner = string_field(job, "schedule_owner")
+        instance = string_field(job, "schedule_instance")
+        request = string_field(job, "watched_request")
+        if not self.db.project_schedules.find_one({
+            "_id": job["schedule_key"], "principal_id": owner, "project_id": project, "workspace": workspace,
+            "instance": instance, "shared_caption": {"$type": "string"}, "final_chat": chat, "spec.task.data_class": "public",
+        }, {"_id": 1}):
+            raise PermissionError("Scheduled final delivery withdrawn")
+        ctl = human_control(self.db, self.cfg, self.policy, self.access, owner, project, workspace)
+        if not ctl or ctl.context(project, request).run_id != job["run_id"] or not self.db.team_requests.find_one({
+            "_id": job["run_id"], "principal_id": owner, "project_id": project, "request_id": request, "review_each_post": True,
+            "input.data_class": "public", "input.account_reads": {}, "schedule_day": request.removeprefix("daily-" + instance + "-"),
+        }, {"_id": 1}):
+            raise PermissionError("Scheduled run binding changed")
+        return ctl
+
     def refresh(self) -> None:
         self.send_replies()
         for row in self.db.bot_jobs.find(
@@ -1278,10 +1325,12 @@ class Gateway:
             project = string_field(row, "project")
             address: Document = {
                 "chat_id": chat,
-                "reply_parameters": {"message_id": row["number"]},
+                **({"reply_parameters": {"message_id": row["number"]}} if "number" in row else {}),
             }
-            first = f"{self.access.bot_id}/{chat}/{row['number']}"
-            sent = self.db.bot_deliveries.find_one({"_id": self.delivery_id(first)})
+            first = f"{self.access.bot_id}/{chat}/{row.get('number')}"
+            quiet = row.get("final_only") is True
+            watched = str(row.get("watched_request", req))
+            sent = {"status": "SENT"} if quiet else self.db.bot_deliveries.find_one({"_id": self.delivery_id(first)})
             if not sent or sent["status"] in ("SENDING", "RETRY"):
                 continue
             if sent["status"] != "SENT":
@@ -1296,7 +1345,8 @@ class Gateway:
                 ctl = self.control(chat)
                 if row.get("principal", ctl.actor.principal) != ctl.actor.principal:
                     raise PermissionError("Chat identity changed")
-                ctx = ctl.context(project, req)
+                owner = self.final_job_owner(row, ctl, chat)
+                ctx = owner.context(project, watched)
                 workspace_key = ProjectWorkers.key(project, ctx.project)
                 if row.get("workspace_key", workspace_key) != workspace_key:
                     raise PermissionError("Project workspace changed")
@@ -1311,7 +1361,19 @@ class Gateway:
                 ) is not None
                 final_result = False
                 if row.get("kind") == "team":
-                    report = ctl.team(project, req).result()
+                    if quiet and not terminal:
+                        pending = owner.team(project, watched).status()
+                        if pending.get("status") not in ("waiting_site", "cancelled", "needs_reconciliation"):
+                            _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
+                            continue
+                    if quiet and terminal and self.db.workflow_runs.find_one({
+                        "_id": ctx.run_id, "queue.outcome": "completed", "drive_delivery.state": {"$in": ["pending", "retry"]}
+                    }, {"_id": 1}):
+                        _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
+                        continue
+                    report = owner.team(project, watched).result()
+                    if quiet and is_document(transfer := report.get("google_drive")) and report.get("status") == "completed" and transfer.get("state") in ("pending", "retry"):
+                        continue
                     terminal = terminal or report.get("status") == "cancelled"
                     if report.get("status") == "completed":
                         final_result = True
@@ -1330,6 +1392,8 @@ class Gateway:
                     elif report.get("status") == "waiting_site":
                         site = document(report["site"])
                         snapshot = document(site["snapshot"])
+                        if quiet and site["status"] == "APPROVED":
+                            continue
                         if site["status"] == "APPROVED":
                             notice = f"项目 {project} 已批准访问 {snapshot['origin']}，正在等待浏览器恢复任务。"
                         else:
@@ -1356,6 +1420,11 @@ class Gateway:
                         if not self.db.user_requests.find_one({"_id": req, "worker_blocker": {"$exists": True}}, {"_id": 1}):
                             reply = {**address, "method": "sendMessage", "text": f"计划未受理，请核对项目和 Worker 设置。\n任务 {ctx.run_id}"}
             except (RecoveryError, VerifierError, ValueError, KeyError, OSError) as exc:
+                if quiet:
+                    failures = min(9, int(str(row.get("verification_failures", 0))) + 1)
+                    _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"verification_failures": failures,
+                        "delivery_status": "WAITING_VERIFICATION", "next_check": time.time() + min(300, 1 << failures)}})
+                    continue
                 final_result = False
                 terminal = False
                 verification_pending = True
@@ -1369,9 +1438,12 @@ class Gateway:
             ):
                 _ = reply.pop("reply_parameters", None)
                 reply.update(method="editMessageText", message_id=sent["message_id"])
-            with membership_access(ctl.actor.principal, project, shared=True):
+            with (membership_access(ctl.actor.principal, project, shared=True),
+                  membership_access(owner.actor.principal, project, shared=True) if owner.actor.principal != ctl.actor.principal else nullcontext()):
                 try:
                     current = self.control(chat)
+                    if "schedule_key" in row:
+                        _ = self.final_job_owner(row, current, chat)
                     if current.actor.principal != ctl.actor.principal:
                         raise PermissionError("Chat identity changed")
                     workspace = current.config(project).projects[project].project
@@ -1428,7 +1500,8 @@ class Gateway:
         marker = {"_id": f"bot-verification-retry-v1/{self.access.bot_id}"}
         if self.db.controller_upgrades.find_one(marker) or self.db.restore_control.find_one({"_id": "activation"}, {"_id": 1}):
             return
-        for row in self.db.bot_jobs.find({"bot_id": self.access.bot_id, "delivery_status": "SENT", "done": True}):
+        for row in self.db.bot_jobs.find({"bot_id": self.access.bot_id, "delivery_status": "SENT", "done": True,
+                                          "final_only": {"$ne": True}, "number": {"$exists": True}}):
             req = string_field(row, "_id")
             first = f"{self.access.bot_id}/{row['chat']}/{row['number']}"
             sent = self.db.bot_deliveries.find_one({"_id": self.delivery_id(first), "status": "SENT"})

@@ -15,7 +15,10 @@ from core.control import Access, Identity
 from core.documents import Document, document, load_document, string_field
 from core.emergency import stopped
 from core.locks import ResourceBusy
+from core.project_products import EditorialTeam, ProjectProduct
+from core.project_schedules import DailySchedule, fire_due, schedule
 from core.project_skills import Package
+from core.project_workers import ProjectWorkers
 from core.team_policy import TeamRequest, digest
 from tests.control_runtime import ManagementFixture
 from tests.dispatch_runtime import message
@@ -43,6 +46,74 @@ class TelegramDeliveryTests(ManagementFixture):
             {"_id": gateway.delivery_id(f"{bot_id}/711/1"), "status": "SENT", "message_id": 99}
         )
         return req
+
+    def test_individual_posts_only_send_one_final_after_drive(self):
+        gateway = self.gateway(906)
+        chat = 711
+        ctl = gateway.control(chat)
+        request = "tg-906-711-2"
+        run = ctl.context("p", request).run_id
+        _ = self.db.team_requests.insert_one({"_id": run, "project_id": "p", "principal_id": ctl.actor.principal,
+                                              "project_product": "短帖", "review_each_post": True})
+        final: Document = {"status": "completed", "run_id": run, "post_reviews": [
+            {"slot": "01", "title": "Story", "verdict": "pass"}], "google_drive": {"state": "uploaded", "files": []}}
+        with (
+            patch.object(gateway.bot, "call", return_value={"message_id": 7}) as send,
+            patch("core.control.Control.submit", return_value={"run_id": run, "status": "received"}),
+            patch.object(Collaboration, "status", return_value={"status": "running"}),
+            patch.object(Collaboration, "result", return_value=final),
+        ):
+            gateway.message(message(chat, 1, "/use p"))
+            send.reset_mock()
+            gateway.message(message(chat, 2, "写短帖"))
+            gateway.refresh()
+            send.assert_not_called()
+            _ = self.db.workflow_runs.insert_one({"_id": run, "queue": {"state": "done", "outcome": "completed"},
+                                                  "drive_delivery": {"state": "pending"}})
+            _ = self.db.bot_jobs.update_one({"_id": request}, {"$unset": {"next_check": ""}})
+            gateway.refresh()
+            send.assert_not_called()
+            _ = self.db.workflow_runs.update_one({"_id": run}, {"$set": {"drive_delivery.state": "uploaded"}})
+            _ = self.db.bot_jobs.update_one({"_id": request}, {"$unset": {"next_check": ""}})
+            gateway.refresh()
+            gateway.refresh()
+            self.assertEqual(send.call_count, 1)
+            self.assertIn("1/1 篇通过", string_field(cast(Document, send.call_args.args[1]), "text"))
+
+    def test_public_scheduled_final_is_scoped_to_designated_project_admin(self):
+        owner = self.control()
+        recipient = Identity(principal="schedule-admin", projects=frozenset({"p"}), admin=True)
+        access = Access(tokens={"x" * 64: owner.actor}, bot_id=907, telegram={"711": recipient})
+        gateway = Gateway(self.db, owner.cfg, owner.policy, access, Bot("fixture", "http://127.0.0.1"))
+        workspace = ProjectWorkers.key("p", owner.context("p").project)
+        product = ProjectProduct(names=("short",), instructions="Write one short post.", files=("post.md", "sources.md"),
+                                 browser="browser:alpha", editorial=EditorialTeam(writer="claude", fact_checker="codex", review_each_post=True))
+        _ = self.db.project_briefs.insert_one({"_id": workspace, "products": [product.model_dump(mode="json")]})
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": workspace})
+        spec = DailySchedule(local_time="07:00", timezone="Australia/Sydney", product="short",
+                             task=TeamRequest(objective="Find an English trend", data_class="public", deliverable_kind="files"))
+        _ = schedule(owner, "p", "posts", spec)
+        _ = schedule(owner, "p", "posts", caption="Public posts")
+        schedule_key = {"principal_id": owner.actor.principal, "workspace": workspace, "name": "posts"}
+        self.addCleanup(self.db.project_schedules.delete_one, schedule_key)
+        _ = self.db.project_schedules.update_one(schedule_key, {"$set": {"final_chat": 711, "next_at": 1}})
+        self.assertTrue(fire_due(self.db, owner.cfg, owner.policy, access))
+        job = self.db.bot_jobs.find_one({"bot_id": 907, "workspace_key": workspace}) or {}
+        ctx = owner.context("p", string_field(job, "watched_request"))
+        _ = self.db.workflow_runs.insert_one({"_id": ctx.run_id, "queue": {"state": "done", "outcome": "completed"}})
+        target = gateway.control(711)
+        self.assertEqual(gateway.final_job_owner(job, target, 711).actor.principal, owner.actor.principal)
+        with (patch.object(Collaboration, "result", return_value={"status": "completed", "post_reviews": [
+            {"slot": "01", "verdict": "pass", "title": "Example"}]}), patch.object(gateway.bot, "call", return_value={"message_id": 4}) as send):
+            gateway.refresh()
+            gateway.refresh()
+            self.assertEqual(send.call_count, 1)
+            payload = cast(Document, send.call_args.args[1])
+            self.assertNotIn("reply_parameters", payload)
+            self.assertIn("1/1 篇通过", string_field(payload, "text"))
+        _ = self.db.project_schedules.update_one(schedule_key, {"$unset": {"final_chat": ""}})
+        with self.assertRaises(PermissionError):
+            _ = gateway.final_job_owner(job, target, 711)
 
     def test_verification_backoff_then_sends_only_verified_result(self):
         gateway = self.gateway(811)

@@ -77,7 +77,7 @@ type TaskStatus = {
   feedback?: { stage?: string; text?: string };
   cancel_requested?: boolean;
   google_drive?: {
-    review_status?: "rejected";
+    review_status?: "rejected" | "per_post";
     state?: string;
     error?: string;
     files?: { name?: string; url?: string }[];
@@ -450,7 +450,21 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function Results({ result }: { result: Doc }) {
+function Results({ result, retryPost }: { result: Doc; retryPost?: (slot: string) => void }) {
+  if (Array.isArray(result.post_reviews)) {
+    return <Section title={String(result.summary ?? "短帖审核结果")}>
+      <ul className="grid gap-2">
+        {result.post_reviews.filter(isDoc).map((post) => <li key={String(post.slot)}>
+          <Badge tone={post.verdict === "pass" ? "good" : "critical"}>{post.verdict === "pass" ? "通过" : "退稿"}</Badge>
+          {" "}{String(post.slot)} · {String(post.title)}
+          {post.verdict === "revise" && <>
+            <p className="prose">{String(post.reason)}</p>
+            {retryPost && <Button onClick={() => retryPost(String(post.slot))}>仅重试 {String(post.slot)}</Button>}
+          </>}
+        </li>)}
+      </ul>
+    </Section>;
+  }
   const workers = Array.isArray(result.worker_results)
     ? result.worker_results.filter(isDoc)
     : [];
@@ -661,6 +675,20 @@ function TaskDetail({
       }),
     0,
   );
+  const [retryingPost, setRetryingPost] = useState(false);
+  async function retryPost(slot: string) {
+    setRetryingPost(true);
+    try {
+      await api(scoped(path + "/posts/" + encodeURIComponent(slot) + "/retry?request=" + crypto.randomUUID(), project), "POST");
+      setSettled(false);
+      status.reload();
+      onChanged();
+    } catch (error) {
+      toast(message(error), "critical");
+    } finally {
+      setRetryingPost(false);
+    }
+  }
   const close = () => navigate({ page: "tasks", id: "" });
 
   async function send(command: Command) {
@@ -737,6 +765,7 @@ function TaskDetail({
   const created = toDate(row?.queue?.created);
   const listed = stages.data ?? data?.stages ?? [];
   const drive = data?.google_drive;
+  const hasPostReviews = isDoc(result.data) && Array.isArray(result.data.post_reviews);
   const assignments = Object.entries(data?.assignments ?? {});
   const reason: Record<string, ReactNode> = {
     waiting_site: (
@@ -930,7 +959,7 @@ function TaskDetail({
               ["当前状态", info.label],
             ]}
           />
-          {assignments.length > 0 && (
+          {assignments.length > 0 && !hasPostReviews && (
             <Section title="角色分工">
               <KeyValue
                 items={assignments.map(([role, worker]) => [
@@ -956,7 +985,7 @@ function TaskDetail({
               阶段加载失败。{stages.error}
             </Notice>
           )}
-          {listed.length > 0 && (
+          {listed.length > 0 && !hasPostReviews && (
             <Section title="执行进度">
               <Timeline stages={listed} />
             </Section>
@@ -989,7 +1018,7 @@ function TaskDetail({
               </ul>
             </Section>
           )}
-          {isDoc(result.data) && <Results result={result.data} />}
+          {isDoc(result.data) && <Results result={result.data} retryPost={settled && !retryingPost && (!drive || drive.state === "uploaded") ? (slot) => void retryPost(slot) : undefined} />}
           {result.data === "unverified" && succeeded(state) && (
             <Notice tone="serious" action={retry}>
               控制器未能验证这个任务的成果（证据缺失或与记录不符），因此不展示。

@@ -99,7 +99,8 @@ def overview_text(view: Document) -> str:
         staff = document(team)
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"
                      + (f"通过后由 {staff['designer']} 设计封面，按核准数据绘制必要的图表。" if staff.get("designer") else "")
-                     + ("达到返修上限时将最终稿和退稿原因标注为审核失败，归档到已连接的 Drive。" if staff.get("archive_rejected") else ""))
+                     + ("逐篇放行，只返修未通过的稿件；Drive 和 Telegram 仅交付最终结果。" if staff.get("review_each_post") else "")
+                     + ("达到返修上限的退稿标明原因并归档。" if staff.get("archive_rejected") else ""))
     lines.append("\n定时任务")
     for plan in schedules:
         days = plan["weekdays"]

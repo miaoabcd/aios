@@ -45,6 +45,34 @@ from workflows.verification import RecoveryError
 
 
 class DocumentTests(WorkspaceTest):
+    def test_post_replacement_checks_previous_version_and_replays_committed_update(self):
+        output = self.root / "post.md"
+        _ = output.write_text("verified post")
+        sha = hashlib.sha256(output.read_bytes()).hexdigest()
+        prior: Document = {"name": "old.md", "folder": "rejected", "sha256": "old"}
+        meta: Document = {"id": "post", "title": "old.md", "parents": [{"id": "rejected"}],
+                          "etag": '"version-1"', "labels": {"trashed": False}, "sha256Checksum": "user-edit"}
+        writes: list[str] = []
+        def respond(req: httpx.Request) -> httpx.Response:
+            if req.method == "PUT":
+                self.assertEqual(req.headers["If-Match"], meta["etag"])
+                self.assertEqual(req.url.params["removeParents"], "rejected")
+                self.assertEqual(req.url.params["addParents"], "day")
+                self.assertIn(output.read_bytes(), req.content)
+                writes.append(req.method)
+                meta.update(title="new.md", parents=[{"id": "day"}], sha256Checksum=sha)
+            if "/v3/" in req.url.path:
+                return httpx.Response(200, json={"id": "post", "name": "new.md", "parents": ["day"], "trashed": False, "sha256Checksum": sha})
+            return httpx.Response(200, json=meta)
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            drive = Drive(client, "fixture")
+            with self.assertRaises(DriveError):
+                drive.replace_markdown("post", "day", "new.md", output, sha, prior)
+            meta["sha256Checksum"] = "old"
+            drive.replace_markdown("post", "day", "new.md", output, sha, prior)
+            drive.replace_markdown("post", "day", "new.md", output, sha, prior)
+        self.assertEqual(writes, ["PUT"])
+
     def test_report_cannot_be_created_from_an_answer_or_run_summary(self):
         raw = json.dumps({"text": "private chat response", "delivery": {"kind": "report", "documents": []}}).encode()
         _ = (self.root / "report-1.json").write_bytes(raw)

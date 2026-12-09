@@ -1090,6 +1090,19 @@ class Control:
             items.append(item)
         return items
 
+    def retry_post(self, project: str, run: str, slot: str, command_id: str) -> str:
+        self.human()
+        with membership_access(self.actor.principal, project, shared=True):
+            row = self.db.workflow_runs.find_one({**self.scope(project), "_id": run, "kind": "team"}, {"request_id": 1})
+            if not row:
+                raise ValueError("Task unavailable")
+            request = string_field(row, "request_id")
+            team = self.team(project, request)
+            if team.ctx.run_id != run:
+                raise PermissionError("Task binding changed")
+            team.retry_post(slot, command_id)
+            return request
+
     def task(
         self, project: str, run: str, command: str, *, telegram_chat: int | None = None
     ) -> Document:

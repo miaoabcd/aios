@@ -1,5 +1,6 @@
 """Google Drive v3 binary delivery and project-scoped OAuth credentials."""
 
+import json
 import mimetypes
 import os
 import re
@@ -152,6 +153,9 @@ class DriveProject:
         name = date.fromisoformat(day).isoformat()
         key = "day:" + digest([self.key, parent, name])
         return self._ensure_folder(drive, key, name, parent, verify_name=True)
+
+    def rejected_folder(self, drive: "Drive", parent: str) -> str:
+        return self._ensure_folder(drive, "rejected:" + digest([self.key, parent]), "退稿", parent, verify_name=True)
 
     def lock(self):
         return locked(private_state_dir() / ("drive-" + self.key + ".lock"))
@@ -466,6 +470,39 @@ class Drive:
                 if sent.status_code != 409:
                     _ = checked(sent)
                 return
+
+    def markdown_version(self, ident: str) -> tuple[Document, str]:
+        # Drive v2 exposes the ETag in the file body, including for binary Markdown.
+        reply = checked(self.client.get("https://www.googleapis.com/drive/v2/files/" + drive_id(ident),
+            params={"fields": "id,title,parents/id,labels/trashed,sha256Checksum,etag"}, headers=self.headers))
+        raw = load_document(reply.content)
+        parents = TypeAdapter(list[Document]).validate_python(raw.get("parents"))
+        return {"id": raw["id"], "name": raw["title"], "parents": [string_field(p, "id") for p in parents],
+                "trashed": document(raw["labels"])["trashed"], "sha256Checksum": raw["sha256Checksum"]}, string_field(raw, "etag")
+
+    def replace_markdown(self, ident: str, folder: str, name: str, path: Path, sha: str, prior: Document) -> None:
+        """Replace only our last verified version. Replay also accepts the exact new version."""
+        ident = drive_id(ident)
+        obj, etag = self.markdown_version(ident)
+        before = (prior["folder"], prior["name"], prior["sha256"])
+        actual = (obj.get("parents"), obj.get("name"), obj.get("sha256Checksum"))
+        if obj.get("id") != ident or obj.get("trashed") is not False:
+            raise DriveError("Previous post is unavailable")
+        if actual == ([folder], name, sha):
+            return
+        if actual != ([before[0]], before[1], before[2]) or not etag:
+            raise DriveError("Previous post has changed in Drive")
+        params = {"uploadType": "multipart", "fields": "id"}
+        if before[0] != folder:
+            params.update(addParents=drive_id(folder), removeParents=drive_id(string_field(prior, "folder")))
+        boundary = uuid4().hex
+        body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                + json.dumps({"title": name}) + f"\r\n--{boundary}\r\nContent-Type: text/markdown\r\n\r\n").encode()
+        check_running()
+        _ = checked(self.client.put("https://www.googleapis.com/upload/drive/v2/files/" + ident, params=params,
+            headers={**self.headers, "If-Match": etag, "Content-Type": "multipart/related; boundary=" + boundary},
+            content=body + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()))
+        self.upload(ident, folder, name, path, sha)
 
     def upload(
         self, ident: str, folder: str, name: str, path: Path, sha256: str

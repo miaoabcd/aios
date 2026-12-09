@@ -51,6 +51,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         passes: bool = True,
         scheduled: bool = False,
         archive_rejected: bool = False,
+        per_post: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -72,13 +73,13 @@ class EditorialRuntimeTests(CollaborationFixture):
             writer="claude",
             fact_checker="codex",
             designer="claude-2" if long else None,
-            archive_rejected=archive_rejected,
+            archive_rejected=archive_rejected, review_each_post=per_post,
         )
         product = ProjectProduct(
             names=("article",),
             instructions="Write one post",
-            files=("article.md", "sources.md"),
-            schedule_files=("article.md", "sources.md"),
+            files=("one.md", "two.md", "sources.md") if per_post else ("article.md", "sources.md"),
+            schedule_files=() if per_post else ("article.md", "sources.md"),
             browser="browser:alpha",
             editorial=member,
         )
@@ -130,7 +131,19 @@ class EditorialRuntimeTests(CollaborationFixture):
                 audit = Path(tool.args[tool.args.index("--audit-file") + 1])
                 record(audit, "browser_navigate", URL.encode())
                 record(audit, "browser_snapshot", stage.encode())
-            if stage.startswith("draft-"):
+            if per_post and stage.startswith("draft-"):
+                names = cast(list[str], material["required_files_this_turn"])
+                self.assertEqual(names, ["one.md", "two.md", "sources.md"] if stage == "draft-1" else ["two.md", "sources.md"])
+                answer["delivery"] = {"kind": "files", "documents": [
+                    {"name": n, "source": "utf8", "content": URL if n == "sources.md" else n + stage} for n in names]}
+            elif stage.startswith("fact-check-posts-"):
+                draft = "draft-" + stage.split("-")[-1]
+                originals = document(previous[draft]["draft_documents"])
+                verdict = "pass" if stage == "fact-check-posts-3" else "revise"
+                answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": URL,
+                              "verdict": "pass" if n == "one.md" else verdict, "reason": "Check the date."}
+                             for n in originals if n != "sources.md"])
+            elif stage.startswith("draft-"):
                 self.assertEqual(agent.home, policy.agents["claude"].home)
                 self.assertEqual(len(tools), 1)
                 if stage == "draft-2":
@@ -188,15 +201,51 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch("workflows.collaboration.run_turn", side_effect=turn),
         ):
             _ = team.submit(req, self.cfg.tool_servers()["p"])
-            self.assertEqual(
-                self.dispatch(team), "completed" if passes else "changes_required"
-            )
+            self.assertEqual(self.dispatch(team), "completed" if passes or per_post else "changes_required")
+            if per_post:
+                first = team.result()
+                self.assertIn("1/2 篇通过", readable("/result", first))
+                with (
+                    patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                        '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+                    patch.object(OAuthGrant, "access", return_value="test"),
+                    patch.object(DriveProject, "day_folder", return_value="day"),
+                    patch.object(DriveProject, "rejected_folder", return_value="rejected"),
+                    patch.object(Drive, "allocate", return_value=["a", "b", "notes"]),
+                    patch.object(Drive, "upload") as upload,
+                ):
+                    self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+                    self.assertEqual([c.args[:3] for c in upload.call_args_list], [
+                        ("a", "day", "01-one.md"), ("b", "rejected", "审核失败-02-two.md"), ("notes", "day", "热点与来源.md")])
+                team.retry_post("02", "request-a")
+                team.retry_post("02", "request-a")
+                self.assertEqual(self.dispatch(team), "completed")
+                with (
+                    patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                        '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+                    patch.object(OAuthGrant, "access", return_value="test"),
+                    patch.object(DriveProject, "day_folder", return_value="day"),
+                    patch.object(Drive, "upload") as new_file,
+                    patch.object(Drive, "replace_markdown") as replace,
+                ):
+                    self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+                    new_file.assert_not_called()
+                    self.assertEqual([c.args[:3] for c in replace.call_args_list],
+                                     [("b", "day", "02-two.md"), ("notes", "day", "热点与来源.md")])
+                final = team.result()
+                self.assertIn("2/2 篇通过", readable("/result", final))
+                self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])], ["draft-1", "draft-3"])
+                self.assertEqual(stages, ["draft-1", "fact-check-posts-1", "draft-2", "fact-check-posts-2", "draft-3", "fact-check-posts-3"])
+                return team
         self.assertEqual(
             stages,
             ["draft-1", "fact-check-1", "draft-2", "fact-check-2"]
             + (["artwork-2"] if long and passes else []),
         )
         return team
+
+    def test_scheduled_posts_pin_approved_versions_and_retry_only_one_rejection(self):
+        _ = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True)
 
     def test_short_posts_require_independent_approval(self):
         team = self.run_edition(long=False)

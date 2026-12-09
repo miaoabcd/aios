@@ -419,6 +419,11 @@ def application(
             # Reading a result raises this only when its stored evidence does not hold.
             raise ResultVerificationError("Task result evidence failed") from None
 
+    @app.post("/tasks/{run}/posts/{slot}/retry")
+    def retry_post(project: str, run: str, slot: str, request: Name, control: Annotated[Control, Depends(session)]) -> Document:
+        _ = control.retry_post(project, run, slot, request)
+        return {"run_id": run, "slot": slot}
+
     @app.post("/tasks/{run}/{command}")
     def operate(
         project: str,

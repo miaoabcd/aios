@@ -23,6 +23,7 @@ class EditorialTeam(PolicyModel):
     writer: Name
     fact_checker: Name
     archive_rejected: bool = False
+    review_each_post: bool = False
     designer: Name | None = None
 
     @model_validator(mode="after")
@@ -37,6 +38,12 @@ def _absent(value: object) -> bool:
     return value is None
 
 
+def source_note(name: str) -> bool:
+    return bool(
+        re.search(r"(?:^|[-_])sources?(?:[-_]notes)?\.md$", name, re.IGNORECASE)
+    )
+
+
 class ProjectProduct(PolicyModel):
     editorial: EditorialTeam | None = Field(default=None, exclude_if=_absent)
     names: tuple[Label, ...] = Field(min_length=1, max_length=12)
@@ -49,6 +56,11 @@ class ProjectProduct(PolicyModel):
     def editorial_browser(self):
         if self.editorial and not self.browser:
             raise ValueError("Reviewed publications require a project browser")
+        if self.editorial and self.editorial.review_each_post:
+            notes = [n for n in self.files if source_note(n)]
+            if (self.editorial.designer or self.schedule_files or len(notes) != 1 or len(self.files) < 2
+                    or any(not n.endswith(".md") for n in self.files)):
+                raise ValueError("Per-post review requires fixed Markdown posts and one source note")
         return self
 
     def workflow(self, task: TeamRequest) -> TeamRequest:
