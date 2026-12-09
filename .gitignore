@@ -4,12 +4,27 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+*.egg-info/
+.coverage
+.coverage.*
+htmlcov/
 
 # Local configuration and credentials
 .env
 .env.*
 !.env.example
 /secrets/
+/.aws/
+/.ssh/
+/.codex/
+/.claude/
+/.hermes/
+/.agents/
+/.config/aios/
+/.idea/
+/.vscode/
+/.zed/
 *.key
 *.token
 client_secret_*.apps.googleusercontent.com.json
@@ -43,7 +58,29 @@ privkey*.pem
 /browser_profiles/
 *.mongoarchive*
 *.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 
-# Dashboard build
-/dashboard/node_modules/
-/dashboard/dist/
+# Caches, temporary files and compiled output
+.cache/
+/tmp/
+/temp/
+*.tmp
+*.swp
+*.swo
+*~
+*.log
+.DS_Store
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+*.o
+*.so
