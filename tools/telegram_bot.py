@@ -28,6 +28,7 @@ from core.locks import ResourceBusy, locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
 from core.project_permissions import SiteCapacity
+from core.project_schedules import ScheduleConflict
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
 from core.team_policy import (
@@ -44,6 +45,7 @@ from tools.skill_sources import download, github_package
 from tools.telegram_ingress import TelegramRoutes, receive_update
 from tools.telegram_permissions import manage_permissions
 from tools.telegram_reply import build_reply
+from tools.telegram_schedules import schedule_command
 from workflows.plans import ResultVerificationError
 from workflows.verification import RecoveryError, VerifierError
 
@@ -211,6 +213,8 @@ def _command_help(ctl: Control, chat: int) -> str:
         "/resource 查看浏览器和桌面资源，/resource <资源> 选择，/resource auto 恢复自动选择。",
         "",
         f"/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 {DEFAULT_TASK_DATA_CLASS}。",
+        "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划。",
+        "/schedule show|pause|resume|delete 名称 查看、暂停、恢复或删除。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
         "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
@@ -587,7 +591,7 @@ class Gateway:
             reply = _command_reply(address, cmd, result)
             if cmd == "/result" and reply["method"] == "sendDocument" and is_document(result):
                 result_ref = {"run": args, "evidence_sha256": _result_evidence(result)}
-        except (SkillError, ProjectDataDenied, SiteCapacity, SitePermissionsBusy) as exc:
+        except (SkillError, ProjectDataDenied, ScheduleConflict, SiteCapacity, SitePermissionsBusy) as exc:
             reply = {**address, "method": "sendMessage", "text": str(exc)}
         except ProjectLimitReached as exc:
             reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
@@ -823,6 +827,8 @@ class Gateway:
             if ctl.actor.admin:
                 return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
             return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
+        if cmd in ("/schedule", "/schedules"):
+            return schedule_command(ctl, project, cmd, args)
         if cmd == "/skill_install":
             return "请提供 GitHub 地址，或发送带 /skill_install 说明的 SKILL.md、ZIP 附件并填写说明 /skill_install。"
         if cmd == "/skill_remove":

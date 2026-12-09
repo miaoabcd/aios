@@ -26,6 +26,7 @@ import { ProjectPermissions } from "./pages/ProjectPermissions";
 import { ProjectModelPolicy } from "./pages/ProjectModelPolicy";
 import { ProjectWorkers } from "./pages/ProjectWorkers";
 import { Accounts, Drafts } from "./pages/Publishing";
+import { Schedules } from "./pages/Schedules";
 import { Tasks } from "./pages/Tasks";
 import {
   AppContext,
@@ -54,6 +55,7 @@ const NAV: { title: string; admin?: boolean; items: [string, string][] }[] = [
     title: "工作",
     items: [
       ["tasks", "任务"],
+      ["schedules", "定时任务"],
       ["approvals", "审批"],
       ["desktops", "桌面"],
     ],
@@ -358,6 +360,7 @@ function Console({
 
   const pages: Record<string, () => ReactNode> = {
     tasks: () => <Tasks />,
+    schedules: () => <Schedules />,
     approvals: () => <Approvals key={project} refreshCount={approvals.reload} />,
     desktops: () => <Desktops />,
     agents: () => <Agents />,

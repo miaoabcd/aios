@@ -24,6 +24,7 @@ from core.google_drive import (
     DriveError,
     DriveProject,
     OAuthGrant,
+    checked,
 )
 from core.team_policy import TeamRequest, digest
 from core.vault_keys import VaultKeys
@@ -36,6 +37,40 @@ from workflows.drive_delivery import deliver_next
 
 
 class DocumentTests(WorkspaceTest):
+    def test_only_recognized_transient_drive_errors_retry(self):
+        for code, reasons, retry in (
+            (403, ["userRateLimitExceeded"], True),
+            (403, ["rateLimitExceeded"], True),
+            (403, ["insufficientFilePermissions"], False),
+            (403, ["rateLimitExceeded", "insufficientFilePermissions"], False),
+            (403, ["storageQuotaExceeded"], False),
+            (403, ["unknown-provider-value"], False),
+            (403, [], False),
+            (429, [], True),
+            (503, [], True),
+        ):
+            with (
+                self.subTest(code=code, reasons=reasons),
+                self.assertRaises(DriveError) as caught,
+            ):
+                _ = checked(
+                    httpx.Response(
+                        code,
+                        json={
+                            "error": {
+                                "message": "private detail",
+                                "errors": [{"reason": r} for r in reasons],
+                            }
+                        },
+                    )
+                )
+            self.assertEqual(caught.exception.retry, retry)
+            self.assertNotIn("private detail", str(caught.exception))
+            self.assertNotIn("unknown-provider-value", str(caught.exception))
+        with self.assertRaises(DriveError) as malformed:
+            _ = checked(httpx.Response(403, content=b"invalid"))
+        self.assertFalse(malformed.exception.retry)
+
     def test_interrupted_upload_resumes_at_confirmed_offset(self):
         size = 8 * 1024 * 1024 + 123
         payload = b"a" * (size - 123) + b"b" * 123
@@ -277,6 +312,20 @@ class DriveWorkflowTests(CollaborationFixture):
                 _ = project.connect_fixed(drive, grant, 1, "重试")
             self.assertEqual(project.binding(), legacy)
             _ = self.db.workflow_runs.update_one(
+                {"_id": "original"},
+                {
+                    "$set": {
+                        "queue.state": "done",
+                        "queue.outcome": "completed",
+                        "drive_delivery.state": "blocked",
+                        "drive_delivery.error": "Google returned HTTP 401",
+                    }
+                },
+            )
+            with self.assertRaisesRegex(DriveError, "pending deliveries"):
+                _ = project.connect_fixed(drive, grant, 1, "重试")
+            self.assertEqual(project.binding(), legacy)
+            _ = self.db.workflow_runs.update_one(
                 {"_id": "original"}, {"$set": {"drive_delivery.state": "uploaded"}}
             )
             first = project.connect_fixed(drive, grant, 1, "重试")
@@ -316,6 +365,16 @@ class DriveWorkflowTests(CollaborationFixture):
         uploaded: dict[str, bytes] = {}
         allocations: list[str] = []
         writes: list[str] = []
+        responses = [
+            httpx.Response(
+                403, json={"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
+            ),
+            httpx.Response(
+                403,
+                json={"error": {"errors": [{"reason": "insufficientFilePermissions"}]}},
+            ),
+            httpx.Response(401),
+        ]
         pdf = b"%PDF-1.7\n\xff\x00\n%%EOF"
 
         def network(req: httpx.Request) -> httpx.Response:
@@ -328,6 +387,8 @@ class DriveWorkflowTests(CollaborationFixture):
                 ids = [f"id-{i + len(allocations)}" for i in range(count)]
                 allocations.extend(ids)
                 return httpx.Response(200, json={"ids": ids})
+            if req.method == "GET" and responses:
+                return responses.pop(0)
             if req.method == "POST" and url == UPLOAD:
                 obj = load_document(req.content)
                 ident = string_field(obj, "id")
@@ -409,7 +470,24 @@ class DriveWorkflowTests(CollaborationFixture):
             _ = self.db.project_assignments.insert_one({**member, "assigned": False})
             self.assertFalse(deliver_next(self.db, self.cfg, "p"))
             self.assertEqual((allocations, writes), ([], []))
-            _ = self.db.project_assignments.update_one(member, {"$set": {"assigned": True}})
+            _ = self.db.project_assignments.update_one(
+                member, {"$set": {"assigned": True}}
+            )
+            for expected in ("retry", "needs_permission", "needs_authorization"):
+                self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+                self.assertEqual(
+                    document(team.status()["google_drive"])["state"], expected
+                )
+                self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+                if expected == "retry":
+                    _ = self.db.workflow_runs.update_one(
+                        team.scope, {"$set": {"drive_delivery.next": 0}}
+                    )
+                else:
+                    _ = project.connect("personal-folder", grant, 1)
+                    self.assertEqual(
+                        document(team.status()["google_drive"])["state"], "pending"
+                    )
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
             self.assertEqual(document(team.status()["google_drive"])["state"], "retry")
             _ = self.db.workflow_runs.update_one(

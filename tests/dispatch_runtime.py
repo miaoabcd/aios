@@ -217,6 +217,8 @@ class DispatchTests(ManagementFixture):
             {**base, "_id": "queued", "queue": {"state": "queued"}},
             {**base, "_id": "running", "queue": {"state": "running"}},
             {**base, "_id": "transfer", "queue": {"state": "done"}, "drive_delivery": {"state": "retry", "ids": ["x"]}},
+            {**base, "_id": "no-write", "drive_delivery": {"state": "needs_permission"}},
+            {**base, "_id": "old-auth", "drive_delivery": {"state": "blocked", "error": "Google returned HTTP 401"}},
             {**base, "_id": "other", "principal_id": "other", "queue": {"state": "queued"}},
         ])
         _ = self.db.team_requests.insert_many([
@@ -232,6 +234,10 @@ class DispatchTests(ManagementFixture):
         self.assertEqual((self.db.workflow_runs.find_one({"_id": "running"}) or {}).get("decision"), "cancel_requested")
         drive = document((self.db.workflow_runs.find_one({"_id": "transfer"}) or {})["drive_delivery"])
         self.assertEqual((drive["state"], drive["ids"]), ("blocked", ["x"]))
+        self.assertEqual(self.db.workflow_runs.count_documents({
+            "_id": {"$in": ["no-write", "old-auth"]}, "drive_delivery.state": "blocked",
+            "drive_delivery.error": "Project membership revoked",
+        }), 2)
         self.assertIsNone((self.db.workflow_runs.find_one({"_id": "other"}) or {}).get("decision"))
         self.assertIs((self.db.bot_jobs.find_one({"_id": "notification"}) or {}).get("done"), True)
         # Recover an older interrupted unassignment, then grant again.

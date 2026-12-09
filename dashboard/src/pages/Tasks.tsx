@@ -129,6 +129,7 @@ const DRIVE: Record<string, string> = {
   uploaded: "已上传",
   no_documents: "没有可上传的文档",
   needs_authorization: "需要重新授权 Google Drive",
+  needs_permission: "请恢复 Drive 写权限并重新连接项目目录",
   retry: "上传失败，稍后重试",
   blocked: "未能上传",
   disconnected: "项目已断开 Google Drive",

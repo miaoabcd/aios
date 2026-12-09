@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from core.controller_config import Config
 from core.documents import Document, load_document, string_field
 from core.emergency import private_state_dir, stopped
 from core.locks import ResourceBusy, locked
+from core.project_schedules import fire_due_batches
 from core.team_policy import Management
 from tools.dispatch import (
     authorized_config,
@@ -132,10 +134,16 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
     )
     dispatch_indexes(db)
     if name == "orchestrator":
+        scan: Iterator[bool] = iter(())
         while True:
             scheduler.recover()
             if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
                 finish_withdrawal(db, access)
+                if next(scan, None) is None:
+                    scan = fire_due_batches(db, cfg, policy, access)
+                    _ = next(scan)
+            else:
+                scan = iter(())
             time.sleep(1)
 
     finishing = threading.Event()

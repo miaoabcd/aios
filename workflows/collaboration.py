@@ -153,7 +153,8 @@ class Collaboration:
         self.heartbeat: threading.Lock = threading.Lock()
 
     @action_window()
-    def intent(self, req: TeamRequest, *, existing_only: bool = False) -> TeamRequest:
+    def intent(self, req: TeamRequest, *, existing_only: bool = False,
+               schedule_workspace: str | None = None) -> TeamRequest:
         source = {**self.scope, "binding": self.ctx.model_dump(mode="json")}
         existing = self.db.team_requests.find_one(source, {"input": 1})
         saved_input = existing["input"] if existing else None
@@ -175,10 +176,13 @@ class Collaboration:
         source["input"] = req.model_dump(mode="json")
         self.budget.model_policy().check_data(req.data_class)
         self.budget.reserve(self.ctx.run_id + "/admission")
+        received = time.time()
+        initial: Document = {"status": "received", "admitted": False, "received_at": received}
+        if schedule_workspace is not None:
+            initial["planning"] = {"state": "queued", "attempts": 0, "next": received,
+                                   "schedule_workspace": schedule_workspace}
         try:
-            _ = self.db.team_requests.update_one(
-                source, {"$setOnInsert": {"status": "received", "admitted": False, "received_at": time.time()}}, upsert=True
-            )
+            _ = self.db.team_requests.update_one(source, {"$setOnInsert": initial}, upsert=True)
         except DuplicateKeyError:
             raise ValueError("Request already binds different instructions") from None
         _ = self.db.model_usage.update_many({"run_id": self.ctx.run_id, "scope_checked": True, "principal_id": {"$exists": False}},

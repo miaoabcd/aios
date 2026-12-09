@@ -20,6 +20,7 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 | --- | --- |
 | 查看私聊命令和用法 | `/help`（首次使用时，`/start` 也会打开帮助） |
 | 选择项目、Worker、角色和协作模式 | `/projects`、`/use <project_id>`、`/agents`、`/agent <Worker> [角色]`、`/mode <模式>` |
+| 设置每日工作、查上次成果 | `/schedule daily morning-report 09:00 Asia/Shanghai 整理公开资料日报`。用 `/schedules` 查看计划，`/schedule show morning-report` 获取上次受理的运行 ID |
 | 安装项目技能（所有项目成员） | `/skills` 查看，`/skill_install <GitHub 地址>` 安装，也可发送带 `/skill_install` 说明的 `SKILL.md` 或 ZIP 附件 |
 | 分配或收回项目（超级用户） | `/members <项目>`、`/assign <项目> <用户ID>`、`/unassign <项目> <用户ID>` |
 | 管理项目的网站与桌面应用权限（管理员） | `/permissions`、`/permissions allow <资源> <值>`、`/permissions deny <资源> <值>` |
@@ -34,6 +35,8 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务时间线、桌面、审批队列及模型用量。管理员可配置 Hermes 的主备规划模型，为各项目选择 Worker 和模型，并管理允许访问的网站和桌面应用。超级用户可以为每个项目限定可用的主备规划模型，以及规划器和 Worker 可接收的任务资料等级。新协作任务默认按公开资料（`public`）处理。内部或受限任务可在 Web 显式选择等级，或在 Telegram 发送 `/task internal <说明>`、`/task restricted <说明>`。Telegram 为每位用户分别记住各项目的协作模式，发 `/mode auto` 可恢复自动选择。项目的每日调用、每日事件和磁盘限额默认不限。自动化客户端可用个人令牌通过 FastAPI 提交和查询任务。部署者也可在可信主机用本地 CLI 按控制器配置操作。[交互与命令设计](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 部署者可在可信主机上为项目启用 Google Drive 交付。首次授权时，AIOS 在个人网盘根目录创建固定文件夹（默认名为「AIOS 交付」）。每个启用交付的项目都有以项目名命名的子目录。绑定后受理的协作任务成功完成时，工作流会把明确交付的 PDF、Word、表格等原文件上传到项目子目录，纯文字报告保存为 Markdown。用 `/status <任务ID>` 或控制台可查看上传状态和文件链接。[配置 Google Drive](doc/Local_Acceptance_and_Deployment.md#google-drive)
+
+项目成员可通过 Web 或 Telegram 创建每日任务，指定当地时间、时区、任务说明和资料等级，并查看下次提交时间及上次运行成果。每次触发都按创建者的项目权限进入普通任务队列。[定时任务操作指南](doc/User_Manual.md#daily-schedules)
 
 ### 智能体能做什么
 
@@ -67,6 +70,9 @@ On a project with registered source files, original tests, and a chat identity e
 | --- | --- |
 | See private-chat commands and how to use them | `/help` (on first use, `/start` also opens help) |
 | Choose a project, worker, role, and collaboration mode | `/projects`, `/use <project_id>`, `/agents`, `/agent <worker> [role]`, `/mode <mode>` |
+| Schedule daily work and find the last run | `/schedule daily morning-report 09:00 Asia/Shanghai Summarize yesterday’s public news`. Use `/schedules` to list plans and `/schedule show morning-report` to find the last run ID after submission. |
+| Install a project skill (any project member) | `/skills`, `/skill_install <GitHub URL>`, or send a `SKILL.md` or ZIP attachment with the caption `/skill_install` |
+| Assign or withdraw a project (superuser) | `/members <project>`, `/assign <project> <user_id>`, `/unassign <project> <user_id>` |
 | Manage permitted websites and desktop apps (admin) | `/permissions`, `/permissions allow <resource> <value>`, `/permissions deny <resource> <value>` |
 | Inspect a task, its desktop, or its results | `/tasks`, `/status <task_id>`, `/logs <task_id>`, `/screenshot`, `/result <task_id>` |
 | Inspect and decide a pending action | `/approvals`, `/approval <reference>`, `/approve <reference>`, `/reject <reference>` |
@@ -81,6 +87,8 @@ Project members can install skills in **Team → Project skills** by uploading a
 The Telegram bot accepts private messages from allowlisted user IDs. The web dashboard shows projects, timelines, desktops, approvals, and model usage. Administrators configure the primary and fallback planning models for Hermes, choose workers and models per project, and manage permitted websites and desktop apps. Administrators can narrow the eligible planning profiles and the task data classes that planners and workers may receive for each project. New collaboration tasks default to the `public` data class. For internal or restricted material, select its class in the dashboard or send `/task internal <objective>` or `/task restricted <objective>` on Telegram. Telegram remembers each user’s collaboration mode separately per project. Use `/mode auto` to return that project to automatic selection. Project limits on daily calls, daily events, and disk space default to unlimited. Automation clients submit and retrieve tasks through FastAPI using a personal bearer token. Operators use the local CLI with trusted host configuration. [Interface and command design (Chinese)](doc/Personal_AI_OS_Technical_Reference.md#ref-8)
 
 A deployment operator can enable Google Drive delivery for a project from the trusted host. On first authorization, AIOS creates a fixed folder in My Drive named `AIOS 交付` by default. Each connected project gets its own subfolder named after the project. For collaborative tasks admitted after binding, a successful run uploads the requested PDFs, Word documents, spreadsheets, and other final files to that subfolder in their original formats. Text-only reports are saved as Markdown. Check the upload status and file links in the dashboard or with `/status <task_id>`. [Google Drive setup (Chinese)](doc/Local_Acceptance_and_Deployment.md#google-drive)
+
+Project members can schedule daily work from the dashboard or Telegram, select a local time, time zone and data class, and inspect the next submission and previous run. Each occurrence enters the regular task queue under its creator’s current project permissions. For example, `/schedule daily digest 09:00 Asia/Shanghai Summarize yesterday’s public news` creates a daily briefing. [Scheduling guide (Chinese)](doc/User_Manual.md#daily-schedules)
 
 ### What agents can do
 
@@ -105,6 +113,7 @@ flowchart TD
     TG["Telegram · 私聊 / Private chat"] <--> Gateway["Telegram 网关 / Gateway"]
     Gateway --> Control["任务控制器 / Task controller"]
     UI["Web Dashboard · FastAPI · CLI"] --> Control
+    Daily["项目每日计划 / Daily project schedules"] -->|Due occurrence| Control
     Control -->|Planning| Hermes["Hermes · 主备规划模型 / Primary and fallback models"]
     Hermes -->|Scoped MCP plan| Control
     Control --> Schedule["调度器 / Scheduler"]

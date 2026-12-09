@@ -14,6 +14,7 @@ from core.google_drive import (
     AuthorizationExpired,
     Drive,
     DriveError,
+    DrivePermissionDenied,
     DriveProject,
     FolderBinding,
     OAuthGrant,
@@ -91,6 +92,8 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
                 raise
             except AuthorizationExpired as exc:
                 outcome = {"state": "needs_authorization", "error": str(exc)}
+            except DrivePermissionDenied as exc:
+                outcome = {"state": "needs_permission", "error": str(exc)}
             except (DriveError, httpx.HTTPError) as exc:
                 tries = int(str(delivery.get("attempts", 0))) + 1
                 retry = isinstance(exc, httpx.HTTPError) or exc.retry

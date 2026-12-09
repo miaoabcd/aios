@@ -35,6 +35,26 @@ from workflows.scheduling import Scheduler
 
 
 class RecoveryEdgeTests(ManagementFixture):
+    def test_drive_permission_restore_and_legacy_401_recovery(self):
+        rows = self.db.workflow_runs
+        for name, state, error in (
+            ("old-401", "blocked", "Google returned HTTP 401"),
+            ("old-401-backup", "blocked", "Google returned HTTP 401"),
+            ("drive-permission", "needs_permission", "Restore write access"),
+            ("bad-evidence", "blocked", "Evidence mismatch"),
+        ):
+            _ = rows.insert_one({"_id": name, "kind": "team", "queue": {"state": "done", "outcome": "completed"},
+                                 "drive_delivery": {"state": state, "error": error, "ids": [{"id": "original"}]}})
+        with self.assertRaises(ValueError):
+            reconcile_drive(self.db, "bad-evidence", "retry")
+        reconcile_drive(self.db, "old-401", "retry")
+        self.assertEqual(rows.count_documents({"_id": "old-401", "drive_delivery.state": "pending",
+                                               "drive_delivery.ids.id": "original"}), 1)
+        quarantine_restored_work(self.db)
+        self.assertEqual(rows.count_documents({"_id": {"$in": ["old-401-backup", "drive-permission"]},
+                                               "drive_delivery.state": "needs_reconciliation"}), 2)
+        self.assertEqual(rows.count_documents({"_id": "bad-evidence", "drive_delivery.state": "blocked"}), 1)
+
     def test_health_skips_backup_and_holds_both_writer_barriers(self):
         root = private_state_dir()
 

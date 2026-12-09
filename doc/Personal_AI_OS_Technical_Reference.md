@@ -687,7 +687,7 @@ Hermes 调用此 MCP，而不是随意拼接 Shell。[强制委派与结果验�
 
 #### LangGraph POC：持久化、审批、中断恢复
 
-建立 `tests/poc_graph.py`。先用无副作用节点验证 MongoDBSaver，不连接任何真实 CLI：
+下列代码是独立实验。要运行本节命令，在实验工作副本里将示例保存为 `tests/poc_graph.py`，并让 `AIOS_MONGO_URI` 指向独立测试实例且包含测试数据库名。仓库内固定修复流程的检查点由 MongoDBSaver 持久化，已有跨进程恢复测试。[固定修复实现](../workflows/mongo_recovery.py) · [恢复测试](../tests/mongo_recovery.py)
 
 ```python
 import os, sys
@@ -725,7 +725,7 @@ builder.add_conditional_edges('gate',route,{'execute':'execute','end':END})
 builder.add_edge('execute',END)
 
 with MongoClient(os.environ['AIOS_MONGO_URI'], retryWrites=False) as client:
-    saver = MongoDBSaver(client, db_name='aios')
+    saver = MongoDBSaver(client, db_name=client.get_default_database().name)
     graph = builder.compile(checkpointer=saver)
     config = {'configurable':{'thread_id':sys.argv[2]}}
     if sys.argv[1]=='start':
@@ -885,7 +885,7 @@ hermes model
 - 默认使用 CLI 自身模型配置；若任务指定模型，必须通过受支持的 CLI 参数及允许列表，不接受用户或模型生成的任意命令行。
 - 管理员可修改模型 profile；运行中的任务保留已选 profile 和配置版本，变更仅影响新调用或明确批准的恢复。跨 provider 不复用厂商 session ID，只传经过审核的结构化摘要和必要成果。
 
-开发 `core/model_manager.py`、`core/master_gateway.py`、`core/usage_tracker.py`。Model Manager 不重新实现 LLM 推理，也不直接模拟 Hermes 内部协议；负责配置校验、健康状态、能力/数据分类限制、配额状态及模型选择审计。Master Gateway 负责接入 Hermes 的实际可用接口和 MCP 工具，不能通过任意 shell 绕过 Orchestrator。若 Hermes 没有可验证的外部模型切换接口，MVP 仅支持人工切换。
+Hermes 规划进程通过请求专用的模型桥接和受限 MCP 工具访问控制层。桥接调用模型管理器，按项目权限、资料等级和额度选择规划模型，记录实际调用及用量。在策略允许的故障条件下，它可自动尝试已批准的备用模型。MCP 网关按当前请求校验工具及参数。[Hermes 规划入口](../tools/hermes_team.py) · [模型选择、用量和故障切换](../core/model_manager.py) · [MCP 网关](../tools/team_gateway.py)
 
 <a id="ref-5a-5"></a>
 
@@ -1030,7 +1030,7 @@ flowchart TD
 
 可信入口为每条用户指令创建 request_id，绑定真实用户、项目与允许操作。模型提交 plan/task 时，网关使用服务端上下文绑定 request_id，不能信任模型自报的身份或任务类别。任务完成证明至少包含 request_id、run_id、task_id、execution_id、worker_id、attempt、结果状态、artifact_refs、验证结果以及 policy_version。执行成功由可信 Adapter 和验收节点记录，不由 Worker 或 Master 直接写入。最终完成状态由控制层计算；不存在有效 Worker 记录时，执行请求只能返回 queued/running/blocked 等真实状态，不得返回模型自行生成的成品。
 
-建议实现 `core/delegation_policy.py`、`core/request_router.py`、`core/completion_guard.py`。下列伪代码体现输出边界：
+控制层将授权请求交给协作工作流，Telegram 在交付前查询运行并核验证据。下列伪代码说明状态回复和已核验成果的区别。实际入口见[协作工作流](../workflows/collaboration.py)和[Telegram 收发](../tools/telegram_bot.py)。
 
 ```python
 def render_response(request, proposed, evidence):
@@ -1041,9 +1041,7 @@ def render_response(request, proposed, evidence):
     return render_bounded_management_response(request, proposed)
 ```
 
-`render_verified_worker_report` 应将可下载成果和事实状态直接绑定可信记录；Master 的总结标明为总结，不能替代 Worker 原始成果或虚构测试。`render_bounded_management_response` 不允许任意生产性正文绕过分类；可使用固定状态模板、受限澄清字段及人工复核。上述函数待实现，不是现成 Hermes API。生产 Telegram 必须接入此可信发送路径；若原生 Gateway 无法拦截直接回复，使用受控 Gateway 扩展或替代 ingress/egress adapter，关闭未经验证的原生自动发送路径。不要让两个 polling 进程使用同一 Bot Token。
-
-在测试 Bot 上先确定谁能发送第一条消息。Hermes 的最终文本钩子可能在流式正文已经可见后才执行。采用原生集成时须在验证前缓冲所有模型正文，并实测中断和钩子异常。若任何路径可以提前发出正文，将 Bot Token 只交给可信收发进程，Hermes 仅提交计划和候选总结。可信进程可即时发送控制层状态，核验证据后再交付成果。[Hermes 输出钩子文档](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks)
+单机部署由 `aios-telegram` 独占该 Bot Token 的轮询和回复。普通协作任务从工作流取得成果，固定修复任务另行核对补丁、测试与审核记录。核验暂缓时，Bot 可先告知状态，之后按原任务重新核对。成员也可以发 `/result RUN_ID` 查询。自动通知对应从 Telegram 私聊登记的任务。从项目每日计划产生的运行通过运行 ID 查询。[固定修复回复](../tools/telegram_reply.py) · [成果查询与投递](User_Manual.md#results) · [项目每日计划](User_Manual.md#daily-schedules)
 
 <a id="ref-5b-6"></a>
 
@@ -1139,7 +1137,7 @@ permissions:
 | `aios.target` | 启动 API、调度、Worker 和两个定时器。已启用的可选服务按单元依赖加入 |
 | `aios-mongo.service` | 使用本项目专用数据库的部署启动私有 standalone |
 | `aios-api.service` | FastAPI 与构建后的控制台 |
-| `aios-orchestrator.service`、`aios-worker.service` | 调度恢复、领取并执行任务、处理待交付文档 |
+| `aios-orchestrator.service`、`aios-worker.service` | 调度恢复、提交到期的项目每日计划、领取并执行任务、处理待交付文档 |
 | `aios-telegram.service` | 私聊白名单、命令、任务回执和结果 |
 | `aios-desktop.service`、`aios-novnc.service` | 按部署配置启用的虚拟桌面与远程查看；控制台接管也可按需启动查看进程 |
 | `aios-health.timer`、`aios-backup.timer` | 触发健康检查和定时备份 |
@@ -1597,7 +1595,7 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 #### FastAPI API
 
-请求使用个人或服务的 Bearer 令牌。按项目查询任务、事件和资源时传 `?project=项目ID`。创建任务使用 `project`、`request`、`task` 三个字段，`task` 按 `TeamRequest` 校验。带账号动作的写操作还可能需要 `request`；具体字段参考 [FastAPI 路由定义](../api/main.py) 和[完整提交示例](User_Manual.md#interfaces)。
+管理 API 请求使用个人或服务的 Bearer 令牌。外部账号的 OAuth 回调使用授权时登记的 `state` 与提供方返回的 `code`。按项目查询任务、事件和资源时传 `?project=项目ID`。创建任务使用 `project`、`request`、`task` 三个字段，`task` 按 `TeamRequest` 校验。带账号动作的写操作还可能需要 `request`。[FastAPI 路由定义](../api/main.py) · [完整提交示例](User_Manual.md#interfaces)
 
 | Method | Endpoint | 功能 |
 |---|---|---|
@@ -1614,6 +1612,9 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | GET、PUT | /projects/{id}/workers | 读取或设置项目 Worker 与模型。写入 `workers: null` 继承，空对象暂停新分配 |
 | GET、PUT | /projects/{id}/limits | 查看或设置每日调用、每日事件与磁盘上限 |
 | GET、PUT | /projects/{id}/permissions | 读取和按版本修改项目网站、桌面应用权限；冲突时重新读取 |
+| GET | /projects/{id}/schedules | 当前主体在此项目与工作区的计划。响应含 `items` 和 `next`，每页 10 项；以 `?after=上页next` 继续 |
+| GET、PUT、DELETE | /projects/{id}/schedules/{name} | 查看、保存、删除自己的计划。PUT 正文含 `local_time`（HH:MM）、`timezone`（IANA 名）、`task`（与 POST /tasks 的 task 相同）。新建即启用，更新保留启停状态。`?create_only=true` 拒绝覆盖不同的同名配置。更新、启停和删除可携带读取时的 `?revision=版本`，版本冲突返回 409 |
+| POST | /projects/{id}/schedules/{name}/{command} | `pause` 或 `resume`。响应含 `enabled`、`next_at`（UTC Unix 秒，暂停为 null）、`last` 和 `paused_reason` |
 | POST | /tasks | 创建任务 |
 | GET | /tasks | 任务列表。未结束的任务全部列出；已结束的运行和规划前取消的请求各列出最近 250 条。每个任务只出现一次，取读取时较新的状态。某一类还有更早的记录时，响应头 `X-Tasks-Truncated` 给出该类和已列出的条数，如 `runs=250, requests=250`；列表完整时不带这个响应头 |
 | GET | /tasks/{id} | 状态。任务被请求取消后带 `cancel_requested: true`，直到任务停止；固定修复任务的 `status` 此时也是 `cancel_requested` |
@@ -1650,6 +1651,8 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 必须验证身份认证及授权，即使监听 loopback。Worker 不得访问审批 API。生产建议使用独立 Unix socket 权限或认证的内部服务、HTTPS/SSH/VPN、CSRF 防护及日志脱敏。
 
+每日计划存放在 MongoDB 的 `project_schedules`，由创建者、项目和工作区绑定隔离。调度服务固定本轮截止时间，按启用状态、`next_at` 和 `_id` 的复合索引分页。每个调度周期最多检查 16 条，从上一页最后的到期时间及 ID 继续，遇锁记录留待下一轮。已失效的计划配置单独暂停，标记 `invalid_schedule`。生成的请求号由计划实例与当地日期确定，先持久化选定时点，再按普通协作请求登记后台规划。重试复用同一次运行。Worker 在规划前复核绑定。最近一次触发在 `last` 返回 `day`、`scheduled_at`、`status`，受理后含 `run_id`，该次任务的实际状态与成果通过普通任务接口读取。[每日计划实现](../core/project_schedules.py) · [时区、补交与恢复规则](User_Manual.md#daily-schedules)
+
 <a id="ref-8-2"></a>
 
 #### Web Dashboard
@@ -1658,10 +1661,10 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 | 分区 | 页面 |
 |---|---|
-| 工作 | 任务、审批、桌面 |
+| 工作 | 任务、定时任务、审批、桌面 |
 | 团队 | 智能体、项目技能、会话、用量 |
 | 发布 | 外部账号、草稿、发布记录 |
-| 项目设置（超级用户） | 项目成员、项目 Worker、项目权限、项目限额 |
+| 项目设置（超级用户） | 项目成员、项目 Worker、模型与数据权限、项目权限、项目限额 |
 | 系统 | 模型、事件 |
 
 任务详情显示角色、阶段、结果及可用操作。详情可查看已配置的 Drive 交付状态。暂停在安全检查点生效。[当前控制台导航](../dashboard/src/App.tsx) · [用户手册](User_Manual.md#access)
@@ -1678,6 +1681,7 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 | 创建和分配（超级用户） | `/new`、`/members`、`/assign`、`/unassign` |
 | 技能 | `/skills` 列出全局技能，有当前项目时另列项目技能。项目成员可用 `/skill_install`（文件说明或 GitHub URL）提交后台安装，Bot 按发起时的项目回执；`/skill_remove` 卸载 |
 | 协作与资源 | `/task <等级> <说明>` 声明单次任务资料等级，普通文本默认 `public`。用 `/mode <模式>` 设置本用户在当前项目的模式，`/mode auto` 恢复自动选择。`/agents`、`/agent <Worker ID> [角色]`、`/resource` |
+| 项目每日计划 | `/schedules [游标]`，`/schedule daily 名称 HH:MM 时区 [资料等级] 说明`，`/schedule show\|pause\|resume\|delete 名称`。计划管理限创建者在当前项目操作 |
 | 交办与跟进 | 普通私聊消息、`/fix`、`/status [任务ID]`、`/tasks`、`/logs`、`/result`。结果证据暂缺时通知程序退避复核；若投递后失联，保留未知回执，可用原 ID 手动取回 |
 | 干预执行 | `/pause`、`/resume`、`/stop`，全局急停为 `/stopall`（超级用户） |
 | 会话和 GUI | `/sessions`、`/desktop`、`/screenshot`、`/permissions`（超级用户） |
@@ -2009,7 +2013,7 @@ Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`
 
 ### 个人 Drive 的文档交付
 
-`tools.google_drive` 将项目名与实际工作目录绑定到应用创建的固定总目录下的项目子目录。授权使用个人账号 OAuth 和 `drive.file`。受理协作任务时冻结目的地，执行阶段冻结声明的文档并记录哈希。成功完成后，交付 Worker 从可信记录核对原件，先保存远端文件 ID 再上传；暂时性故障按同一 ID 重试。纯文字报告以运行 ID 命名保存为 Markdown。执行结果与 `google_drive` 的上传结果分别查询。固定修复走原回执入口。[正式连接](Local_Acceptance_and_Deployment.md#google-drive) · [交付状态及排查](User_Manual.md#delivery) · [交付实现](../workflows/drive_delivery.py)
+`tools.google_drive` 将项目名与实际工作目录绑定到应用创建的固定总目录下的项目子目录。授权使用个人账号 OAuth 和 `drive.file`。受理协作任务时冻结目的地，执行阶段冻结声明的文档并记录哈希。成功完成后，交付 Worker 从可信记录核对原件，先保存远端文件 ID 再上传；限流和暂时性故障按同一 ID 重试。文件接口返回 401 时等待重新授权，明确缺少写权限时等待修复权限。重新连接同一项目目录后再继续这两类交付。纯文字报告以运行 ID 命名保存为 Markdown。执行结果与 `google_drive` 的上传结果分别查询。固定修复走原回执入口。[正式连接](Local_Acceptance_and_Deployment.md#google-drive) · [交付状态及排查](User_Manual.md#delivery) · [交付实现](../workflows/drive_delivery.py)
 
 ## 完整架构
 

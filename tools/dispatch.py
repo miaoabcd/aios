@@ -14,11 +14,14 @@ from core.emergency import EmergencyStop, private_state_dir
 from core.locks import ResourceBusy, locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied
+from core.project_schedules import human_control
+from core.project_schedules import indexes as schedule_indexes
 from core.team_policy import Management, TeamRequest
 from workflows.drive_delivery import due_deliveries
 
 
 def dispatch_indexes(db: Database[Document]) -> None:
+    schedule_indexes(db)
     _ = db.workflow_runs.create_index([("queue.state", 1), ("principal_id", 1), ("project_id", 1)])
     _ = db.workflow_runs.create_index("queue.site.status", sparse=True)
     _ = db.workflow_runs.create_index(
@@ -113,7 +116,12 @@ def dispatch_plan(
     if row["status"] == "cancelled" or db.workflow_runs.find_one({"_id": run}, {"_id": 1}):
         _ = db.team_requests.update_one(guard, {"$set": {"planning.state": "finished"}})
         return
-    actor = access.telegram.get(str(planning["chat"]))
+    if "schedule_workspace" in planning:
+        ctl = human_control(db, cfg, policy, access, string_field(row, "principal_id"), project,
+                            string_field(planning, "schedule_workspace"))
+        actor = ctl.actor if ctl else None
+    else:
+        actor = access.telegram.get(str(planning["chat"]))
     attempts = int(str(planning["attempts"]))
     if actor is None or actor.service or actor.principal != row["principal_id"]:
         _ = db.team_requests.update_one(guard, {"$set": {"status": "cancelled", "planning.state": "withdrawn"}})

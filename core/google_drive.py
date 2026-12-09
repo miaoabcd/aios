@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, TypeAdapter
 from pymongo.database import Database
 
 from core.credential_vault import CredentialVault
@@ -32,6 +32,10 @@ TOKEN = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/drive.file"
 FOLDER = "application/vnd.google-apps.folder"
 FIELDS = "id,name,parents,sha256Checksum,trashed"
+WAITING_FOR_DRIVE = ("needs_authorization", "needs_permission")
+UNFINISHED_DELIVERIES = ("pending", "retry", *WAITING_FOR_DRIVE)
+# Earlier Workers marked a 401 from the files API as terminal.
+LEGACY_DRIVE_401 = {"drive_delivery.state": "blocked", "drive_delivery.error": "Google returned HTTP 401"}
 
 
 class DriveError(ValueError):
@@ -46,6 +50,10 @@ class AuthorizationExpired(DriveError):
     pass
 
 
+class DrivePermissionDenied(DriveError):
+    pass
+
+
 def drive_id(value: str) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", value):
         raise DriveError("Invalid Google Drive file ID")
@@ -53,12 +61,24 @@ def drive_id(value: str) -> str:
 
 
 def checked(reply: httpx.Response) -> httpx.Response:
-    if not reply.is_success:
-        code = reply.status_code
-        raise DriveError(
-            f"Google returned HTTP {code}", retry=code in (403, 408, 429) or code >= 500
-        )
-    return reply
+    if reply.is_success:
+        return reply
+    code = reply.status_code
+    if code == 401:
+        raise AuthorizationExpired("Google returned HTTP 401. Reconnect this project to the same Drive folder")
+    retry = code in (408, 429) or 500 <= code < 600
+    if code == 403:
+        # Read machine reasons only. Provider text can contain private file or account details.
+        try:
+            error = document(load_document(reply.content)["error"])
+            entries = TypeAdapter(list[Document]).validate_python(error["errors"])
+            reasons = {string_field(entry, "reason") for entry in entries}
+        except (KeyError, TypeError, ValueError):
+            reasons = set[str]()
+        if "insufficientFilePermissions" in reasons:
+            raise DrivePermissionDenied("Google returned HTTP 403. Restore write access and reconnect the project folder")
+        retry = bool(reasons) and reasons <= {"rateLimitExceeded", "userRateLimitExceeded", "sharingRateLimitExceeded"}
+    raise DriveError(f"Google returned HTTP {code}", retry=retry)
 
 
 class OAuthGrant(PolicyModel):
@@ -137,12 +157,12 @@ class DriveProject:
                     if self.db.workflow_runs.find_one(
                         {
                             "drive_delivery.binding": old.model_dump(),
-                            "drive_delivery.state": {
-                                "$in": ["pending", "retry", "needs_authorization"]
-                            },
-                            "$or": [
-                                {"queue.state": {"$ne": "done"}},
-                                {"queue.outcome": "completed"},
+                            "$and": [
+                                {"$or": [
+                                    {"drive_delivery.state": {"$in": (*UNFINISHED_DELIVERIES, "needs_reconciliation")}},
+                                    LEGACY_DRIVE_401,
+                                ]},
+                                {"$or": [{"queue.state": {"$ne": "done"}}, {"queue.outcome": "completed"}]},
                             ],
                         },
                         {"_id": 1},
@@ -193,7 +213,7 @@ class DriveProject:
                     {
                         "project_id": self.project,
                         "drive_delivery.binding": old.model_dump(),
-                        "drive_delivery.state": "needs_authorization",
+                        "drive_delivery.state": {"$in": WAITING_FOR_DRIVE},
                     },
                     {
                         "$set": {

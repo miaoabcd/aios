@@ -123,13 +123,13 @@ set +a
 
 <a id="full-regression"></a>
 
-**隔离的全量回归。** 从仓库根目录执行下列命令。验收入口复用仓库已有的 `.venv` 和 `dashboard/node_modules`，将当前工作树的前端构建写入本次测试的临时目录，供浏览器用例访问。测试使用独立状态目录、带认证的测试 MongoDB、项目副本和虚拟桌面。入口按 `*.py` 收集集成测试，退出时清理临时构建和状态目录。按本机安装位置填写 Chromium 路径。若装有多个 Hermes，可先将 `AIOS_HERMES_EXECUTABLE` 设为所选环境的绝对可执行路径。
+**隔离的全量回归。** 从仓库根目录用 Bash 执行下列命令。先用 `ruff --version` 和 `basedpyright --version` 核对当前终端能找到与 Zed 相同版本的检查器。如果它们只安装在 Zed 的用户目录，可直接用可执行文件的绝对路径替换前两条命令中的程序名。验收入口复用仓库已有的 `.venv` 和 `dashboard/node_modules`，将当前工作树的前端构建写入本次测试的临时目录，供浏览器用例访问。测试使用独立状态目录、带认证的测试 MongoDB、项目副本和虚拟桌面。入口按 `*.py` 收集集成测试，退出时清理临时构建和状态目录。按本机安装位置填写 Chromium 路径。只有一份 Hermes 安装时，测试可按安装记录找到它。如果有多份，先将 `AIOS_HERMES_EXECUTABLE` 设为选定 Python 环境内 `bin/hermes` 的绝对路径。
 
 ```bash
 ruff check .
 basedpyright --warnings --pythonpath .venv/bin/python
 env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" LANG=C.UTF-8 \
-  AIOS_HERMES_EXECUTABLE="${AIOS_HERMES_EXECUTABLE:-}" \
+  ${AIOS_HERMES_EXECUTABLE:+"AIOS_HERMES_EXECUTABLE=$AIOS_HERMES_EXECUTABLE"} \
   AIOS_CHROME="$HOME/.local/share/multiagents/browsers/chromium-1255/chrome-linux64/chrome" \
   xvfb-run -a .venv/bin/python -B -m tests
 ```
@@ -240,11 +240,25 @@ Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，
 
 2026-12-08 10:38 UTC，线上更新了 `/skills` 和普通任务的默认资料等级。未分配项目的账号可查看全局技能，已选项目的成员另可查看项目技能，项目清单为空时显示「项目技能：暂无」。Web、Telegram、API 和本地 CLI 的新协作任务默认使用 `public`。旧请求重试沿用原等级。全仓 157 项回归通过，另用本次构建和独立测试库通过 10 项专项测试，覆盖撤权后的重复消息、不同资料等级及 Chromium 表单提交与重置。Ruff 通过，BasedPyright 为 0 错误、0 告警。上线后 API、Worker、Telegram 均为 `active`，健康检查返回 `ready`。在 Chromium 打开线上任务表单，确认初始选项为「公开资料（public）」。未分配项目的普通成员在原私聊再次发送 `/skills`（消息 779），回复 780 列出全部 8 个全局技能，并提示当前没有已分配的项目。成员确认收到，投递状态为 `SENT`。
 
+### 部署与复验项目每日计划
+
+沿用现有 MongoDB 和 Linux 时区数据库。启用新版时按[发布步骤](#dashboard-release)更新前端，使 API、Telegram、调度服务 `aios-orchestrator` 和 `aios-worker` 加载同一版本。调度和 Worker 启动时建立索引。部署定时器仍负责健康检查和备份；业务计划由常驻调度服务直接查询数据库。
+
+2026-12-09 的隔离实测使用独立认证 MongoDB、真实调度与 Worker 服务入口，以及本地测试 Worker。通过普通成员的 API 把公开任务定在 00:11 UTC。到点只登记了一次运行，00:11:03 UTC 已通过普通成果接口取回带 Worker 证据的已完成结果。
+
+可用已分配项目的普通成员建一份几分钟后到期的公开资料计划，核对下次时间、上次记录中的运行 ID 与该主体的任务列表；结束后暂停或删除测试计划。恢复备份时所有原先启用的计划会暂停，激活恢复并重开服务后，由创建者逐项恢复。[用户操作](User_Manual.md#daily-schedules) · [自动化验收](../tests/project_schedules.py)
+
+时区数据库更新后，如果某份到期计划引用的时区已从主机移除，调度器将该计划标为 `invalid_schedule` 并继续处理其他计划。由创建者在控制台修改时区、保存、恢复计划，再核对下次时间。遇到项目锁时，调度器继续向后扫描，下一轮重新尝试仍到期的计划。
+
+2026-12-09 在独立认证 MongoDB 上启动 `tools.services run orchestrator`，让最早到期的 16 份计划同时等待成员锁。另一项目有两份到期计划，其中一份时区失效。调度进程持续运行，单独暂停失效计划并受理有效计划。释放锁后，16 份计划各受理一次，数据库共记录 17 次任务请求。MongoDB 的查询计划显示，翻页使用复合索引，无额外排序阶段。
+
 <a id="remaining-work"></a>
 
 ### 剩余工作
 
-当前单机版的必验项均已完成。第 10 项（外部账号登录与 MFA）和第 15 项（异机备份还原）列入未来升级，第 11 项（X 发布）为可选集成。
+原 16 项排期中保留为单机版必验的项目均已完成。第 10 项（外部账号登录与 MFA）和第 15 项（异机备份还原）列入未来升级，第 11 项（X 发布）为可选集成。
+
+2026-12-09 的后续审查在隔离环境跑通当时的 226 项回归，并复现了调度遇到失效时区、最早的 16 份计划全部遇锁、Drive 认证与权限错误分类这三个问题。对应修复和回归用例已纳入每日计划与 Drive 工作流。上线时按上述发布步骤让控制台和相关服务加载同一版本。[调度回归](../tests/project_schedules.py) · [Drive 交付回归](../tests/drive_delivery.py)
 
 以下编号沿用 16 项交付清单。第 1–9 项已完成，涵盖原生 Worker 的 HTTPS 传输、Telegram 权限管理命令、综合任务、项目级资源限额、Hermes 真实主备模型的故障切换、四个 Worker 在 `eth-btc` 上的工程与审核交接、两个 CLI 的真实浏览器操作、视觉 Worker 在虚拟桌面编辑文档，以及 Telegram 四类私聊交付。第 12 项的代码修复和历史研究均已验收。第 13 项已完成目标主机上的服务级恢复演练与开机自启配置核验。第 14 项已完成隔离、清理、单任务容量及线上 Worker 的四核 CPU 限速验收。原第 11 项的 X 发布（OAuth 授权、真实发帖和回执对账）已改为可选集成，移出项目验收清单。
 
@@ -451,6 +465,10 @@ systemctl --user start aios-desktop.service
 4. 在同一项目中提交“请写一份三句话的天气观测方法报告，交付纯文字报告”。在 Telegram 用 `/status <任务ID>` 或在控制台查看 `google_drive`。状态为 `uploaded` 后，打开返回的链接核对 Markdown。再提交“交付一份名为观测记录.csv 的表格，含日期和观测值两列及一行示例数据”。下载文件可与本次运行 `deliverables/<阶段>/` 的本地原件比对 SHA-256。配置了虚拟桌面的项目还可用 Writer 生成 Word 文档进行同样的核对。
 
 网络故障时，`retry` 表示后台将重试同一组 Drive 文件 ID。任务执行记录保持原状。没有文档交付时为 `no_documents`，材料无法核验时为 `blocked`，需要重新授权时为 `needs_authorization`。重新执行连接命令，用原 Google 账号授权即可恢复等待授权的上传。查看绑定和断开连接可用以下命令。断开会停用该项目的交付，保留网盘中的目录和文件。用同一账号重新连接时会复用原目录，并从新受理的任务开始交付。
+
+Drive 文件接口返回 401 时，交付进入 `needs_authorization`。收到 403 时，明确的限流原因进入 `retry`，重试间隔最长一小时。`insufficientFilePermissions` 进入 `needs_permission`，其他未知或永久性 403 进入 `blocked`。恢复写权限后执行同一项目的 `connect` 命令，验证原目录可写。重新连接同一目录会使 `needs_permission` 和 `needs_authorization` 的交付重新排队，保留原文件 ID 和上传进度。[Google Drive 错误说明](https://developers.google.com/workspace/drive/api/guides/handle-errors)
+
+**旧版 401 交付。** 如果旧记录的状态为 `blocked`，错误原文为 `Google returned HTTP 401`，请核对原任务已完成、发起人的项目权限、原目录及远端文件，再用原账号连接同一项目目录。部署者可在已加载私有服务环境的终端运行 `.venv/bin/python -B -m tools.operations reconcile-drive RUN_ID retry`，沿用原文件 ID 恢复这一笔。若项目仍绑定旧版总目录，连接命令可能提示先完成原目录的待交付项。这时凭证已为原目录更新，先核对并重试旧任务，待交付完成后再执行连接命令切换到项目子目录。材料核验失败、成员撤权等其他阻塞原因须分别处理。
 
 ```bash
 .venv/bin/python -m tools.google_drive --project PROJECT_ID status

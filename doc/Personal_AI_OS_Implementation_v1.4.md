@@ -407,3 +407,5 @@ binding=(--config secrets/controller.json --project demo --account A --reference
 ### 第 49.3–52 步 · 账号、管理界面与部署
 
 账号登记、审核发布、Web 与 Telegram 入口、systemd、急停、备份还原和真实接入顺序见[本地验收与真实接入](Local_Acceptance_and_Deployment.md)。
+
+项目每日计划扩展使用第 51 步的常驻调度服务提交到期工作，由现有 Worker 消费后台规划队列。计划按创建者及项目工作区持久化，管理入口为 Web、Telegram 和 FastAPI。[成员操作](User_Manual.md#daily-schedules) · [接口与架构](Personal_AI_OS_Technical_Reference.md#ref-8) · [集成验证](../tests/project_schedules.py)

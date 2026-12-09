@@ -35,7 +35,7 @@ from core.emergency import (
     private_state_dir,
     stop_jobs,
 )
-from core.google_drive import delivery_access
+from core.google_drive import LEGACY_DRIVE_401, UNFINISHED_DELIVERIES, delivery_access
 from core.history import BATCH, UsageHistoryPending
 from core.identifiers import Name
 from core.locks import ResourceBusy, locked
@@ -165,6 +165,10 @@ def _withdraw_work(
 ) -> None:
     """Finish unstarted work; a running stage acknowledges cancellation itself."""
     scope: Document = {"principal_id": principal, "project_id": project}
+    _ = db.project_schedules.update_many(
+        {**scope, "enabled": True},
+        {"$set": {"enabled": False, "next_at": None, "paused_reason": "access_revoked"}, "$unset": {"pending_at": ""}},
+    )
     with locked(private_state_dir() / "team-admission.lock"):
         waiting = ["received", "waiting_worker", "waiting_master", "waiting_policy", "waiting_budget"]
         for row in db.team_requests.aggregate([
@@ -198,7 +202,7 @@ def _withdraw_work(
     # An upload already at the provider finishes and records its receipt before withdrawal returns.
     with delivery_access(principal, project, shared=False, wait=wait):
         _ = db.workflow_runs.update_many(
-            {**scope, "drive_delivery.state": {"$in": ["pending", "retry", "needs_authorization"]}},
+            {**scope, "$or": [{"drive_delivery.state": {"$in": UNFINISHED_DELIVERIES}}, LEGACY_DRIVE_401]},
             {"$set": {"drive_delivery.state": "blocked", "drive_delivery.error": "Project membership revoked"}},
         )
 
@@ -667,13 +671,15 @@ class Control:
     def submit(
         self, project: str, request: str, task: TeamRequest, *, planned: bool = False,
         telegram_chat: int | None = None, retry_planning: bool = False, dispatching: bool = False,
+        schedule_workspace: str | None = None,
     ) -> Document:
         # Register the request while membership is stable. Remote model calls run after release.
         with locked(private_state_dir() / "create-project.lock", shared=True):
             config = self.config(project)
-            team = Collaboration(
-                self.db, config.context(project, request), self.policy, config.timeout
-            )
+            ctx = config.context(project, request)
+            if schedule_workspace is not None and ProjectWorkers.key(project, ctx.project) != schedule_workspace:
+                raise PermissionError("Scheduled workspace changed")
+            team = Collaboration(self.db, ctx, self.policy, config.timeout)
             kind = task.task_kind()
             if not task.resources and kind in ("browser", "desktop"):
                 matches = [
@@ -682,7 +688,9 @@ class Control:
                 ]
                 if len(matches) == 1:
                     task = task.model_copy(update={"resources": tuple(matches)})
-            task = team.intent(task)
+            task = team.intent(task, schedule_workspace=schedule_workspace)
+            if schedule_workspace is not None:
+                return team.status()
             if telegram_chat is not None:
                 if not self.db.workflow_runs.find_one(team.scope, {"_id": 1}):
                     condition: Document = {**team.scope, "status": {"$ne": "cancelled"}}
