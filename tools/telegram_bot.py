@@ -246,8 +246,8 @@ def _command_help(ctl: Control, chat: int) -> str:
         f"/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 {DEFAULT_TASK_DATA_CLASS}。",
         "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划；/schedule weekly 名称 2,5 HH:MM 时区 任务说明 创建每周计划。",
         "/schedule show|pause|resume|delete 名称 查看、暂停、恢复或删除。",
-        "/pitches 查看各系列本周选题。/pitches 1 查看系列 1 的三个候选，复制 /pick <本期标识> <编号> 选一篇开写。",
-        "/topics 查看当前项目的共享长文主题。项目成员可发 /topic 1 后直接描述主题，或用 /topic clear 1 清空。",
+        "/pitches 查看各系列本周选题。/pitches <计划名> 查看该系列的候选，复制 /pick <本期标识> <编号> 选一篇开写。",
+        "/topics 查看当前项目的共享长文主题。项目成员可发 /topic <计划名> 后直接描述主题，或用 /topic clear <计划名> 清空。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
         "/logs <任务ID> 查看日志，/result <任务ID> 获取结果。",
@@ -1333,7 +1333,7 @@ class Gateway:
             return
         chat, origin = msg.get("chat"), msg.get("from")
         user = sender.get("id")
-        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([123])", str(callback.get("data", "")))
+        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([1-9])", str(callback.get("data", "")))
         if (not match or type(user) is not int or not is_document(chat) or chat.get("type") != "private" or chat.get("id") != user
                 or not is_document(origin) or origin.get("id") != self.access.bot_id or not isinstance(callback.get("id"), str)):
             return
@@ -1386,8 +1386,9 @@ class Gateway:
                 reply: Document = {"method": "sendMessage", "chat_id": int(chat),
                                    "text": format_pick_receipt(current) if selection_receipt else format_board(current, notification=True)}
                 if current["state"] == "ready":
+                    document_choices = TypeAdapter(list[Document]).validate_python(current["choices"])
                     reply["reply_markup"] = {"inline_keyboard": [[{"text": f"选 {i}", "callback_data": f"pick/{reference}/{i}"}
-                                                                   for i in (1, 2, 3)]]}
+                                                                   for i in range(1, len(document_choices) + 1)]]}
                 outcome = self.deliver(f"{event}/{reference}/{chat}", reply)
                 retry = retry or outcome in ("RETRY", "SENDING")
         _ = self.db.editorial_ballots.update_one(guard, {"$set": {field: now + 15}} if retry else {"$unset": {field: ""}})

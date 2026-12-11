@@ -80,7 +80,9 @@ class EditorialRuntimeTests(CollaborationFixture):
         posts = ("one.md", "two.md", "three.md", "four.md", "five.md")
         writing_skills = ("polish", "openings") if long else ("polish",)
         member = EditorialTeam(
-            writer="claude",
+            writer="claude", language="Italian",
+            stage_instructions={"architect": "Use field journal artwork."},
+            post_character_limit=500 if per_post else None, source_index_name="References.md" if per_post else None,
             separate_longform_folder=separate_folder,
             fact_checker="codex",
             designer="claude-2" if long else None,
@@ -162,6 +164,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertEqual(material["series_episode"], episode)
             stage = string_field(material, "stage")
             stages.append(stage)
+            self.assertIn("Italian", string_field(material, "role_guide"))
+            if stage.startswith("artwork-"):
+                self.assertIn("field journal", string_field(material, "role_guide"))
+            if per_post:
+                self.assertIn("500", string_field(material, "role_guide"))
             if scoped_skills:
                 want = {"operator": set(writing_skills), "researcher": {"originality"}, "architect": set[str]()}[string_field(material, "role")]
                 self.assertEqual(set(document(material.get("project_skills", {}))), want)
@@ -304,7 +311,7 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertTrue(deliver_next(self.db, self.cfg, "p"))
                     self.assertEqual([c.args[:3] for c in upload.call_args_list], [
                         ("a", "day", "01-one.md"), ("b", "day", "02-two.md"), ("c", "day", "03-three.md"),
-                        ("d", "rejected", "审核失败-04-four.md"), ("e", "day", "05-five.md"), ("notes", "day", "热点与来源.md")])
+                        ("d", "rejected", "审核失败-04-four.md"), ("e", "day", "05-five.md"), ("notes", "day", "References.md")])
                 team.retry_post("04", "request-a")
                 team.retry_post("04", "request-a")
                 self.assertEqual(self.dispatch(team), "completed")
@@ -319,7 +326,7 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertTrue(deliver_next(self.db, self.cfg, "p"))
                     new_file.assert_not_called()
                     self.assertEqual([c.args[:3] for c in replace.call_args_list],
-                                     [("d", "day", "04-four.md"), ("notes", "day", "热点与来源.md")])
+                                     [("d", "day", "04-four.md"), ("notes", "day", "References.md")])
                 final = team.result()
                 self.assertIn("5/5 篇通过", readable("/result", final))
                 self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])], ["draft-1", "draft-1", "draft-1", "draft-3", "draft-1"])
@@ -380,9 +387,10 @@ class EditorialRuntimeTests(CollaborationFixture):
         _, reason = team.rejected_edition()
         self.assertIn(f"fact-check-{team.policy.max_rounds}", reason)
 
-    def test_only_long_form_products_can_request_one_to_six_reviews(self):
+    def test_whole_document_review_limits_are_independent_of_design(self):
         fields = {"writer": "claude", "fact_checker": "codex", "review_rounds": 6}
-        for invalid in (fields, {**fields, "designer": "artist", "review_each_post": True},
+        self.assertEqual(EditorialTeam.model_validate(fields).review_rounds, 6)
+        for invalid in ({**fields, "designer": "artist", "review_each_post": True},
                         {**fields, "designer": "artist", "review_rounds": 0},
                         {**fields, "designer": "artist", "review_rounds": 7}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):

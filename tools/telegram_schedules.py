@@ -8,11 +8,11 @@ from pydantic import ValidationError
 from core.control import Control, membership_access
 from core.documents import Document, document, is_document, string_field
 from core.project_schedules import (
-    TOPIC_PLANS,
     DailySchedule,
     ScheduleSummary,
     schedule,
     schedules,
+    series_selector,
     set_topic,
     topic_schedules,
 )
@@ -42,7 +42,7 @@ def _summary(row: Document, *, detail: bool = False) -> str:
     days = "、".join("周" + "一二三四五六日"[d - 1] for d in spec.weekdays) if spec.weekdays else "每天"
     heading = f"{row['name']} · {days} {spec.local_time} {spec.timezone} · 下次 {next_label}"
     if spec.weekly_selection:
-        heading += "\n到点为本系列生成三个候选，成员选定一个后写一篇。用 /pitches 查看。"
+        heading += f"\n到点生成 {spec.candidate_count or 3} 个候选，成员选定后执行。用 /pitches 查看。"
     if spec.topic:
         heading += "\n主题：" + spec.topic
     return heading + (
@@ -139,7 +139,7 @@ def topic_command(ctl: Control, project: str, pref_id: str, prefs: Document, cmd
         rows = topic_schedules(ctl, project)
         if not rows:
             return "当前项目尚未预设长文主题位。"
-        return "\n\n".join(_summary(row) for row in rows) + "\n\n用 /topic 1、/topic 2 或 /topic 3 设置对应主题。"
+        return "\n\n".join(_summary(row) for row in rows) + "\n\n用 /topic <计划名> 设置对应主题。"
     pref = {"_id": pref_id}
     store = ctl.db.bot_preferences
     if args == "cancel":
@@ -161,10 +161,13 @@ def topic_command(ctl: Control, project: str, pref_id: str, prefs: Document, cmd
         name, revision = string_field(edit, "name"), string_field(edit, "revision")
     else:
         slot = words[1] if clear else (words[0] if words else "")
-        if slot not in ("1", "2", "3"):
-            return "用 /topics 查看，用 /topic 1 后直接描述主题，或用 /topic clear 1 清空。"
-        name = TOPIC_PLANS[int(slot) - 1]
-    row = next((r for r in topic_schedules(ctl, project) if r["name"] == name), None)
+        name = slot
+    rows = topic_schedules(ctl, project)
+    row = next((r for r in rows if r["name"] == name), None)
+    if row is None and not guided:
+        row = next((r for r in rows if series_selector(string_field(r, "name")) == name), None)
+    if row:
+        name = string_field(row, "name")
     if row is None:
         if guided:
             _ = store.update_one({**pref, "topic_edit": edit}, {"$unset": {"topic_edit": ""}})

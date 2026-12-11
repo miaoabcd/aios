@@ -27,7 +27,14 @@ from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_
 
 Operation = Literal["pause", "resume", "delete"]
 PAGE_SIZE = 10
-TOPIC_PLANS = ("longform-1", "longform-2", "longform-3")
+# The upper bound keeps a ballot and its commands inside one Telegram message.
+MAX_CHOICES = 8
+
+
+def series_selector(name: str) -> str:
+    # Numeric commands already issued by older Telegram clients.
+    prefix, sep, suffix = name.rpartition("-")
+    return suffix if sep and prefix == "longform" and suffix.isascii() and suffix.isdecimal() else name
 
 
 class ScheduleConflict(ValueError):
@@ -50,6 +57,9 @@ class ScheduleSummary(PolicyModel):
     )
     # None is an ordinary schedule. An empty brief reserves an inactive topic slot.
     weekly_selection: bool = Field(default=False, exclude_if=_is_false)
+    candidate_count: int | None = Field(default=None, strict=True, ge=2, le=MAX_CHOICES, exclude_if=_is_none)
+    candidate_language: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"\S", exclude_if=_is_none)
+    issue_label: str | None = Field(default=None, min_length=1, max_length=40, pattern=r"^[\w -]+$", exclude_if=_is_none)
     topic: str | None = Field(default=None, max_length=4096, exclude_if=_is_none)
 
     @field_validator("weekdays")
@@ -91,6 +101,8 @@ class DailySchedule(ScheduleSummary):
     def check_objective_length(self):
         if self.weekly_selection and (self.topic is None or not self.product or not self.weekdays or len(self.weekdays) != 1):
             raise ValueError("Weekly editorial selection needs a topic slot, a product and one weekday")
+        if not self.weekly_selection and any((self.candidate_count, self.candidate_language, self.issue_label)):
+            raise ValueError("Candidate and issue settings require weekly selection")
         if self.topic:
             _ = self.scheduled_task()
         return self
@@ -213,7 +225,7 @@ def _shared_scope(ctl: Control, scope: Document) -> Document:
 
 def _topic_query(ctl: Control, project: str) -> Document:
     scope = _scope(ctl, project)
-    return {"project_id": project, "workspace": scope["workspace"], "name": {"$in": TOPIC_PLANS},
+    return {"project_id": project, "workspace": scope["workspace"],
             "spec.topic": {"$type": "string"}}
 
 
@@ -222,7 +234,7 @@ def _topic_view(row: Document) -> Document:
     return {
         "name": row["name"], "enabled": row["enabled"], "next_at": row.get("next_at"), "paused_reason": row.get("paused_reason"),
         "revision": _revision(row),
-        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic", "weekly_selection") if k in spec},
+        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic", "weekly_selection", "candidate_count", "candidate_language", "issue_label") if k in spec},
     }
 
 
@@ -238,8 +250,7 @@ def _next_slot(spec: DailySchedule, row: Document | None) -> int:
 
 
 def set_topic(ctl: Control, project: str, name: str, brief: str, *, revision: str) -> Document:
-    if name not in TOPIC_PLANS:
-        raise ScheduleConflict("请选择项目中的长文主题位。")
+    name = safe_name(name)
     rows = ctl.db.project_schedules
     with membership_access(ctl.actor.principal, project, shared=True):
         query = {**_topic_query(ctl, project), "name": name}
@@ -324,7 +335,9 @@ def schedule(
                 if old is None:
                     raise ValueError("Schedule unavailable")
                 return _view(old)
-            with action_window():
+            topic_guard = (locked(private_state_dir() / ("topic-series-" + string_field(scope, "workspace") + ".lock"), shared=True)
+                           if isinstance(change, DailySchedule) and change.topic is not None else nullcontext())
+            with action_window(), topic_guard:
                 if shared and old and old.get("pending_at") is not None:
                     raise ScheduleConflict("本次任务正在登记，请稍后重新打开计划。")
                 if revision is not None and (old is None or _revision(old) != revision):
@@ -344,8 +357,11 @@ def schedule(
                     return {"name": name, "deleted": True}
                 if isinstance(change, DailySchedule):
                     spec = change
-                    if old and document(old["spec"]).get("weekly_selection") and "weekly_selection" not in change.model_fields_set:
-                        spec = DailySchedule.model_validate({**change.model_dump(), "weekly_selection": True})
+                    if old and document(old["spec"]).get("weekly_selection") and (change.weekly_selection or "weekly_selection" not in change.model_fields_set):
+                        previous_spec = document(old["spec"])
+                        carry = {k: previous_spec[k] for k in ("weekly_selection", "candidate_count", "candidate_language", "issue_label")
+                                 if k in previous_spec and k not in change.model_fields_set}
+                        spec = DailySchedule.model_validate({**change.model_dump(), **carry})
                     if shared and old and owner != ctl.actor.principal:
                         previous = DailySchedule.model_validate(old["spec"])
                         if spec.task.account_reads != previous.task.account_reads:
@@ -358,14 +374,14 @@ def schedule(
                                 or not any(spec.product in product.names for product in catalog.products)):
                             raise ScheduleConflict("请选择项目已登记的成品，并使用文件交付。")
                         product = next((p for p in catalog.products if spec.product in p.names), None)
-                        if spec.weekly_selection and not (product and product.editorial and product.editorial.designer):
-                            raise ScheduleConflict("每周选题需要独立审核的长文成品。")
                         if product and product.editorial:
                             if spec.task.mode not in (None, "editorial"):
                                 raise ScheduleConflict("此成品需要 editorial 独立审核工作流。")
                             spec = spec.model_copy(update={"task": product.workflow(spec.task)})
-                    if spec.topic is not None and name not in TOPIC_PLANS:
-                        raise ScheduleConflict("项目长文主题计划使用 longform-1、longform-2 或 longform-3。")
+                    if spec.topic is not None:
+                        allowed = ProjectProducts.load(ctl.db, string_field(scope, "workspace")).topic_series
+                        if allowed is not None and name not in allowed:
+                            raise ScheduleConflict("该名称不在本项目已配置的主题位中。")
                     enabled = spec.topic != "" and (
                         old is None or old["enabled"] is True or old.get("paused_reason") == "awaiting_topic"
                     )

@@ -166,7 +166,7 @@ def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBin
     previous = {string_field(f, "slot"): f for f in TypeAdapter(list[Document]).validate_python(delivery.get("files", []))}
     with httpx.Client(timeout=60) as client, tempfile.TemporaryDirectory(dir=team.ws.root) as staging:
         drive = Drive(client, grant.access(client))
-        day = project.day_folder(drive, binding.folder, string_field(delivery, "day")) if "day" in delivery else binding.folder
+        day = project.delivery_folder(drive, binding.folder, delivery)
         slots = [string_field(p, "slot") for p in reviews] + ["sources"]
         ids: Document = document(delivery.get("post_ids", {}))
         if not ids:
@@ -189,7 +189,8 @@ def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBin
             else:
                 drive.upload(ident, folder, name, path, sha)
             files.append(item)
-        notes = ["# 热点与来源"]
+        index_name = str(delivery.get("source_index_name", "热点与来源.md"))
+        notes = ["# " + Path(index_name).stem]
         rejected_folder = ""
         for post in reviews:
             slot, title = string_field(post, "slot"), string_field(post, "title")
@@ -212,7 +213,7 @@ def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBin
                 body = ("# 审核失败 · " + title + "\n\n退稿原因：" + reason + "\n\n---\n\n").encode() + body
             put(slot, day if passed else rejected_folder, name, body)
             notes[-1] += "\n\n[" + ("打开短帖" if passed else "查看退稿及原因") + "](" + string_field(files[-1], "url") + ")"
-        put("sources", day, "热点与来源.md", ("\n\n".join(notes) + "\n").encode())
+        put("sources", day, index_name, ("\n\n".join(notes) + "\n").encode())
         return files
 
 
@@ -266,11 +267,7 @@ def transfer(
     )
     with httpx.Client(timeout=60) as client:
         drive = Drive(client, grant.access(client))
-        folder = binding.folder
-        if "day" in delivery:
-            folder = project.day_folder(drive, folder, string_field(delivery, "day"))
-            if delivery.get("separate_longform_folder") is True:
-                folder = project.longform_folder(drive, folder)
+        folder = project.delivery_folder(drive, binding.folder, delivery)
         # Commit the provider IDs before the first external write. Store names as values to support dots in filenames.
         if "ids" in delivery:
             entries = TypeAdapter(list[Document]).validate_python(delivery["ids"])

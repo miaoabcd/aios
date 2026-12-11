@@ -138,8 +138,11 @@ class DriveProject:
             return None
         binding = FolderBinding(connection=string_field(row, "connection"), folder=string_field(row, "folder"))
         delivery: Document = {"binding": binding.model_dump(), "state": "pending", "next": 0}
+        intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1, "delivery_subfolder": 1, "source_index_name": 1}) or {}
+        for field in ("delivery_subfolder", "source_index_name"):
+            if field in intake:
+                delivery[field] = intake[field]
         if "date_timezone" in row:
-            intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1}) or {}
             if "schedule_day" in intake:
                 day = date.fromisoformat(string_field(intake, "schedule_day"))
             else:
@@ -159,8 +162,22 @@ class DriveProject:
     def rejected_folder(self, drive: "Drive", parent: str) -> str:
         return self._ensure_folder(drive, "rejected:" + digest([self.key, parent]), "退稿", parent, verify_name=True)
 
+    def product_folder(self, drive: "Drive", parent: str, name: str) -> str:
+        # Keep the provider ID of a folder allocated by a previous release.
+        legacy = "longform:" + digest([self.key, parent])
+        key = legacy if self.db.drive_folders.find_one({"_id": legacy, "name": name}, {"_id": 1}) else "product:" + digest([self.key, parent, name])
+        return self._ensure_folder(drive, key, name, parent, verify_name=True)
+
+    def delivery_folder(self, drive: "Drive", root: str, delivery: Document) -> str:
+        parent = self.day_folder(drive, root, string_field(delivery, "day")) if "day" in delivery else root
+        if "delivery_subfolder" in delivery:
+            return self.product_folder(drive, parent, string_field(delivery, "delivery_subfolder"))
+        if delivery.get("separate_longform_folder") is True and "day" in delivery:
+            return self.longform_folder(drive, parent)
+        return parent
+
     def longform_folder(self, drive: "Drive", day_folder: str) -> str:
-        return self._ensure_folder(drive, "longform:" + digest([self.key, day_folder]), "长文", day_folder, verify_name=True)
+        return self.product_folder(drive, day_folder, "长文")
 
     def lock(self):
         return locked(private_state_dir() / ("drive-" + self.key + ".lock"))

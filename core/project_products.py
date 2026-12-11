@@ -34,15 +34,20 @@ class EditorialTeam(PolicyModel):
     review_each_post: bool = False
     designer: Name | None = None
     review_rounds: ArticleReviewRounds | None = Field(default=None, exclude_if=_absent)
+    # Read previously stored contracts; new products select delivery_subfolder at product level.
     separate_longform_folder: bool = Field(default=False, exclude_if=not_)
+    language: Label | None = Field(default=None, exclude_if=_absent)
+    stage_instructions: dict[Literal["operator", "researcher", "architect"], Annotated[str, Field(min_length=1, max_length=1600)]] | None = Field(default=None, exclude_if=_absent)
+    post_character_limit: int | None = Field(default=None, strict=True, ge=1, le=120000, exclude_if=_absent)
+    source_index_name: Annotated[str, Field(pattern=r"^[\w-][\w .-]{0,99}\.md$")] | None = Field(default=None, exclude_if=_absent)
     stage_skills: dict[Literal["operator", "researcher", "architect"], tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
 
     @model_validator(mode="after")
     def independent(self):
-        if self.review_rounds is not None and (not self.designer or self.review_each_post):
+        if self.review_rounds is not None and self.review_each_post:
             raise ValueError("Article review rounds require a long-form editorial product")
-        if self.separate_longform_folder and (not self.designer or self.review_each_post):
-            raise ValueError("A separate long-form folder requires a long-form editorial product")
+        if (self.post_character_limit or self.source_index_name) and not self.review_each_post:
+            raise ValueError("Post limits and the batch index require per-item review")
         members = [self.writer, self.fact_checker, *([self.designer] if self.designer else [])]
         if len(set(members)) != len(members):
             raise ValueError("Editorial stages require distinct workers")
@@ -56,6 +61,7 @@ def source_note(name: str) -> bool:
 
 
 class ProjectProduct(PolicyModel):
+    delivery_subfolder: Label | None = Field(default=None, exclude_if=_absent)
     editorial: EditorialTeam | None = Field(default=None, exclude_if=_absent)
     stage_skills: dict[Role, tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
     names: tuple[Label, ...] = Field(min_length=1, max_length=12)
@@ -66,6 +72,8 @@ class ProjectProduct(PolicyModel):
 
     @model_validator(mode="after")
     def editorial_browser(self):
+        if self.delivery_subfolder and (self.delivery_subfolder.strip() != self.delivery_subfolder or self.delivery_subfolder == "退稿"):
+            raise ValueError("Choose a distinct product folder without surrounding spaces")
         if self.editorial and self.stage_skills is not None:
             raise ValueError("Use editorial.stage_skills for an editorial product")
         if self.editorial and not self.browser:
@@ -114,10 +122,14 @@ _WRITE = re.compile(r"^(?:(?:请|麻烦|帮我|给我|先|再)\s*)*(?:(?:根据|
 
 
 class ProjectProducts(PolicyModel):
+    # Optional project-owned list of permitted shared topic schedule names.
+    topic_series: tuple[Name, ...] | None = Field(default=None, exclude_if=_absent)
     products: tuple[ProjectProduct, ...] = Field(default=(), max_length=16)
 
     @model_validator(mode="after")
     def distinct_names(self):
+        if self.topic_series is not None and len(self.topic_series) != len(set(self.topic_series)):
+            raise ValueError("Topic series names must be unique")
         names = [name.strip().casefold() for product in self.products for name in product.names]
         if len(names) != len(set(names)) or any(len(p.files) != len(set(p.files)) for p in self.products):
             raise ValueError("Project products require distinct names and filenames")
@@ -125,7 +137,7 @@ class ProjectProducts(PolicyModel):
 
     @classmethod
     def load(cls, db: Database[Document], workspace: str) -> "ProjectProducts":
-        row = db.project_briefs.find_one({"_id": workspace}, {"products": 1, "_id": 0})
+        row = db.project_briefs.find_one({"_id": workspace}, {"products": 1, "topic_series": 1, "_id": 0})
         return cls.model_validate(row or {})
 
     def match(self, task: TeamRequest) -> ProjectProduct | None:

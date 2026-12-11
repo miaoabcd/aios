@@ -16,7 +16,7 @@ _USAGE = "用法：/manage worker <Worker> <调整要求> 或 /manage schedule <
 
 
 class Change(PolicyModel):
-    field: Literal["time", "timezone", "weekdays", "workflow", "assignment", "task", "model", "effort", "enabled"]
+    field: Literal["time", "timezone", "weekdays", "workflow", "assignment", "task", "model", "effort", "enabled", "candidate_count", "candidate_language", "issue_label"]
     value: str = Field(min_length=1, max_length=8192)
     role: Role | None = None
 
@@ -60,8 +60,12 @@ def edit_project(ctl: Control, project: str, args: str, request: str, *, workspa
         snapshot = {"time": spec.local_time, "timezone": spec.timezone, "weekdays": spec.weekdays,
                     "workflow": spec.task.mode, "assignments": spec.task.assignments,
                     "workers": {n: sorted(a.roles) for n, a in ctl.policy.agents.items() if a.enabled and roster.includes(n)}}
+        if spec.weekly_selection:
+            snapshot.update(candidate_count=spec.candidate_count or 3, candidate_language=spec.candidate_language, issue_label=spec.issue_label)
         allowed = ("time HH:MM, timezone IANA, weekdays comma-separated ISO 1..7 or daily, workflow, "
                    + "assignment (role and worker name, auto removes that assignment), task (verbatim new objective)")
+        if spec.weekly_selection:
+            allowed += ", candidate_count (2..8), candidate_language, issue_label (inherit clears optional text)"
     decision = team.manager.decide(ctx.run_id, grade, {
         "instruction": instruction, "target": target, "current": snapshot, "allowed_fields": allowed,
         "operation": "Translate only explicit changes requested to this one target. For ambiguous, unsupported, or read-only requests "
@@ -105,6 +109,10 @@ def edit_project(ctl: Control, project: str, args: str, request: str, *, workspa
             value = edit.value.strip()
             if edit.field == "time":
                 raw["local_time"] = value
+            elif edit.field == "candidate_count" and spec.weekly_selection:
+                raw["candidate_count"] = int(value)
+            elif edit.field in ("candidate_language", "issue_label") and spec.weekly_selection:
+                raw[edit.field] = None if value == "inherit" else value
             elif edit.field == "timezone":
                 raw["timezone"] = value
             elif edit.field == "weekdays":

@@ -4,7 +4,7 @@ import { usePoll } from "../lib/hooks";
 import { Button, Card, Empty, Loaded, useApp, useFeedback } from "../ui";
 
 type Task = { objective: string; data_class: string; deliverable_kind?: string; [key: string]: unknown };
-type Spec = { weekly_selection?: boolean; product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
+type Spec = { candidate_count?: number; candidate_language?: string | null; issue_label?: string | null; weekly_selection?: boolean; product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
 const days = [1, 2, 3, 4, 5, 6, 7];
 const dayLabel = (n: number) => "周" + "一二三四五六日"[n - 1];
 function executionDays(value: Spec["weekdays"]): number[] {
@@ -190,13 +190,37 @@ export function Schedules() {
               })}
             </div>
           </fieldset>
+          <label>
+            <input type="checkbox" checked={typeof spec.topic === "string"}
+              onChange={e => setSpec({ ...spec, topic: e.target.checked ? "" : null, weekly_selection: false,
+                candidate_count: undefined, candidate_language: undefined, issue_label: undefined })} /> 共享主题计划
+          </label>
           {typeof spec.topic === "string" && (
             <label className="field">
-              长文主题（留空停用）
+              共享主题（留空停用）
               <textarea value={spec.topic} maxLength={4096}
                 onChange={e => setSpec({ ...spec, topic: e.target.value })} />
             </label>
           )}
+          {typeof spec.topic === "string" && <label>
+            <input type="checkbox" checked={!!spec.weekly_selection}
+              onChange={e => setSpec({ ...spec, weekly_selection: e.target.checked, candidate_count: undefined,
+                candidate_language: undefined, issue_label: undefined })} /> 每周先由成员选题（选择一个执行日和一个项目成品）
+          </label>}
+          {spec.weekly_selection && <div className="grid gap-3 sm:grid-cols-3">
+            <label className="field">每期候选数
+              <input type="number" required min={2} max={8} value={spec.candidate_count ?? 3}
+                onChange={e => setSpec({ ...spec, candidate_count: Number(e.target.value) })} />
+            </label>
+            <label className="field">候选语言（默认跟随主题）
+              <input maxLength={64} value={spec.candidate_language ?? ""}
+                onChange={e => setSpec({ ...spec, candidate_language: e.target.value || null })} />
+            </label>
+            <label className="field">文章期号前缀（可选）
+              <input maxLength={40} value={spec.issue_label ?? ""}
+                onChange={e => setSpec({ ...spec, issue_label: e.target.value || null })} />
+            </label>
+          </div>}
           <label className="field">
             任务说明
             <textarea
@@ -272,7 +296,7 @@ export function Schedules() {
                   {frequency(row.spec?.weekdays)} {row.spec?.local_time} · {row.spec?.timezone} ·{" "}
                   {row.spec?.task?.data_class}
                 </p>
-                {row.spec?.weekly_selection && <p>每个系列每周各出三个候选，成员选一题才写一篇。在 Telegram 用 /pitches 查看。</p>}
+                {row.spec?.weekly_selection && <p>每期 {row.spec.candidate_count ?? 3} 个候选，成员选定后执行。在 Telegram 用 /pitches 查看。</p>}
                 {row.spec?.topic && <p className="whitespace-pre-wrap break-words">主题：{row.spec.topic}</p>}
                 <p>
                   {row.next_at

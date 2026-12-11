@@ -74,7 +74,7 @@ def readable(cmd: str, value: object) -> str:
         drive = document(value["google_drive"]) if is_document(value.get("google_drive")) else {}
         files = {str(f.get("slot")): f for f in cast(list[Document], drive.get("files", []))}
         passed = sum(p["verdict"] == "pass" for p in posts)
-        lines = [f"英文短帖 · {passed}/{len(posts)} 篇通过"]
+        lines = [f"逐篇审核 · {passed}/{len(posts)} 篇通过"]
         for p in posts:
             slot = str(p["slot"])
             decision = "通过" if p["verdict"] == "pass" else "退稿"
@@ -85,7 +85,7 @@ def readable(cmd: str, value: object) -> str:
                 reason = " ".join(str(p["reason"]).split())
                 lines.extend([reason if len(reason) <= 120 else reason[:119] + "…", f"/retry_post {value['run_id']} {slot}"])
         if drive.get("state") == "uploaded" and "sources" in files:
-            lines.append("热点与来源 " + str(files["sources"]["url"]))
+            lines.append(str(files["sources"].get("name", "来源索引")) + " " + str(files["sources"]["url"]))
         elif drive:
             lines.append("Drive 交付：" + str(drive.get("error") or drive.get("state")))
         return "\n".join(lines)

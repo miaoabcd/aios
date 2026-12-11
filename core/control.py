@@ -617,9 +617,16 @@ class Control:
                         agent = self.policy.agents.get(name)
                         if not agent or not agent.enabled or not roster.includes(name) or not required.issubset(agent.roles):
                             raise ValueError("Editorial worker lacks a required project role: " + name)
-            with action_window():
-                _ = self.db.project_briefs.update_one({"_id": key}, {"$set": edit.model_dump(mode="json")}, upsert=True)
-            return edit
+            with action_window(), locked(private_state_dir() / ("topic-series-" + key + ".lock")):
+                fields = edit.model_dump(mode="json")
+                if "topic_series" in edit.model_fields_set:
+                    fields["topic_series"] = list(edit.topic_series) if edit.topic_series is not None else None
+                    if edit.topic_series is not None and self.db.project_schedules.find_one(
+                        {"workspace": key, "spec.topic": {"$type": "string"}, "name": {"$nin": list(edit.topic_series)}}, {"_id": 1}
+                    ):
+                        raise ValueError("Remove existing topic schedules before excluding their names")
+                _ = self.db.project_briefs.update_one({"_id": key}, {"$set": fields}, upsert=True)
+            return ProjectProducts.load(self.db, key)
 
     def workers(self, project: str, edit: ProjectWorkers | None = None) -> Document:
         self.admin()

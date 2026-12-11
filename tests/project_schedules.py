@@ -68,7 +68,7 @@ class ScheduleTests(ManagementFixture):
         ctl = self.control()
         member, _, _ = self.member()
         product = ProjectProduct(names=("短帖", "short post"), files=("post.md", "sources.md"),
-                                 instructions="Write an English draft with supporting sources.", stage_skills={})
+                                 instructions="Write an English draft with supporting sources.", delivery_subfolder="Library", stage_skills={})
         catalog = ProjectProducts(products=(product,))
         _ = ctl.products("p", catalog)
         key = ProjectWorkers.key("p", ctl.context("p").project)
@@ -87,6 +87,7 @@ class ScheduleTests(ManagementFixture):
         team = member.team("p", "catalog-commission")
         saved = team.intent(task)
         self.assertEqual(saved.deliverable_kind, "files")
+        self.assertEqual((self.db.team_requests.find_one(team.scope) or {})["delivery_subfolder"], "Library")
         self.assertIn("sources.md", saved.objective)
         with self.assertRaisesRegex(ValueError, "已登记"):
             _ = member.team("p", "off-catalog").intent(TeamRequest(objective="Save the chat as a report", deliverable_kind="report"))
@@ -267,6 +268,46 @@ class ScheduleTests(ManagementFixture):
             with self.assertRaisesRegex(ValueError, "主题位"):
                 _ = set_topic(other, "p", name, "Another workspace", revision=revision)
 
+    def test_project_controls_shared_series_names_and_selection_without_a_designer(self):
+        admin = self.control()
+        product = ProjectProduct(names=("brief",), instructions="Compile a bibliography", files=("bibliography.md",),
+                                 delivery_subfolder="Research")
+        catalog = ProjectProducts(topic_series=("library",), products=(product,))
+        _ = admin.products("p", catalog)
+        key = ProjectWorkers.key("p", admin.context("p").project)
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        plan = DailySchedule(weekdays=(2,), local_time="09:00", timezone="UTC", weekly_selection=True,
+                             candidate_count=4, candidate_language="French", product="brief", topic="Reading",
+                             task=TeamRequest(objective="Compile a bibliography", deliverable_kind="files"))
+        with self.assertRaisesRegex(ValueError, "主题位"):
+            _ = schedule(admin, "p", "other", plan)
+        row = schedule(admin, "p", "library", plan)
+        self.assertEqual(document(row["spec"])["candidate_count"], 4)
+        self.assertEqual(admin.products("p", ProjectProducts(products=(product,))).topic_series, ("library",))
+        with self.assertRaisesRegex(ValueError, "existing topic"):
+            _ = admin.products("p", ProjectProducts(topic_series=(), products=(product,)))
+        self.assertIsNone(admin.products("p", ProjectProducts(topic_series=None, products=(product,))).topic_series)
+        _ = schedule(admin, "p", "another-series", plan)
+        self.assertEqual(len(topic_schedules(admin, "p")), 2)
+        access = Access(tokens={"x" * 64: admin.actor})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        _ = self.db.project_schedules.update_one({"workspace": key, "name": "library"}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(self.db, admin.cfg, admin.policy, access))
+        choices = WeeklyPitches(choices=[Pitch(series="library", title=f"Lecture {i}", subject="Books", angle="Bibliography")
+                                         for i in range(1, 5)])
+        with patch("core.model_manager.ModelManager.decide", return_value=choices):
+            self.assertTrue(work_next(self.db, admin.cfg, admin.policy, access))
+        board = self.db.editorial_ballots.find_one({"workspace": key, "series": "library"}) or {}
+        self.assertIn("Lecture 4", choose(admin, "p", "/pitches", "library"))
+        _ = choose(admin, "p", "/pick", string_field(board, "reference") + " 4")
+        self.assertTrue(work_next(self.db, admin.cfg, admin.policy, access))
+        intake = self.db.team_requests.find_one({"project_id": "p", "project_product": "brief", "series_episode.selected.series": "library"}) or {}
+        self.assertEqual(intake["delivery_subfolder"], "Research")
+        self.assertIn("Lecture 4", string_field(document(intake["input"]), "objective"))
+        self.addCleanup(self.db.team_requests.delete_one, {"_id": intake["_id"]})
+
+
     def test_weekly_topic_slots_through_telegram_and_scheduled_intake(self):
         ctl, access, _ = self.member()
         access = access.model_copy(update={"bot_id": 35641})
@@ -295,11 +336,11 @@ class ScheduleTests(ManagementFixture):
                 self.assertIsNone(row["next_at"])
             with self.assertRaisesRegex(ValueError, "其他计划所有者"):
                 _ = schedule(self.control(), "p", "longform-1", blank)
-            with self.assertRaisesRegex(ValueError, "longform-3"):
-                _ = schedule(ctl, "p", "longform-4", blank)
+            fourth = schedule(ctl, "p", "research-digest", blank)
+            self.assertFalse(fourth["enabled"])
             gateway.message(message(91, 1, "/use p"))
             gateway.message(message(91, 2, "/topics"))
-            self.assertEqual(replies[-1].count("待设置主题"), 3)
+            self.assertEqual(replies[-1].count("待设置主题"), 4)
             gateway.message(message(91, 3, "/topic 1"))
             gateway.message(message(91, 4, "Compare city night trains across Europe"))
             self.assertIn("已保存主题", replies[-1])
@@ -388,7 +429,7 @@ class ScheduleTests(ManagementFixture):
         self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
         self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
         spec = DailySchedule(weekdays=(3,), local_time="12:00", timezone="Australia/Sydney", weekly_selection=True, product="article",
-                             topic="Philosophy", task=TeamRequest(objective="Write the series", deliverable_kind="files"))
+                             topic="Philosophy", candidate_count=4, candidate_language="French", issue_label="Numéro", task=TeamRequest(objective="Write the series", deliverable_kind="files"))
         for i in (1, 2, 3):
             _ = schedule(owner, "p", "longform-" + str(i), spec.model_copy(update={"topic": spec.topic if i == 1 else "Series " + str(i)}))
         _ = self.db.project_schedules.update_many({"workspace": key}, {"$set": {"next_at": 1}})
@@ -414,8 +455,10 @@ class ScheduleTests(ManagementFixture):
             series = string_field(briefs[0], "series")
             self.assertEqual("Prior argument" in str(briefs), series == "longform-1")
             self.assertNotIn("Unreleased argument", str(briefs))
+            self.assertIn("exactly 4", string_field(prompt, "operation"))
+            self.assertIn("French", string_field(prompt, "operation"))
             return WeeklyPitches(choices=[Pitch(series=series, title=f"Idea {i} ({series})", subject=f"Person {i}",
-                                                angle=f"Question {i}") for i in (1, 2, 3)])
+                                                angle=f"Question {i}") for i in (1, 2, 3, 4)])
 
         with patch("core.model_manager.ModelManager.decide", side_effect=pitches):
             for _ in range(3):
@@ -428,15 +471,16 @@ class ScheduleTests(ManagementFixture):
         board = ballot(1)
         self.assertEqual(board["state"], "ready")
         ref = string_field(board, "reference")
+        self.assertIn("候选中的编号", choose(member, "p", "/pick", ref + " 5"))
         overview = choose(member, "p", "/pitches", "")
         refs = {string_field(ballot(n), "reference") for n in (1, 2, 3)}
         self.assertEqual(len(refs), 3)
         for n in (1, 2, 3):
-            self.assertIn(f"/pitches {n}", overview)
+            self.assertIn(f"/pitches longform-{n}", overview)
             detail = choose(member, "p", "/pitches", str(n))
-            self.assertEqual(detail.count("/pick "), 3)
+            self.assertEqual(detail.count("/pick "), 4)
             self.assertIn("/pick " + string_field(ballot(n), "reference") + " 3", detail)
-        self.assertIn("/pitches retry 2", choose(member, "p", "/pitches", "retry"))
+        self.assertIn("/pitches retry longform-2", choose(member, "p", "/pitches", "retry"))
         gateway = Gateway(self.db, owner.cfg, owner.policy, access, Bot("fixture", "http://127.0.0.1"))
         received: list[tuple[int, str]] = []
         def send_board(method: str, payload: Document) -> Document:
@@ -446,8 +490,8 @@ class ScheduleTests(ManagementFixture):
             buttons = cast(list[list[Document]], document(payload["reply_markup"])["inline_keyboard"])[0]
             data = [string_field(button, "callback_data") for button in buttons]
             reference = data[0].split("/")[1]
-            self.assertEqual(data, [f"pick/{reference}/{n}" for n in (1, 2, 3)])
-            self.assertEqual(body.count("/pick " + reference), 3)
+            self.assertEqual(data, [f"pick/{reference}/{n}" for n in (1, 2, 3, 4)])
+            self.assertEqual(body.count("/pick " + reference), 4)
             if chat == 92 and reference == ref:
                 raise BotRateLimited(10)
             received.append((chat, reference))
@@ -464,11 +508,11 @@ class ScheduleTests(ManagementFixture):
         self.assertIn("失效", choose(member, "p", "/pick", "old 1"))
         with patch.object(gateway.bot, "call", return_value=True) as acknowledge:
             gateway.message({"callback_query": {"id": "chosen", "from": {"id": 91, "is_bot": False},
-                "message": {"chat": {"type": "private", "id": 91}, "from": {"id": 82214}}, "data": "pick/" + ref + "/1"}})
+                "message": {"chat": {"type": "private", "id": 91}, "from": {"id": 82214}}, "data": "pick/" + ref + "/4"}})
             acknowledge.assert_called_once()
-            self.assertEqual(ballot(1)["choice"], 1)
-        self.assertIn("Idea 1", choose(member, "p", "/pick", ref + " 1"))
-        self.assertIn("Idea 1", choose(owner, "p", "/pick", ref + " 2"))
+            self.assertEqual(ballot(1)["choice"], 4)
+        self.assertIn("Idea 4", choose(member, "p", "/pick", ref + " 1"))
+        self.assertIn("Idea 4", choose(owner, "p", "/pick", ref + " 2"))
         self.assertTrue(work_next(self.db, owner.cfg, owner.policy, access))
         self.assertFalse(work_next(self.db, owner.cfg, owner.policy, access))
         sent = ballot(1)
@@ -494,8 +538,8 @@ class ScheduleTests(ManagementFixture):
         def send_receipt(method: str, payload: Document) -> Document:
             self.assertEqual(method, "sendMessage")
             self.assertNotIn("reply_markup", payload)
-            self.assertIn("长文选题已确认", string_field(payload, "text"))
-            self.assertIn("第 1 题：《Idea 1 (longform-1)》", string_field(payload, "text"))
+            self.assertIn("选题已确认", string_field(payload, "text"))
+            self.assertIn("第 4 题：《Idea 4 (longform-1)》", string_field(payload, "text"))
             chat = int(str(payload["chat_id"]))
             if chat == 92:
                 raise BotRateLimited(10)
@@ -513,7 +557,7 @@ class ScheduleTests(ManagementFixture):
             gateway.send_weekly_pitches(selection_receipt=True)
             delivery.assert_called_once()
             self.assertEqual(cast(Document, delivery.call_args.args[1])["chat_id"], 92)
-        self.assertIn("Idea 1", choose(owner, "p", "/pick", ref + " 3"))
+        self.assertIn("Idea 4", choose(owner, "p", "/pick", ref + " 3"))
         self.assertNotIn("selection_notify_at", ballot(1))
         self.assertEqual(self.db.bot_deliveries.count_documents({"_id": {"$in": [
             gateway.delivery_id(f"pick-receipt/{ref}/{chat}") for chat in (90, 91, 92, 93, 94)]}, "status": "SENT"}), 3)
@@ -521,9 +565,10 @@ class ScheduleTests(ManagementFixture):
         self.assertEqual(intake["article_review_rounds"], 6)
         episode = document(intake["series_episode"])
         self.assertEqual(episode["number"], 2)
+        self.assertEqual(episode["issue_label"], "Numéro")
         self.assertEqual(episode["previous"], [entry])
-        self.assertEqual(document(episode["selected"])["title"], "Idea 1 (longform-1)")
-        self.assertIn("Idea 1", string_field(document(intake["input"]), "objective"))
+        self.assertEqual(document(episode["selected"])["title"], "Idea 4 (longform-1)")
+        self.assertIn("Idea 4", string_field(document(intake["input"]), "objective"))
         # A selection in one series leaves the other two free to commission their own issue.
         self.assertEqual([ballot(n)["state"] for n in (1, 2, 3)], ["submitted", "ready", "ready"])
         for n in (2, 3):

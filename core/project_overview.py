@@ -47,7 +47,7 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     schedules: list[Document] = []
     fields = {field: 1 for field in (
         "name", "shared_caption", "principal_id", "enabled", "paused_reason", "spec.local_time",
-        "spec.timezone", "spec.weekdays", "spec.weekly_selection", "spec.product", "spec.task.data_class", "spec.task.assignments", "spec.task.deliverable_kind", "spec.task.mode",
+        "spec.timezone", "spec.weekdays", "spec.weekly_selection", "spec.candidate_count", "spec.candidate_language", "spec.product", "spec.task.data_class", "spec.task.assignments", "spec.task.deliverable_kind", "spec.task.mode",
     )}
     if model_grade is None:
         fields.update({"spec.topic": 1, "spec.task.objective": 1})
@@ -59,7 +59,7 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
                           "product": spec.get("product"), "deliverable_kind": task.get("deliverable_kind", "none"),
                           "workflow": task.get("mode") or "auto", "assignments": task.get("assignments", {}), "data_class": task.get("data_class")}
         if spec.get("weekly_selection"):
-            item["weekly_selection"] = True
+            item.update(weekly_selection=True, candidate_count=spec.get("candidate_count", 3), candidate_language=spec.get("candidate_language"))
         if caption := row.get("shared_caption"):
             item["description"] = caption
         elif model_grade is None and row["principal_id"] == ctx.principal_id and "topic" not in spec:
@@ -72,8 +72,10 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     return {
         "project": ctx.project_id, "purpose": brief.get("purpose"), "workers": workers,
         "products": [p.names[0] for p in catalog.products],
-        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=None if include_skill_catalog else {"stage_skills"})
+        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=({"stage_skills", "stage_instructions"} if not include_skill_catalog else {"stage_instructions"} if model_grade else None))
                             for p in catalog.products if p.editorial},
+        "product_folders": {p.names[0]: p.delivery_subfolder for p in catalog.products if p.delivery_subfolder},
+        "topic_series": catalog.topic_series,
         "product_files": {p.names[0]: list(p.files) for p in catalog.products},
         "worker_pool": "继承部署池" if roster.workers is None else "项目指定",
         "planning_models": masters, "data_classes": sorted(settings.data_classes) if settings.data_classes is not None else None,
@@ -100,6 +102,8 @@ def overview_text(view: Document) -> str:
     products = document(view.get("product_files", {}))
     lines.append(("项目交付品及临时任务文件名：" + "、".join(f"{p}（{'、'.join(cast(list[str], names))}）" for p, names in products.items()))
                  if products else "项目交付品由任务或计划单独指定。")
+    for product, folder in document(view.get("product_folders", {})).items():
+        lines.append(f"• {product}的交付子目录：{folder}")
     for product, team in document(view.get("editorial_teams", {})).items():
         staff = document(team)
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"
@@ -115,7 +119,7 @@ def overview_text(view: Document) -> str:
         duties = {"operator": "撰稿", "researcher": "独立事实审核", "architect": "封面与数据图"} if plan.get("workflow") == "editorial" else roles
         duty = "、".join(f"{w} 负责{duties.get(r, r)}" for r, w in document(plan["assignments"]).items()) or "按任务分配 Worker"
         lines.append(f"• {plan['name']} · {when} {plan['time']} {plan['timezone']} · {state}。工作流 {plan.get('workflow', 'auto')}。{duty}。"
-                     + ("本系列每周提出三个候选，成员选定其中一个后写一篇。" if plan.get("weekly_selection") else "")
+                     + (f"每期提出 {plan['candidate_count']} 个候选，成员选定后执行。" if plan.get("weekly_selection") else "")
                      + (f"项目成品：{plan['product']}。" if plan.get("product") else "")
                      + {"files": "交付最终文件。", "report": "交付独立文字报告。"}.get(str(plan["deliverable_kind"]), "")
                      + str(plan.get("description", "")) + (f" 主题：{plan['topic']}" if plan.get("topic") else ""))

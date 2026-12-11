@@ -335,7 +335,7 @@ class DriveWorkflowTests(CollaborationFixture):
                     return httpx.Response(409)
                 self.assertEqual(body["mimeType"], FOLDER)
                 folders[ident] = body
-                if len(folders) <= 2 or body["name"] == "长文":
+                if len(folders) <= 2 or body["name"] in ("长文", "Reports"):
                     raise httpx.ReadTimeout("folder created, response lost")
                 return httpx.Response(201, json={"id": ident})
             self.assertEqual(req.method, "GET")
@@ -437,6 +437,12 @@ class DriveWorkflowTests(CollaborationFixture):
             articles = second.longform_folder(drive, ident)
             self.assertEqual(articles, second.longform_folder(drive, ident))
             self.assertEqual((folders[articles]["parents"], folders[articles]["name"]), ([ident], "长文"))
+            with self.assertRaises(httpx.ReadTimeout):
+                _ = second.product_folder(drive, ident, "Reports")
+            reports = second.product_folder(drive, ident, "Reports")
+            self.assertNotEqual(articles, reports)
+            self.assertEqual(reports, second.product_folder(drive, ident, "Reports"))
+            self.assertEqual(folders[reports]["parents"], [ident])
             rejected = second.rejected_folder(drive, articles)
             self.assertEqual(folders[rejected]["parents"], [articles])
             another_day = second.day_folder(drive, other.folder, "1970-01-01")
