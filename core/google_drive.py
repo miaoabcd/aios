@@ -139,13 +139,15 @@ class DriveProject:
         binding = FolderBinding(connection=string_field(row, "connection"), folder=string_field(row, "folder"))
         delivery: Document = {"binding": binding.model_dump(), "state": "pending", "next": 0}
         if "date_timezone" in row:
-            intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1}) or {}
+            intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1}) or {}
             if "schedule_day" in intake:
                 day = date.fromisoformat(string_field(intake, "schedule_day"))
             else:
                 stamp = float(str(intake.get("received_at", time.time())))
                 day = datetime.fromtimestamp(stamp, ZoneInfo(string_field(row, "date_timezone"))).date()
             delivery["day"] = day.isoformat()
+            if intake.get("separate_longform_folder") is True:
+                delivery["separate_longform_folder"] = True
         return delivery
 
     def day_folder(self, drive: "Drive", parent: str, day: str) -> str:
@@ -156,6 +158,9 @@ class DriveProject:
 
     def rejected_folder(self, drive: "Drive", parent: str) -> str:
         return self._ensure_folder(drive, "rejected:" + digest([self.key, parent]), "退稿", parent, verify_name=True)
+
+    def longform_folder(self, drive: "Drive", day_folder: str) -> str:
+        return self._ensure_folder(drive, "longform:" + digest([self.key, day_folder]), "长文", day_folder, verify_name=True)
 
     def lock(self):
         return locked(private_state_dir() / ("drive-" + self.key + ".lock"))
@@ -232,7 +237,7 @@ class DriveProject:
             drive.create_folder(folder, string_field(saved, "name"), parent or "root")
         remote_name = drive.folder_name(folder, parent)
         if verify_name and remote_name != name:
-            raise DriveError("Restore the date folder's original name before delivering")
+            raise DriveError(f"Restore the folder name to {name!r} before delivering")
         if not saved["created"]:
             _ = folders.update_one(
                 {"_id": key, "folder": folder}, {"$set": {"created": True}}

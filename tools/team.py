@@ -237,7 +237,7 @@ def execute(
     if command in ("submit", "mcp", "hermes"):
         req = team.intent(
             TeamRequest.model_validate_json(args.task_file.read_bytes()),
-            existing_only=args.publish_reference is not None,
+            existing_only=args.publish_reference is not None, article_review_limits=config.article_review_limits,
         )
         if command != "mcp" and args.publish_reference is None:
             if req.objective.strip() == "/status":

@@ -86,6 +86,11 @@ def stop_jobs(db: Database[Document]) -> None:
 
 
 def _invalidate(db: Database[Document]) -> None:
+    _ = db.editorial_ballots.update_many({"state": {"$in": ["queued", "ready", "selected", "failed", "selection_failed"]}},
+                                         {"$set": {"state": "withdrawn"}, "$unset": {"notify_at": "", "selection_notify_at": ""}})
+    _ = db.editorial_ballots.update_many({"state": "submitted", "$or": [
+        {"notify_at": {"$exists": True}}, {"selection_notify_at": {"$exists": True}}]},
+        {"$unset": {"notify_at": "", "selection_notify_at": ""}})
     pending = ["received", "waiting_worker", "waiting_master", "waiting_budget", "waiting_policy"]
     # After admission the run owns cancellation; its original intake record is history.
     for request in db.team_requests.aggregate([

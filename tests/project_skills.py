@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from api.main import application
 from core.control import Access, Control, Identity
 from core.documents import Document, load_document
+from core.project_products import ProjectProduct
 from core.project_skills import (
     MAX_PACKAGE,
     Package,
@@ -21,6 +22,7 @@ from core.project_skills import (
     SkillError,
     active_skills,
 )
+from core.project_workers import ProjectWorkers
 from core.team_policy import TeamRequest
 from tests.control_runtime import ManagementFixture, platform
 from tests.team_runtime import CollaborationFixture
@@ -309,6 +311,14 @@ class WorkerSkillTests(CollaborationFixture):
         _ = team.submit(request, {})
         self.assertEqual(self.dispatch(team), "completed")
         self.assertEqual(team.proof("researcher-1")["text"], "Table-837")
+        product = ProjectProduct(names=("source pack",), instructions="Research only.", files=("sources.md",), stage_skills={})
+        _ = self.db.project_briefs.insert_one({"_id": ProjectWorkers.key("p", ctx.project),
+                                               "products": [product.model_dump(mode="json")]})
+        source_team = Collaboration(self.db, cfg.context("p", "research-only"), policy)
+        source_request = source_team.intent(request.model_copy(update={"objective": "prepare a source pack", "deliverable_kind": "files"}))
+        _ = source_team.submit(source_request, {})
+        self.assertEqual(self.dispatch(source_team), "completed")
+        self.assertEqual(source_team.proof("researcher-1")["text"], "unassigned")
         second_workspace = self.root / "other-workspace"
         _ = shutil.copytree(ctx.project, second_workspace)
         separate = Collaboration(

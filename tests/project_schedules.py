@@ -3,6 +3,7 @@
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from typing import cast
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -14,12 +15,19 @@ from core.agent_registry import Registry, WorkerBlocked
 from core.control import Access, Control, Identity, membership_access
 from core.controller_config import BrowserBinding, BrowserProbe
 from core.documents import Document, document, load_document, string_field
+from core.editorial_choices import (
+    Pitch,
+    WeeklyPitches,
+    choose,
+    series_key,
+    work_next,
+)
 from core.emergency import epoch, mark_stopped
 from core.project_budget import ProjectLimits
 from core.project_management import Change, Changes, edit_project
 from core.project_models import ProjectModels
 from core.project_overview import project_overview
-from core.project_products import ProjectProduct, ProjectProducts
+from core.project_products import EditorialTeam, ProjectProduct, ProjectProducts
 from core.project_schedules import (
     DailySchedule,
     fire_due,
@@ -39,7 +47,7 @@ from tests.team_runtime import CollaborationFixture
 from tools.dispatch import dispatch_indexes, plan_next
 from tools.local_tasks import Arguments, execute
 from tools.operations import quarantine_restored_work
-from tools.telegram_bot import Bot, Gateway
+from tools.telegram_bot import Bot, BotRateLimited, Gateway
 from tools.telegram_schedules import schedule_command
 
 
@@ -60,7 +68,7 @@ class ScheduleTests(ManagementFixture):
         ctl = self.control()
         member, _, _ = self.member()
         product = ProjectProduct(names=("短帖", "short post"), files=("post.md", "sources.md"),
-                                 instructions="Write an English draft with supporting sources.")
+                                 instructions="Write an English draft with supporting sources.", stage_skills={})
         catalog = ProjectProducts(products=(product,))
         _ = ctl.products("p", catalog)
         key = ProjectWorkers.key("p", ctl.context("p").project)
@@ -89,6 +97,7 @@ class ScheduleTests(ManagementFixture):
         self.assertEqual(bound.intent(scheduled, schedule_workspace=key, schedule_product="短帖"), scheduled)
         self.assertEqual((self.db.team_requests.find_one(bound.scope) or {})["product_files"], list(product.files))
         _ = ctl.products("p", ProjectProducts())
+        self.assertEqual((self.db.team_requests.find_one(team.scope) or {})["editorial_stage_skills"], {})
         self.assertEqual(team.intent(task), saved)
         self.assertEqual(team.intent(saved), saved)
         self.assertEqual((self.db.team_requests.find_one(team.scope) or {})["product_files"], list(product.files))
@@ -362,6 +371,184 @@ class ScheduleTests(ManagementFixture):
             self.db.project_schedules.delete_many, {"principal_id": actor.principal}
         )
         return Control(self.db, ctl.cfg, ctl.policy, actor), access, token
+
+    def test_each_weekly_series_waits_for_its_own_choice_and_continues_its_delivered_issues(self):
+        member, _, _ = self.member()
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        other_member = Identity(principal="second-member", projects=frozenset({"p"}))
+        owner.cfg.article_review_limits[key] = 6
+        outsider = Identity(principal="unassigned-member")
+        access = Access(tokens={"x" * 64: owner.actor}, telegram={"90": owner.actor, "91": member.actor, "92": other_member,
+                        "93": outsider, "94": Identity(principal="robot", service=True, projects=frozenset({"p"}))}, bot_id=82214)
+        product = ProjectProduct(names=("article",), instructions="Write a reviewed article", files=("article.md", "sources.md"),
+                                 browser="browser:alpha", editorial=EditorialTeam(writer="writer", fact_checker="checker", designer="artist", review_rounds=6))
+        _ = self.db.project_briefs.insert_one({"_id": key, "products": [product.model_dump(mode="json")]})
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        spec = DailySchedule(weekdays=(3,), local_time="12:00", timezone="Australia/Sydney", weekly_selection=True, product="article",
+                             topic="Philosophy", task=TeamRequest(objective="Write the series", deliverable_kind="files"))
+        for i in (1, 2, 3):
+            _ = schedule(owner, "p", "longform-" + str(i), spec.model_copy(update={"topic": spec.topic if i == 1 else "Series " + str(i)}))
+        _ = self.db.project_schedules.update_many({"workspace": key}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(self.db, owner.cfg, owner.policy, access))
+        self.assertEqual(self.db.editorial_ballots.count_documents({"workspace": key}), 3)
+        self.assertFalse(fire_due(self.db, owner.cfg, owner.policy, access))
+        self.assertIsNone(self.db.team_requests.find_one({"binding.project": str(owner.context("p").project)}))
+        plan = self.db.project_schedules.find_one({"name": "longform-1", "workspace": key}) or {}
+        entry: Document = {"number": 1, "pitch_title": "First idea", "pitch_key": "first idea", "title": "First article",
+                           "subject": "Attention", "angle": "Prior argument", "ending": "Consider authorship next."}
+        _ = self.db.workflow_runs.insert_one({"_id": key, "series_episode": {"key": series_key(plan), "number": 1},
+            "queue": {"state": "done", "outcome": "completed"}, "drive_delivery": {"state": "uploaded"}, "report": {"series_entry": entry}})
+        self.addCleanup(self.db.workflow_runs.delete_one, {"_id": key})
+        for outcome, delivery in (("changes_required", "uploaded"), ("completed", "retry")):
+            extra = key + outcome
+            _ = self.db.workflow_runs.insert_one({"_id": extra, "series_episode": {"key": series_key(plan), "number": 9},
+                "queue": {"state": "done", "outcome": outcome}, "drive_delivery": {"state": delivery},
+                "report": {"series_entry": {**entry, "number": 9, "angle": "Unreleased argument"}}})
+            self.addCleanup(self.db.workflow_runs.delete_one, {"_id": extra})
+        def pitches(_run: str, _grade: str, prompt: Document, _schema: object) -> WeeklyPitches:
+            briefs = cast(list[Document], prompt["series"])
+            self.assertEqual(len(briefs), 1)
+            series = string_field(briefs[0], "series")
+            self.assertEqual("Prior argument" in str(briefs), series == "longform-1")
+            self.assertNotIn("Unreleased argument", str(briefs))
+            return WeeklyPitches(choices=[Pitch(series=series, title=f"Idea {i} ({series})", subject=f"Person {i}",
+                                                angle=f"Question {i}") for i in (1, 2, 3)])
+
+        with patch("core.model_manager.ModelManager.decide", side_effect=pitches):
+            for _ in range(3):
+                self.assertTrue(work_next(self.db, owner.cfg, owner.policy, access))
+            self.assertFalse(work_next(self.db, owner.cfg, owner.policy, access))
+
+        def ballot(n: int) -> Document:
+            return self.db.editorial_ballots.find_one({"workspace": key, "series": f"longform-{n}"}) or {}
+
+        board = ballot(1)
+        self.assertEqual(board["state"], "ready")
+        ref = string_field(board, "reference")
+        overview = choose(member, "p", "/pitches", "")
+        refs = {string_field(ballot(n), "reference") for n in (1, 2, 3)}
+        self.assertEqual(len(refs), 3)
+        for n in (1, 2, 3):
+            self.assertIn(f"/pitches {n}", overview)
+            detail = choose(member, "p", "/pitches", str(n))
+            self.assertEqual(detail.count("/pick "), 3)
+            self.assertIn("/pick " + string_field(ballot(n), "reference") + " 3", detail)
+        self.assertIn("/pitches retry 2", choose(member, "p", "/pitches", "retry"))
+        gateway = Gateway(self.db, owner.cfg, owner.policy, access, Bot("fixture", "http://127.0.0.1"))
+        received: list[tuple[int, str]] = []
+        def send_board(method: str, payload: Document) -> Document:
+            self.assertEqual(method, "sendMessage")
+            chat = int(str(payload["chat_id"]))
+            body = string_field(payload, "text")
+            buttons = cast(list[list[Document]], document(payload["reply_markup"])["inline_keyboard"])[0]
+            data = [string_field(button, "callback_data") for button in buttons]
+            reference = data[0].split("/")[1]
+            self.assertEqual(data, [f"pick/{reference}/{n}" for n in (1, 2, 3)])
+            self.assertEqual(body.count("/pick " + reference), 3)
+            if chat == 92 and reference == ref:
+                raise BotRateLimited(10)
+            received.append((chat, reference))
+            return {"message_id": 5}
+        with patch.object(gateway.bot, "call", side_effect=send_board):
+            for _ in range(4):
+                gateway.send_weekly_pitches()
+        expected = {(chat, reference) for chat in (90, 91, 92) for reference in refs}
+        self.assertCountEqual(received, expected - {(92, ref)})
+        with self.assertRaises(PermissionError):
+            _ = choose(gateway.control(93), "p", "/pick", ref + " 2")
+        with patch("core.editorial_choices.time.time", return_value=float(str(board["expires"])) + 1):
+            self.assertIn("失效", choose(member, "p", "/pick", ref + " 2"))
+        self.assertIn("失效", choose(member, "p", "/pick", "old 1"))
+        with patch.object(gateway.bot, "call", return_value=True) as acknowledge:
+            gateway.message({"callback_query": {"id": "chosen", "from": {"id": 91, "is_bot": False},
+                "message": {"chat": {"type": "private", "id": 91}, "from": {"id": 82214}}, "data": "pick/" + ref + "/1"}})
+            acknowledge.assert_called_once()
+            self.assertEqual(ballot(1)["choice"], 1)
+        self.assertIn("Idea 1", choose(member, "p", "/pick", ref + " 1"))
+        self.assertIn("Idea 1", choose(owner, "p", "/pick", ref + " 2"))
+        self.assertTrue(work_next(self.db, owner.cfg, owner.policy, access))
+        self.assertFalse(work_next(self.db, owner.cfg, owner.policy, access))
+        sent = ballot(1)
+        self.assertEqual(sent["state"], "submitted")
+        intake = self.db.team_requests.find_one({"_id": sent["run_id"]}) or {}
+        self.addCleanup(self.db.team_requests.delete_one, {"_id": sent["run_id"]})
+        # A rate-limited member still gets all three ideas and the accepted decision after intake.
+        delayed = gateway.delivery_id(f"pitches/{ref}/92")
+        _ = self.db.bot_deliveries.update_one({"_id": delayed}, {"$set": {"retry_at": 0}})
+        _ = self.db.editorial_ballots.update_one({"_id": sent["_id"]}, {"$set": {"notify_at": 0}})
+        with patch.object(gateway.bot, "call", return_value={"message_id": 6}) as late:
+            gateway.send_weekly_pitches()
+            gateway.send_weekly_pitches()
+            late.assert_called_once()
+            payload = cast(Document, late.call_args.args[1])
+            self.assertEqual(payload["chat_id"], 92)
+            self.assertNotIn("reply_markup", payload)
+            for i in (1, 2, 3):
+                self.assertIn(f"Idea {i}", string_field(payload, "text"))
+            self.assertIn("（已选）", string_field(payload, "text"))
+        # The choice is also a standalone receipt for every eligible chat, including the picker.
+        receipts: list[int] = []
+        def send_receipt(method: str, payload: Document) -> Document:
+            self.assertEqual(method, "sendMessage")
+            self.assertNotIn("reply_markup", payload)
+            self.assertIn("长文选题已确认", string_field(payload, "text"))
+            self.assertIn("第 1 题：《Idea 1 (longform-1)》", string_field(payload, "text"))
+            chat = int(str(payload["chat_id"]))
+            if chat == 92:
+                raise BotRateLimited(10)
+            receipts.append(chat)
+            return {"message_id": 7}
+        with patch.object(gateway.bot, "call", side_effect=send_receipt):
+            gateway.refresh()
+        self.assertCountEqual(receipts, [90, 91])
+        receipt_id = gateway.delivery_id(f"pick-receipt/{ref}/92")
+        _ = self.db.bot_deliveries.update_one({"_id": receipt_id}, {"$set": {"retry_at": 0}})
+        _ = self.db.editorial_ballots.update_one({"_id": sent["_id"]}, {"$set": {"selection_notify_at": 0}})
+        with patch("tools.telegram_bot.time.time", return_value=float(str(board["expires"])) + 1), patch.object(
+            gateway.bot, "call", return_value={"message_id": 8}
+        ) as delivery:
+            gateway.send_weekly_pitches(selection_receipt=True)
+            delivery.assert_called_once()
+            self.assertEqual(cast(Document, delivery.call_args.args[1])["chat_id"], 92)
+        self.assertIn("Idea 1", choose(owner, "p", "/pick", ref + " 3"))
+        self.assertNotIn("selection_notify_at", ballot(1))
+        self.assertEqual(self.db.bot_deliveries.count_documents({"_id": {"$in": [
+            gateway.delivery_id(f"pick-receipt/{ref}/{chat}") for chat in (90, 91, 92, 93, 94)]}, "status": "SENT"}), 3)
+        self.assertEqual(intake["principal_id"], owner.actor.principal)
+        self.assertEqual(intake["article_review_rounds"], 6)
+        episode = document(intake["series_episode"])
+        self.assertEqual(episode["number"], 2)
+        self.assertEqual(episode["previous"], [entry])
+        self.assertEqual(document(episode["selected"])["title"], "Idea 1 (longform-1)")
+        self.assertIn("Idea 1", string_field(document(intake["input"]), "objective"))
+        # A selection in one series leaves the other two free to commission their own issue.
+        self.assertEqual([ballot(n)["state"] for n in (1, 2, 3)], ["submitted", "ready", "ready"])
+        for n in (2, 3):
+            reference = string_field(ballot(n), "reference")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = [pool.submit(choose, actor, "p", "/pick", f"{reference} {choice}")
+                           for actor, choice in ((member, 1), (owner, n))]
+                chosen = [future.result() for future in replies]
+            self.assertEqual(chosen[0], chosen[1])
+            self.assertIn(f"Idea {ballot(n)['choice']}", chosen[0])
+            self.assertTrue(work_next(self.db, owner.cfg, owner.policy, access))
+            saved = ballot(n)
+            self.assertEqual(saved["state"], "submitted")
+            self.assertEqual(document(saved["episode"])["number"], 1)
+            self.addCleanup(self.db.team_requests.delete_one, {"_id": saved["run_id"]})
+        self.assertEqual(len({string_field(ballot(n), "run_id") for n in (1, 2, 3)}), 3)
+        _ = self.db.project_schedules.update_many({"workspace": key}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(self.db, owner.cfg, owner.policy, access))
+        self.assertEqual(self.db.editorial_ballots.count_documents({"workspace": key}), 3)
+        self.assertFalse(work_next(self.db, owner.cfg, owner.policy, access))
+        old_key = series_key(plan)
+        _ = set_topic(member, "p", "longform-1", "Refine the angle", revision=string_field(schedule(owner, "p", "longform-1"), "revision"))
+        self.assertEqual(series_key(self.db.project_schedules.find_one({"_id": plan["_id"]}) or {}), old_key)
+        _ = set_topic(member, "p", "longform-1", "", revision=string_field(schedule(owner, "p", "longform-1"), "revision"))
+        self.assertNotEqual(series_key(self.db.project_schedules.find_one({"_id": plan["_id"]}) or {}), old_key)
 
     def test_retired_zone_pauses_only_its_plan_and_can_be_repaired(self):
         ctl, access, _ = self.member()

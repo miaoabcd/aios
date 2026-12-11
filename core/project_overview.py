@@ -14,7 +14,8 @@ from core.team_policy import DataClass, Management
 from workflows.plans import RequestContext
 
 
-def project_overview(db: Database[Document], ctx: RequestContext, policy: Management, *, model_grade: DataClass | None = None) -> Document:
+def project_overview(db: Database[Document], ctx: RequestContext, policy: Management, *, model_grade: DataClass | None = None,
+                     include_skill_catalog: bool = True) -> Document:
     key = ProjectWorkers.key(ctx.project_id, ctx.project)
     brief = db.project_briefs.find_one({"_id": key}, {"purpose": 1, "products": 1}) or {}
     catalog = ProjectProducts.model_validate({"products": brief.get("products", [])})
@@ -46,7 +47,7 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     schedules: list[Document] = []
     fields = {field: 1 for field in (
         "name", "shared_caption", "principal_id", "enabled", "paused_reason", "spec.local_time",
-        "spec.timezone", "spec.weekdays", "spec.product", "spec.task.data_class", "spec.task.assignments", "spec.task.deliverable_kind", "spec.task.mode",
+        "spec.timezone", "spec.weekdays", "spec.weekly_selection", "spec.product", "spec.task.data_class", "spec.task.assignments", "spec.task.deliverable_kind", "spec.task.mode",
     )}
     if model_grade is None:
         fields.update({"spec.topic": 1, "spec.task.objective": 1})
@@ -57,6 +58,8 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
                           "weekdays": spec.get("weekdays"), "enabled": row["enabled"], "pause": row.get("paused_reason"),
                           "product": spec.get("product"), "deliverable_kind": task.get("deliverable_kind", "none"),
                           "workflow": task.get("mode") or "auto", "assignments": task.get("assignments", {}), "data_class": task.get("data_class")}
+        if spec.get("weekly_selection"):
+            item["weekly_selection"] = True
         if caption := row.get("shared_caption"):
             item["description"] = caption
         elif model_grade is None and row["principal_id"] == ctx.principal_id and "topic" not in spec:
@@ -69,12 +72,14 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     return {
         "project": ctx.project_id, "purpose": brief.get("purpose"), "workers": workers,
         "products": [p.names[0] for p in catalog.products],
-        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True) for p in catalog.products if p.editorial},
+        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=None if include_skill_catalog else {"stage_skills"})
+                            for p in catalog.products if p.editorial},
         "product_files": {p.names[0]: list(p.files) for p in catalog.products},
         "worker_pool": "继承部署池" if roster.workers is None else "项目指定",
         "planning_models": masters, "data_classes": sorted(settings.data_classes) if settings.data_classes is not None else None,
         "schedules": schedules[:100], "more_schedules": len(schedules) > 100,
-        "skills": [string_field(r, "name") for r in ProjectSkills(ctx.project_id, ctx.project, ctx.artifact_root).installed()] if ctx.artifact_root else [],
+        "skills": [string_field(r, "name") for r in ProjectSkills(ctx.project_id, ctx.project, ctx.artifact_root).installed()]
+                  if include_skill_catalog and ctx.artifact_root else [],
         "drive": {"connected": drive is not None, "date_timezone": (drive or {}).get("date_timezone")},
         "limits": limits.get("limits", {}),
     }
@@ -98,6 +103,7 @@ def overview_text(view: Document) -> str:
     for product, team in document(view.get("editorial_teams", {})).items():
         staff = document(team)
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"
+                     + (f"最多审核 {staff['review_rounds']} 轮（含初审）。" if staff.get("review_rounds") else "")
                      + (f"通过后由 {staff['designer']} 设计封面，按核准数据绘制必要的图表。" if staff.get("designer") else "")
                      + ("逐篇放行，只返修未通过的稿件；Drive 和 Telegram 仅交付最终结果。" if staff.get("review_each_post") else "")
                      + ("达到返修上限的退稿标明原因并归档。" if staff.get("archive_rejected") else ""))
@@ -109,6 +115,7 @@ def overview_text(view: Document) -> str:
         duties = {"operator": "撰稿", "researcher": "独立事实审核", "architect": "封面与数据图"} if plan.get("workflow") == "editorial" else roles
         duty = "、".join(f"{w} 负责{duties.get(r, r)}" for r, w in document(plan["assignments"]).items()) or "按任务分配 Worker"
         lines.append(f"• {plan['name']} · {when} {plan['time']} {plan['timezone']} · {state}。工作流 {plan.get('workflow', 'auto')}。{duty}。"
+                     + ("本系列每周提出三个候选，成员选定其中一个后写一篇。" if plan.get("weekly_selection") else "")
                      + (f"项目成品：{plan['product']}。" if plan.get("product") else "")
                      + {"files": "交付最终文件。", "report": "交付独立文字报告。"}.get(str(plan["deliverable_kind"]), "")
                      + str(plan.get("description", "")) + (f" 主题：{plan['topic']}" if plan.get("topic") else ""))

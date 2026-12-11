@@ -608,6 +608,8 @@ class Control:
             roster = ProjectWorkers.load(self.db, project, cfg.context(project, "products").project)
             for product in edit.products:
                 if staff := product.editorial:
+                    if staff.review_rounds and staff.review_rounds > cfg.article_review_limits.get(key, self.policy.max_rounds):
+                        raise ValueError("长文审核轮数超过此工作区的部署上限。")
                     duties = [(staff.writer, {"operator"}), (staff.fact_checker, {"operator", "researcher"})]
                     if staff.designer:
                         duties.append((staff.designer, {"architect"}))
@@ -749,7 +751,8 @@ class Control:
                 ]
                 if len(matches) == 1:
                     task = task.model_copy(update={"resources": tuple(matches)})
-            task = team.intent(task, schedule_workspace=schedule_workspace, schedule_day=schedule_day, schedule_product=schedule_product)
+            task = team.intent(task, schedule_workspace=schedule_workspace, schedule_day=schedule_day, schedule_product=schedule_product,
+                               article_review_limits=config.article_review_limits)
             if schedule_workspace is not None:
                 return team.status()
             if telegram_chat is not None:

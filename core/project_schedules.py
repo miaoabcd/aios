@@ -38,6 +38,10 @@ def _is_none(value: object) -> bool:
     return value is None
 
 
+def _is_false(value: object) -> bool:
+    return value is False
+
+
 class ScheduleSummary(PolicyModel):
     local_time: Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
     timezone: Annotated[str, Field(min_length=1, max_length=128)]
@@ -45,6 +49,7 @@ class ScheduleSummary(PolicyModel):
         default=None, min_length=1, max_length=7, exclude_if=_is_none
     )
     # None is an ordinary schedule. An empty brief reserves an inactive topic slot.
+    weekly_selection: bool = Field(default=False, exclude_if=_is_false)
     topic: str | None = Field(default=None, max_length=4096, exclude_if=_is_none)
 
     @field_validator("weekdays")
@@ -84,6 +89,8 @@ class DailySchedule(ScheduleSummary):
 
     @model_validator(mode="after")
     def check_objective_length(self):
+        if self.weekly_selection and (self.topic is None or not self.product or not self.weekdays or len(self.weekdays) != 1):
+            raise ValueError("Weekly editorial selection needs a topic slot, a product and one weekday")
         if self.topic:
             _ = self.scheduled_task()
         return self
@@ -113,6 +120,14 @@ class DailySchedule(ScheduleSummary):
 
 
 def indexes(db: Database[Document]) -> None:
+    _ = db.editorial_ballots.create_index([("state", 1), ("next", 1)])
+    _ = db.editorial_ballots.create_index([("workspace", 1), ("day", -1)])
+    _ = db.editorial_ballots.create_index("reference", sparse=True, unique=True)
+    _ = db.editorial_ballots.create_index("run_id", sparse=True)
+    _ = db.editorial_ballots.create_index("notify_at", sparse=True)
+    _ = db.editorial_ballots.create_index("selection_notify_at", sparse=True)
+    _ = db.editorial_ballots.create_index([("series_key", 1), ("day", -1)], sparse=True)
+    _ = db.workflow_runs.create_index([("series_episode.key", 1), ("series_episode.number", -1)], sparse=True)
     _ = db.project_schedules.create_index([("enabled", 1), ("next_at", 1), ("_id", 1)])
     _ = db.project_schedules.create_index(
         [("principal_id", 1), ("project_id", 1), ("workspace", 1), ("name", 1)],
@@ -207,7 +222,7 @@ def _topic_view(row: Document) -> Document:
     return {
         "name": row["name"], "enabled": row["enabled"], "next_at": row.get("next_at"), "paused_reason": row.get("paused_reason"),
         "revision": _revision(row),
-        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic") if k in spec},
+        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic", "weekly_selection") if k in spec},
     }
 
 
@@ -245,6 +260,8 @@ def set_topic(ctl: Control, project: str, name: str, brief: str, *, revision: st
             if spec.topic:
                 ProjectModels.load(ctl.db, string_field(query, "workspace")).check_data(spec.task.data_class)
             fields: Document = {"spec.topic": spec.topic}
+            if not spec.topic and current["topic"]:
+                fields["series_generation"] = uuid4().hex
             if spec.topic and row.get("paused_reason") == "awaiting_topic":
                 fields.update(enabled=True, next_at=_next_slot(spec, row), paused_reason=None)
             elif not spec.topic and row["enabled"]:
@@ -327,6 +344,8 @@ def schedule(
                     return {"name": name, "deleted": True}
                 if isinstance(change, DailySchedule):
                     spec = change
+                    if old and document(old["spec"]).get("weekly_selection") and "weekly_selection" not in change.model_fields_set:
+                        spec = DailySchedule.model_validate({**change.model_dump(), "weekly_selection": True})
                     if shared and old and owner != ctl.actor.principal:
                         previous = DailySchedule.model_validate(old["spec"])
                         if spec.task.account_reads != previous.task.account_reads:
@@ -339,6 +358,8 @@ def schedule(
                                 or not any(spec.product in product.names for product in catalog.products)):
                             raise ScheduleConflict("请选择项目已登记的成品，并使用文件交付。")
                         product = next((p for p in catalog.products if spec.product in p.names), None)
+                        if spec.weekly_selection and not (product and product.editorial and product.editorial.designer):
+                            raise ScheduleConflict("每周选题需要独立审核的长文成品。")
                         if product and product.editorial:
                             if spec.task.mode not in (None, "editorial"):
                                 raise ScheduleConflict("此成品需要 editorial 独立审核工作流。")
@@ -380,6 +401,8 @@ def schedule(
                         else "paused"
                     ),
                 }
+                if old and document(old["spec"]).get("topic") and not spec.topic:
+                    fields["series_generation"] = uuid4().hex
                 if old and "shared_caption" in old and document(document(old["spec"])["task"]).get("objective") != spec.task.objective:
                     fields["shared_caption"] = "项目共享计划（任务说明已更新）"
                 try:
@@ -520,20 +543,33 @@ def _fire(
         request = "daily-" + string_field(current, "instance") + "-" + day
         last: Document = {"day": day, "scheduled_at": slot}
         try:
-            result = ctl.submit(
-                project, request, spec.scheduled_task(), schedule_workspace=workspace, schedule_day=day, schedule_product=spec.product
-            )
-            last.update(status="submitted", run_id=result["run_id"])
-            chat = current.get("final_chat")
-            recipient = access.telegram.get(str(chat))
-            if (type(chat) is int and recipient and recipient.admin and access.bot_id and current.get("shared_caption")
-                    and spec.task.data_class == "public" and not spec.task.account_reads and db.team_requests.find_one(
-                        {"_id": result["run_id"], "review_each_post": True, "principal_id": principal}, {"_id": 1})):
-                _ = db.bot_jobs.update_one({"_id": request}, {"$setOnInsert": {
-                    "kind": "team", "bot_id": access.bot_id, "chat": chat, "project": project, "principal": recipient.principal,
-                    "workspace_key": workspace, "final_only": True, "schedule_key": key, "schedule_instance": current["instance"],
-                    "schedule_owner": principal, "watched_request": request, "run_id": result["run_id"],
-                }}, upsert=True)
+            if spec.weekly_selection:
+                week = spec.day(slot).isocalendar()
+                # Finish any project-wide ballot opened by an earlier release on its original terms.
+                legacy = digest([workspace, week.year, week.week])
+                if not db.editorial_ballots.find_one({"_id": legacy}, {"_id": 1}):
+                    series = string_field(current, "name")
+                    ballot = digest([workspace, series, week.year, week.week])
+                    _ = db.editorial_ballots.update_one({"_id": ballot}, {"$setOnInsert": {
+                        "workspace": workspace, "project": project, "series": series, "schedule_instance": current["instance"],
+                        "day": day, "state": "queued", "next": 0, "expires": spec.occurrence(slot, future=True),
+                    }}, upsert=True)
+                last.update(status="weekly_selection")
+            else:
+                result = ctl.submit(
+                    project, request, spec.scheduled_task(), schedule_workspace=workspace, schedule_day=day, schedule_product=spec.product
+                )
+                last.update(status="submitted", run_id=result["run_id"])
+                chat = current.get("final_chat")
+                recipient = access.telegram.get(str(chat))
+                if (type(chat) is int and recipient and recipient.admin and access.bot_id and current.get("shared_caption")
+                        and spec.task.data_class == "public" and not spec.task.account_reads and db.team_requests.find_one(
+                            {"_id": result["run_id"], "review_each_post": True, "principal_id": principal}, {"_id": 1})):
+                    _ = db.bot_jobs.update_one({"_id": request}, {"$setOnInsert": {
+                        "kind": "team", "bot_id": access.bot_id, "chat": chat, "project": project, "principal": recipient.principal,
+                        "workspace_key": workspace, "final_only": True, "schedule_key": key, "schedule_instance": current["instance"],
+                        "schedule_owner": principal, "watched_request": request, "run_id": result["run_id"],
+                    }}, upsert=True)
         except ProjectDataDenied:
             last.update(status="policy_denied")
         except ProjectLimitReached as exc:

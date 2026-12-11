@@ -21,6 +21,7 @@ from core.attachments import file_sha256
 from core.control import Access, finish_withdrawal, private_file
 from core.controller_config import Config
 from core.documents import Document, load_document, string_field
+from core.editorial_choices import work_next as weekly_editorial_work
 from core.emergency import private_state_dir, stopped
 from core.locks import ResourceBusy, locked
 from core.project_schedules import fire_due_batches
@@ -157,6 +158,7 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
             if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
                 if planning:
                     found = plan_next(db, cfg, policy, access)
+                    found = weekly_editorial_work(db, cfg, policy, access) or found
                 else:
                     for principal, project in scopes(db, delivery=delivery):
                         project_cfg = authorized_config(db, cfg, policy, actors.get(principal, []), project)

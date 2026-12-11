@@ -27,7 +27,7 @@ from core.google_drive import (
     drive_id,
 )
 from core.locks import ResourceBusy, locked
-from core.project_products import scheduled_filename
+from core.project_products import scheduled_filename, source_note
 from core.team_policy import Management, TeamRequest, digest
 from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
@@ -220,7 +220,15 @@ def archive_rejection(
     team: Collaboration, project: DriveProject, binding: FolderBinding, delivery: Document
 ) -> list[Document]:
     originals, reason = team.rejected_edition()
-    validate_originals(set(originals), delivery)
+    gap_only = len(originals) == 1 and all(map(source_note, originals))
+    contract = delivery
+    if gap_only and "product_files" in delivery:
+        names = TypeAdapter(list[str]).validate_python(delivery["product_files"])
+        contract = {**delivery, "product_files": [name for name in names if source_note(name)]}
+    validate_originals(set(originals), contract)
+    # A retry of an older, partially uploaded batch must reuse its original names and parents.
+    split = "ids" not in delivery or delivery.get("split_rejection") is True
+    rejected_names: set[str] = set()
     with tempfile.TemporaryDirectory(dir=team.ws.root) as staging:
         marked: dict[str, tuple[Path, str]] = {}
         header = (
@@ -233,11 +241,15 @@ def archive_rejection(
             body = (header + original).encode("utf-8")
             path = Path(staging) / name
             _ = path.write_bytes(body)
-            marked["审核失败-" + name] = (
+            keep_at_date = split and source_note(name) and not gap_only
+            filename = name if keep_at_date else "审核失败-" + name
+            if split and not keep_at_date:
+                rejected_names.add(filename)
+            marked[filename] = (
                 path,
                 hashlib.sha256(body).hexdigest(),
             )
-        return transfer(team, project, binding, delivery, marked)
+        return transfer(team, project, binding, delivery, marked, rejected_names=rejected_names if split else None)
 
 
 def transfer(
@@ -246,17 +258,19 @@ def transfer(
     binding: FolderBinding,
     delivery: Document,
     bodies: dict[str, tuple[Path, str]],
+    *,
+    rejected_names: set[str] | None = None,
 ) -> list[Document]:
     grant = OAuthGrant.model_validate_json(
         project.vault(binding.connection).for_handler().get_secret_value()
     )
     with httpx.Client(timeout=60) as client:
         drive = Drive(client, grant.access(client))
-        folder = (
-            project.day_folder(drive, binding.folder, string_field(delivery, "day"))
-            if "day" in delivery
-            else binding.folder
-        )
+        folder = binding.folder
+        if "day" in delivery:
+            folder = project.day_folder(drive, folder, string_field(delivery, "day"))
+            if delivery.get("separate_longform_folder") is True:
+                folder = project.longform_folder(drive, folder)
         # Commit the provider IDs before the first external write. Store names as values to support dots in filenames.
         if "ids" in delivery:
             entries = TypeAdapter(list[Document]).validate_python(delivery["ids"])
@@ -273,6 +287,7 @@ def transfer(
                 },
                 {
                     "$set": {
+                        **({"drive_delivery.split_rejection": True} if rejected_names is not None else {}),
                         "drive_delivery.ids": [
                             {"name": n, "id": v} for n, v in ids.items()
                         ]
@@ -284,10 +299,21 @@ def transfer(
             raise RecoveryError(
                 "Drive allocation differs from the verified deliverables"
             )
+        rejected_folder = project.rejected_folder(drive, folder) if rejected_names else folder
+        links = [
+            f"[{name}](https://drive.google.com/open?id={drive_id(string_field(ids, name))})"
+            for name in sorted(rejected_names or ())
+        ]
         files: list[Document] = []
         for name, (path, sha256) in bodies.items():
             ident = drive_id(string_field(ids, name))
-            drive.upload(ident, folder, name, path, sha256)
+            is_rejection = rejected_names is not None and name in rejected_names
+            if links and not is_rejection:
+                # Only staged rejection notes reach this branch. Keep the verified original on disk.
+                content = path.read_bytes() + ("\n\n最终退稿：\n\n" + "\n".join(links) + "\n").encode()
+                _ = path.write_bytes(content)
+                sha256 = hashlib.sha256(content).hexdigest()
+            drive.upload(ident, rejected_folder if is_rejection else folder, name, path, sha256)
             files.append(
                 {"name": name, "url": "https://drive.google.com/open?id=" + ident}
             )

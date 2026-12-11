@@ -4,7 +4,7 @@ import { usePoll } from "../lib/hooks";
 import { Button, Card, Empty, Loaded, useApp, useFeedback } from "../ui";
 
 type Task = { objective: string; data_class: string; deliverable_kind?: string; [key: string]: unknown };
-type Spec = { product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
+type Spec = { weekly_selection?: boolean; product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
 const days = [1, 2, 3, 4, 5, 6, 7];
 const dayLabel = (n: number) => "周" + "一二三四五六日"[n - 1];
 function executionDays(value: Spec["weekdays"]): number[] {
@@ -29,6 +29,7 @@ const labels: Record<string, string> = {
   budget_denied: "项目额度不足",
   submission_refused: "提交未获受理",
   paused: "已暂停",
+  weekly_selection: "已安排本周选题",
   awaiting_topic: "待设置主题",
   restored: "备份恢复后暂停",
   access_revoked: "成员权限已收回",
@@ -271,10 +272,11 @@ export function Schedules() {
                   {frequency(row.spec?.weekdays)} {row.spec?.local_time} · {row.spec?.timezone} ·{" "}
                   {row.spec?.task?.data_class}
                 </p>
+                {row.spec?.weekly_selection && <p>每个系列每周各出三个候选，成员选一题才写一篇。在 Telegram 用 /pitches 查看。</p>}
                 {row.spec?.topic && <p className="whitespace-pre-wrap break-words">主题：{row.spec.topic}</p>}
                 <p>
                   {row.next_at
-                    ? "下次提交 " +
+                    ? (row.spec?.weekly_selection ? "下次选题 " : "下次提交 ") +
                       formatTime(row.next_at, row.spec?.timezone ?? "UTC")
                     : (labels[row.paused_reason ?? "paused"] ?? "已暂停")}
                 </p>

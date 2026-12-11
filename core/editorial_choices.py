@@ -1,0 +1,312 @@
+"""One weekly editorial choice per series, followed by the existing reviewed production workflow."""
+
+import subprocess
+import time
+from contextlib import ExitStack
+from typing import Annotated
+
+from pydantic import Field, TypeAdapter
+from pymongo.database import Database
+
+from core.control import Access, Control, membership_access
+from core.controller_config import Config
+from core.documents import Document, document, string_field
+from core.emergency import EmergencyStop, action_window, epoch, private_state_dir
+from core.locks import ResourceBusy, locked
+from core.model_manager import WaitingMaster
+from core.project_budget import ProjectLimitReached
+from core.project_schedules import (
+    TOPIC_PLANS,
+    DailySchedule,
+    ScheduleConflict,
+    human_control,
+)
+from core.project_workers import ProjectWorkers
+from core.team_policy import DataClass, Management, PolicyModel, digest
+
+Line = Annotated[str, Field(min_length=1, max_length=180, pattern=r"^[^\r\n]+$")]
+
+
+class Pitch(PolicyModel):
+    series: str
+    title: Line
+    subject: Line
+    angle: Line
+
+
+class WeeklyPitches(PolicyModel):
+    choices: list[Pitch] = Field(min_length=3, max_length=3)
+
+
+def plans(db: Database[Document], board: Document) -> dict[str, Document]:
+    scope: Document = {"project_id": board["project"], "workspace": board["workspace"], "name": {"$in": TOPIC_PLANS},
+                       "enabled": True, "spec.weekly_selection": True, "spec.topic": {"$type": "string", "$ne": ""}}
+    if "series" in board:
+        scope.update(name=board["series"], instance=board["schedule_instance"])
+    return {string_field(p, "name"): p for p in db.project_schedules.find(scope).sort("name", 1)}
+
+
+def signature(rows: dict[str, Document]) -> str:
+    return digest([[name, p["instance"], p["principal_id"], p.get("series_generation"), p["spec"]] for name, p in rows.items()])
+
+
+def series_key(row: Document) -> str:
+    spec = DailySchedule.model_validate(row["spec"])
+    return digest([row["workspace"], row["instance"], row.get("series_generation"), spec.task.data_class, spec.task.account_reads])
+
+
+def history(db: Database[Document], key: str) -> list[Document]:
+    query = {"series_episode.key": key, "queue.state": "done", "queue.outcome": "completed", "report.series_entry": {"$exists": True},
+             "$or": [{"drive_delivery": {"$exists": False}}, {"drive_delivery.state": "uploaded"}]}
+    return [document(document(r["report"])["series_entry"]) for r in db.workflow_runs.find(query, {"report.series_entry": 1})
+            .sort("series_episode.number", -1).limit(24)]
+
+
+def format_pick_receipt(board: Document) -> str:
+    choices = TypeAdapter(list[Pitch]).validate_python(board["choices"])
+    choice = int(str(board["choice"]))
+    pitch = choices[choice - 1]
+    series = pitch.series.rsplit("-", 1)[-1]
+    return (f"长文选题已确认\n{board['project']} · 系列 {series} · {board['day']}\n\n"
+            f"第 {choice} 题：《{pitch.title}》\n{pitch.angle}")
+
+
+def format_board(board: Document, *, notification: bool = False) -> str:
+    state = board["state"]
+    slot = string_field(board, "series")[-1] if "series" in board else ""
+    label = f"系列 {slot} · " if slot else ""
+    retry = "/pitches retry" + (" " + slot if slot else "")
+    if notification and state != "ready" and "choice" in board:
+        options = TypeAdapter(list[Pitch]).validate_python(board["choices"])
+        lines = [f"{board['project']} · {board['day']} · {label}本周三个候选"]
+        for i, item in enumerate(options, 1):
+            mark = "（已选）" if i == board["choice"] else ""
+            lines.append(f"{i}. {item.title}{mark}\n{item.angle}")
+        return "\n\n".join([*lines, format_board(board)])
+    if state in ("ready", "selected", "submitted"):
+        choices = TypeAdapter(list[Pitch]).validate_python(board["choices"])
+        if state != "ready":
+            pick = choices[int(str(board["choice"])) - 1]
+            if state == "submitted":
+                return label + f"本周已选《{pick.title}》，长文任务已受理。"
+            return label + f"本周已选《{pick.title}》。" + ("正在等待该系列前一期完成交付。" if board.get("waiting_previous") else "即将安排撰稿。")
+        topic = str(board.get("topic_label", ""))
+        lines = [f"{board['project']} · {board['day']} · {label}长文选题（三选一）" + (f"\n{topic}" if topic else "")]
+        for i, item in enumerate(choices, 1):
+            suffix = "" if slot else f"（系列 {item.series.rsplit('-', 1)[-1]}）"
+            lines.append(f"{i}. {item.title}{suffix}\n{item.angle}\n/pick {board['reference']} {i}")
+        return "\n\n".join(lines)
+    if state == "selection_failed":
+        return label + f"本周已选题，暂未能提交撰稿。请发 {retry} 重试本次选择。"
+    if state == "failed":
+        return label + f"本周选题暂未生成。可发 {retry} 重新生成。"
+    if state == "withdrawn":
+        return label + "本期已关闭，请等待下一期选题。"
+    return label + "本周的三个候选题正在准备中。"
+
+
+def choose(ctl: Control, project: str, command: str, args: str) -> str:
+    with membership_access(ctl.actor.principal, project, shared=True), action_window():
+        key = ProjectWorkers.key(project, ctl.context(project).project)
+        scope: Document = {"workspace": key, "project": project, "expires": {"$gt": time.time()}}
+        words = args.split()
+        retry = words[:1] == ["retry"]
+        if command == "/pick":
+            if len(words) != 2 or words[1] not in ("1", "2", "3"):
+                return "请从 /pitches 复制所选题目的 /pick 命令。"
+            board = ctl.db.editorial_ballots.find_one({**scope, "reference": words[0]})
+            if not board:
+                return "这条选题指令已失效，请用 /pitches 查看本期候选。"
+        else:
+            selector = words[1:] if retry else words
+            if selector:
+                if len(selector) != 1 or "longform-" + selector[0] not in TOPIC_PLANS:
+                    return "用 /pitches 1 查看系列 1，或用 /pitches retry 1 重试。系列编号为 1、2、3。"
+                scope["series"] = "longform-" + selector[0]
+            # If a schedule was moved earlier, show its latest ballot during the overlap.
+            boards: dict[str, Document] = {}
+            for item in ctl.db.editorial_ballots.find(scope).sort("day", -1):
+                slot = string_field(item, "series")[-1] if "series" in item else ""
+                if not slot:
+                    if not boards:
+                        boards[slot] = item
+                    break
+                _ = boards.setdefault(slot, item)
+            if not boards:
+                return "当前没有待选的每周长文。"
+            if len(boards) > 1:
+                lines = ["请选择要重试的系列：" if retry else "本周长文选题，每个系列可选一篇："]
+                for slot, item in sorted(boards.items()):
+                    cmd = "/pitches retry" if retry else "/pitches"
+                    summary = "三个候选待选择" if item["state"] == "ready" else format_board(item)
+                    topic = str(item.get("topic_label", ""))
+                    lines.append(f"{cmd} {slot} — {topic + ' · ' if topic else ''}{summary}")
+                return "\n".join(lines)
+            board = next(iter(boards.values()))
+        guard = {"_id": board["_id"], "state": board["state"], "expires": {"$gt": time.time()}}
+        rows = plans(ctl.db, board)
+        if board["state"] == "ready" and signature(rows) != board.get("snapshot"):
+            _ = ctl.db.editorial_ballots.update_one({**guard, "reference": board["reference"]},
+                        {"$set": {"state": "queued", "next": 0, "attempts": 0}, "$unset": {"notify_at": ""}})
+            return "系列设置已变更，本周选题将重新生成。"
+        if command == "/pitches":
+            if retry and board["state"] in ("failed", "selection_failed"):
+                step = "selected" if board["state"] == "selection_failed" else "queued"
+                _ = ctl.db.editorial_ballots.update_one(guard, {"$set": {"state": step, "next": 0, "attempts": 0}})
+                return "已重新安排本次选择的撰稿。" if step == "selected" else "已重新安排本周选题。"
+            return format_board(board)
+        if board["state"] != "ready":
+            return format_board(board)
+        pitch = TypeAdapter(list[Pitch]).validate_python(board["choices"])[int(words[1]) - 1]
+        chosen = rows[pitch.series]
+        saved = ctl.db.editorial_ballots.update_one({**guard, "reference": words[0]},
+            {"$set": {"state": "selected", "choice": int(words[1]), "picked_by": ctl.actor.principal, "series_key": series_key(chosen),
+                      "chosen_revision": signature({pitch.series: chosen}), "chosen_series": pitch.series, "selection_notify_at": 0, "next": 0, "attempts": 0}})
+        if not saved.modified_count:
+            latest = ctl.db.editorial_ballots.find_one({**scope, "_id": board["_id"], "reference": words[0]})
+            return format_board(latest) if latest else "本期状态已更新，请发 /pitches 查看结果。"
+        return format_board({**board, "state": "selected", "choice": int(words[1])})
+
+
+def propose(ctl: Control, board: Document, rows: dict[str, Document]) -> Document:
+    project = string_field(board, "project")
+    team = ctl.team(project, "pitches-" + string_field(board, "_id"))
+    briefs: list[Document] = []
+    grades: set[DataClass] = set()
+    for name, row in rows.items():
+        spec = DailySchedule.model_validate(row["spec"])
+        grades.add(spec.task.data_class)
+        prior = history(ctl.db, series_key(row))
+        briefs.append({"series": name, "topic": spec.topic, "delivered": [
+            {k: p[k] for k in ("number", "pitch_title", "subject", "angle")} for p in prior]})
+    if len(grades) != 1:
+        raise ScheduleConflict("共享选题的资料等级不一致。")
+    decision = team.manager.decide(team.ctx.run_id, grades.pop(), {
+        "operation": (("Propose three distinct story ideas for this one series. " if len(rows) == 1 else
+                       "Propose exactly three distinct ideas across the listed series, representing every series. ")
+                     + "Use only its exact series identifier. Write concise Chinese titles and angles for the choosing reader. Name the specific "
+                     + "subject/person, the new question and its connection to earlier delivered issues. Avoid repeating earlier ideas or people "
+                     + "when alternatives fit. Propose questions to investigate, without writing articles or inventing quotes."),
+        "series": briefs, "week_of": board["day"]}, WeeklyPitches)
+    titles = [p.title.casefold().strip() for p in decision.choices]
+    if ({p.series for p in decision.choices} != set(rows) or len(set(titles)) != 3
+            or any(ctl.db.workflow_runs.find_one({
+                "series_episode.key": series_key(rows[p.series]), "report.series_entry.pitch_key": title,
+                "queue.state": "done", "queue.outcome": "completed",
+            }, {"_id": 1}) for p, title in zip(decision.choices, titles, strict=True))):
+        raise ValueError("Invalid or repeated weekly choices")
+    choices = [item.model_dump() for item in decision.choices]
+    snapshot = signature(rows)
+    ref = str(board["day"]) + "-" + digest([board["_id"], snapshot, choices])[:20]
+    result: Document = {"state": "ready", "choices": choices, "reference": ref, "snapshot": snapshot, "notify_at": 0}
+    if "series" in board:
+        topic = " ".join(string_field(briefs[0], "topic").split())
+        result["topic_label"] = topic if len(topic) <= 80 else topic[:79] + "…"
+    return result
+
+
+def _previous_unsettled(db: Database[Document], key: str, day: str) -> bool:
+    previous = db.editorial_ballots.find_one({"series_key": key, "day": {"$lt": day}, "state": {"$in": ["selected", "submitted"]}},
+                                             sort=[("day", -1)])
+    if not previous:
+        return False
+    run = db.workflow_runs.find_one({"_id": previous.get("run_id")}, {"queue": 1, "drive_delivery.state": 1})
+    if not run:
+        return not db.team_requests.find_one({"_id": previous.get("run_id"), "status": "cancelled"}, {"_id": 1})
+    queue = document(run["queue"])
+    return queue["state"] != "done" or (queue.get("outcome") == "completed" and "drive_delivery" in run
+                                        and document(run["drive_delivery"])["state"] != "uploaded")
+
+
+def produce(ctl: Control, board: Document, row: Document) -> Document:
+    db = ctl.db
+    spec = DailySchedule.model_validate(row["spec"])
+    project, day = string_field(board, "project"), string_field(board, "day")
+    request = "daily-" + string_field(row, "instance") + "-" + day
+    run = ctl.context(project, request).run_id
+    key = series_key(row)
+    if _previous_unsettled(db, key, day):
+        return {"next": time.time() + 60, "waiting_previous": True}
+    prior = history(db, key)
+    pitch = TypeAdapter(list[Pitch]).validate_python(board["choices"])[int(str(board["choice"])) - 1]
+    number = int(str(prior[0]["number"])) + 1 if prior else 1
+    episode: Document = {"key": key, "number": number, "selected": pitch.model_dump(), "previous": prior[:8]}
+    # Persist the binding before intake. Recovery after a crash uses the same date, run and instructions.
+    guard = {"_id": board["_id"], "state": "selected", "reference": board["reference"], "choice": board["choice"]}
+    _ = db.editorial_ballots.update_one({**guard, "run_id": {"$exists": False}},
+            {"$set": {"run_id": run, "series_key": key, "episode": episode, "owner": ctl.actor.principal}})
+    if not db.editorial_ballots.find_one({**guard, "run_id": run}, {"_id": 1}):
+        raise ScheduleConflict("本期选题已变更。")
+    task = spec.scheduled_task()
+    brief = f"\n\nMember-selected article (Part {number}): {pitch.title}\nSubject: {pitch.subject}\nAngle: {pitch.angle}"
+    task = task.model_copy(update={"objective": task.objective + brief}) if len(task.objective + brief) <= 8192 else task
+    result = ctl.submit(project, request, task, schedule_workspace=string_field(board, "workspace"),
+                        schedule_day=day, schedule_product=spec.product)
+    if result["run_id"] != run:
+        raise ValueError("Weekly run binding changed")
+    _ = db.project_schedules.update_one({"_id": row["_id"], "last.day": day},
+              {"$set": {"last.run_id": run, "last.status": "submitted"}})
+    return {"state": "submitted", "waiting_previous": False}
+
+
+def work_next(db: Database[Document], cfg: Config, policy: Management, access: Access) -> bool:
+    now = time.time()
+    due: Document = {"next": {"$lte": now}, "$or": [{"state": "queued", "expires": {"$gt": now}}, {"state": "selected"}]}
+    board = db.editorial_ballots.find_one(due, sort=[("next", 1), ("day", 1)])
+    if not board:
+        return False
+    ident = string_field(board, "_id")
+    try:
+        with locked(private_state_dir() / ("pitches-" + ident + ".lock"), wait=False), ExitStack() as locks:
+            if not db.editorial_ballots.find_one({"_id": ident, **due, "state": board["state"]}, {"_id": 1}):
+                return False
+            project, workspace = string_field(board, "project"), string_field(board, "workspace")
+            rows = plans(db, board)
+            state = board["state"]
+            guard = {"_id": ident, "state": state}
+            if state == "selected" and board.get("run_id") and db.team_requests.find_one({"_id": board["run_id"]}, {"_id": 1}):
+                _ = db.editorial_ballots.update_one(guard, {"$set": {"state": "submitted"}})
+                return True
+            if state == "selected":
+                name = string_field(board, "chosen_series")
+                rows = {name: rows[name]} if name in rows else {}
+            if not rows or (state == "selected" and signature(rows) != board.get("chosen_revision")):
+                _ = db.editorial_ballots.update_one(guard, {"$set": {"state": "withdrawn"}})
+                return True
+            owners: dict[str, Control] = {}
+            principals = {string_field(r, "principal_id") for r in rows.values()}
+            if state == "selected":
+                principals.add(string_field(board, "picked_by"))
+            for person in sorted(principals):
+                _ = locks.enter_context(membership_access(person, project, shared=True, wait=False))
+                owner = human_control(db, cfg, policy, access, person, project, workspace)
+                if not owner:
+                    _ = db.editorial_ballots.update_one(guard, {"$set": {"state": "withdrawn"}})
+                    return True
+                owners[person] = owner
+            started = epoch()
+            if state == "selected":
+                pitch = TypeAdapter(list[Pitch]).validate_python(board["choices"])[int(str(board["choice"])) - 1]
+                plan = rows[pitch.series]
+                _ = locks.enter_context(locked(private_state_dir() / ("schedule-" + string_field(plan, "_id")[:2] + ".lock"), shared=True))
+                with action_window():
+                    current = plans(db, board).get(pitch.series)
+                    if not current or signature({pitch.series: current}) != board["chosen_revision"]:
+                        changes: Document = {"state": "withdrawn"}
+                    else:
+                        changes = produce(owners[string_field(plan, "principal_id")], board, plan)
+            else:
+                # Do not hold the global stop lock across a model call.
+                changes = propose(owners[string_field(next(iter(rows.values())), "principal_id")], board, rows)
+            with action_window():
+                if started == epoch() and (state != "queued" or (signature(plans(db, board)) == signature(rows) and time.time() < float(str(board["expires"])))):
+                    _ = db.editorial_ballots.update_one(guard, {"$set": changes})
+    except (ResourceBusy, EmergencyStop):
+        return False
+    except (ValueError, PermissionError, ProjectLimitReached, WaitingMaster, OSError, subprocess.SubprocessError):
+        attempts = int(str(board.get("attempts", 0))) + 1
+        fields: Document = {"attempts": attempts, "next": now + min(3600, 60 * attempts)}
+        if attempts >= 3:
+            fields["state"] = "failed" if board["state"] == "queued" else "selection_failed"
+        _ = db.editorial_ballots.update_one({"_id": ident, "state": board["state"]}, {"$set": fields})
+    return True

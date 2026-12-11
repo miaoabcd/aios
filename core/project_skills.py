@@ -9,7 +9,7 @@ import stat
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -21,6 +21,7 @@ from yaml.nodes import MappingNode, Node, ScalarNode
 
 from core.attachments import open_attachment
 from core.documents import Document, load_document
+from core.identifiers import SKILL_NAME_PATTERN
 from core.project_workers import ProjectWorkers
 
 GLOBAL = Path(__file__).resolve().parents[1] / "skills"
@@ -29,7 +30,7 @@ MAX_PACKAGE = 8 * 1024 * 1024
 MAX_GUIDE = 64 * 1024
 MAX_FILES = 256
 _NO_EXECUTABLES: frozenset[str] = frozenset()
-NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+NAME = re.compile(SKILL_NAME_PATTERN)
 
 
 class SkillError(ValueError):
@@ -225,10 +226,12 @@ class ProjectSkills:
             artifacts / ".project-skills" / ProjectWorkers.key(project, workspace)
         )
 
-    def _packages(self) -> Generator[tuple[str, zipfile.ZipFile], None, None]:
+    def _packages(self, selected: Collection[str] | None = None) -> Generator[tuple[str, zipfile.ZipFile], None, None]:
         if self.root.resolve() != self.root:
             raise ValueError("Invalid project skill directory")
         for path in sorted(self.root.glob("*.zip")):
+            if selected is not None and path.stem not in selected:
+                continue
             try:
                 with _open_package(path) as bundle:
                     yield path.stem, bundle
@@ -300,11 +303,11 @@ class ProjectSkills:
         path.unlink()
 
     @contextmanager
-    def activate(self) -> Generator[None, None, None]:
+    def activate(self, selected: Collection[str] | None = None) -> Generator[None, None, None]:
         with ExitStack() as stack:
             snapshot: WorkerSkills | None = None
             reference_budget = 65536
-            for name, bundle in self._packages():
+            for name, bundle in self._packages(selected):
                 if snapshot is None:
                     directory = stack.enter_context(
                         tempfile.TemporaryDirectory(prefix="worker-skills-")

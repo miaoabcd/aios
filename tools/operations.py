@@ -305,6 +305,11 @@ def verify_instance(
 
 
 def quarantine_restored_work(db: Database[Document]) -> None:
+    _ = db.editorial_ballots.update_many({"state": {"$in": ["queued", "ready", "selected", "failed", "selection_failed"]}},
+                                         {"$set": {"state": "withdrawn"}, "$unset": {"notify_at": "", "selection_notify_at": ""}})
+    _ = db.editorial_ballots.update_many({"state": "submitted", "$or": [
+        {"notify_at": {"$exists": True}}, {"selection_notify_at": {"$exists": True}}]},
+        {"$unset": {"notify_at": "", "selection_notify_at": ""}})
     _ = db.project_schedules.update_many(
         {"enabled": True}, {"$set": {"enabled": False, "next_at": None, "paused_reason": "restored"},
                             "$unset": {"pending_at": ""}},

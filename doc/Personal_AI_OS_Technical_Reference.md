@@ -1654,6 +1654,9 @@ git worktree add ~/aios/workspaces/project-engineer-2 -b agent/engineer-2
 
 每日或按星期运行的计划存放在 MongoDB 的 `project_schedules`，由创建者、项目和工作区绑定隔离。调度服务固定本轮截止时间，按启用状态、`next_at` 和 `_id` 的复合索引分页。每个调度周期最多检查 16 条，从上一页最后的到期时间及 ID 继续，遇锁记录留待下一轮。已失效的计划配置单独暂停，标记 `invalid_schedule`。生成的请求号由计划实例与当地日期确定，先持久化选定时点，再按普通协作请求登记后台规划。重试复用同一次运行。Worker 在规划前复核绑定。最近一次触发在 `last` 返回 `day`、`scheduled_at`、`status`，受理后含 `run_id`，该次任务的实际状态与成果通过普通任务接口读取。可选字段 `weekdays` 使用 ISO 星期编号（1–7）；主题计划单独保存 `topic`。新建空位或清空启用的主题时，计划进入 `awaiting_topic`。已手动暂停、撤权或因恢复备份而暂停的计划保留暂停状态。每次受理时保存当时的主题快照。同一项目工作区的三个预设主题位按编号唯一。Telegram 对项目成员共享选题和触发时间，写入时复核成员资格及计划版本。创建者管理自己的计划。项目超管可经 shared 范围管理同工作区的共享计划，执行身份仍为创建者。 [定时计划实现](../core/project_schedules.py) · [时区、补交与恢复规则](User_Manual.md#daily-schedules)
 
+项目可在预设长文位启用 `weekly_selection`。调度器按工作区、主题位和 ISO 年周幂等建立 `editorial_ballots`，候选生成使用项目规划模型、资料策略和预算。选项通过计划实例及设置快照绑定；成员点击 Telegram 按钮或用 `/pick` 后，原子写入该系列本周的唯一选项，每个系列独立出三个候选并分别受理。Bot 按选题单标识与私聊 ID 去重，对每位接收人复核工作区和权限；发送晚于点选时仍投递三题及已选结果。首选写入同一条记录时设置 `selection_notify_at`。Bot 单独向每个当前获准私聊发送选定凭证，沿用发送账本按消息用途、选题单和聊天 ID 去重。遇明确限流可重试，发送结果未知时保留账本供核对。Worker 登记确定性的长文任务，沿用原计划创建者、工作区、审核和 Drive 授权。每个通过审核的系列文章保留真实标题、末段、期号及选择的角度，下一期只读取已交付记录。运行中断后复用原选题和任务 ID。备份恢复或全局急停撤销尚未受理的选题。 [每周选题](../core/editorial_choices.py) · [使用方式](User_Manual.md#daily-schedules)
+
+
 <a id="ref-8-2"></a>
 
 #### Web Dashboard
@@ -1729,7 +1732,9 @@ Use orchestration tools to coordinate CLI-based agents.
 
 按当前 Hermes 版本要求安装 Skill 和配置发现机制。Master 只安装管理、规划和安全类 Skill；codex-worker、claude-worker、computer-use、browser-use 等执行 Skill 仅安装至相应 Worker，不得成为 Master 旁路。Skill 是行为指引，不是强制安全边界。
 
-项目成员可在 Web 或 Telegram 安装独立的 Worker 技能。控制器按项目标识和实际工作目录绑定技能库，将每个技能的说明交给本项目 Worker，并将完整包只读挂载至该回合的 `/opt/project-skills/<name>/`。工程修复和独立审核也按相同项目绑定加载。项目包保留独立名称，Hermes 规划器继续使用管理类全局技能。[安装与升级](Local_Acceptance_and_Deployment.md#项目技能)
+项目成员可在 Web 或 Telegram 安装独立的 Worker 技能。控制器按项目标识和实际工作目录绑定技能库，默认将项目技能交给本项目 Worker。编辑成品可通过 `editorial.stage_skills` 按角色分配技能。普通成品使用顶层 `stage_skills`，空对象对应所有角色都不加载项目技能。受理时保存名单，派工时按该名单筛选当前安装包，同时限制提示中的指南和只读挂载。每个入选包位于 `/opt/project-skills/<name>/`。工程修复和独立审核也按相同项目绑定加载。项目包保留独立名称，Hermes 规划器继续使用管理类全局技能。[安装与升级](Local_Acceptance_and_Deployment.md#项目技能)
+
+长文撰稿回复的 `writing_samples` 保存作者实际参考的公开 HTTPS 链接。控制器随每轮草稿保存带哈希的内部对照清单，区分历轮申报的链接与写作技能参考文档中可供比对的链接。审核员从对应草稿的已校验交接材料读取，封面阶段只接收核准内容。仅有一份符合文件名约定的来源说明时，长文进入独立审核。审核员可要求补证或收窄论点，也可用 `verdict=revise`、`evidence_exhausted=true` 和空图表确认资料不足，需有浏览器导航记录。系统验证退稿决定绑定的草稿和轮次，终止该期并依项目配置归档最终说明。[交付操作](User_Manual.md#delivery)
 
 <a id="ref-8-5"></a>
 
@@ -2015,7 +2020,7 @@ Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`
 
 ### 个人 Drive 的文档交付
 
-已登记成品可以绑定 `editorial` 工作流。每轮包含撰稿阶段 `draft-N` 和独立审核阶段。整篇使用 `fact-check-N`，启用 `editorial.review_each_post` 的固定短帖批次使用 `fact-check-posts-N`。审核员获得本轮完整 Markdown 与来源说明，在独立浏览器会话中导航并取证。每次交接校验上游工件哈希；审核通过的长文由 `artwork-N` 生成封面和核准数据图。独立设计 Worker 输出构图、配色及图表类型，控制器使用 Pillow 渲染 PNG，数据图保留来源 URL。Drive 按通过审核的具体稿件选择成品。成品设定 `editorial.archive_rejected=true` 时，控制器将授权冻结在受理记录中。整篇审核耗尽轮次时，它核验最后一轮正文与审核交接的摘要及审核员身份，校验原文件名后制作带有「审核失败」前缀和最终退稿原因的 Markdown 副本。整篇最终退稿的任务状态为 `changes_required`。逐篇审核分别固定每个编号的正文摘要、来源、审核结论及对应轮次。只有仍需修改的编号进入下一轮。全部编号得出结论后短帖批次为 `completed`，即使有最终退稿也可交付其他通过稿。启用退稿归档的批次在日期目录的「退稿」中保留最终拒稿，来源索引链接到各篇。单篇重试复用稿件和索引的 Drive 文件 ID。网盘文件已被人工修改时，条件更新会停止。具体字段和文件名见[用户手册](User_Manual.md#delivery)。
+已登记成品可以绑定 `editorial` 工作流。长文成品（有独立设计 Worker、整篇审核）可设置 `editorial.review_rounds`，取 1–6，含初审。部署配置的 `article_review_limits` 以 `ProjectWorkers.key(project_id, workspace_path)` 为键限制每个工作区可设置的轮数，缺省使用管理策略的 `max_rounds`。新请求将成品设置与部署上限的较小值固定为 `article_review_rounds`，录入运行记录；省略成品设置的任务沿用 `TeamRequest.rounds`。专属轮数同时用于修订循环、通过稿校验和最终退稿归档。复审接收本轮原稿和上一轮已核验的审核意见。每轮包含撰稿阶段 `draft-N` 和独立审核阶段。整篇使用 `fact-check-N`，启用 `editorial.review_each_post` 的固定短帖批次使用 `fact-check-posts-N`。审核员获得本轮完整 Markdown 与来源说明，在独立浏览器会话中导航并取证。每次交接校验上游工件哈希；审核通过的长文由 `artwork-N` 生成封面和核准数据图。独立设计 Worker 输出构图、配色及图表类型，控制器使用 Pillow 渲染 PNG，数据图保留来源 URL。Drive 按通过审核的具体稿件选择成品。成品设定 `editorial.archive_rejected=true` 时，控制器将授权冻结在受理记录中。整篇审核耗尽轮次时，它核验最后一轮正文与审核交接的摘要及审核员身份，校验原文件名后将最终退稿正文以「审核失败」前缀保存到「退稿」子目录，来源说明保留在本次交付目录中，注明最终原因并链接对应退稿。启用日期归档的长文成品可设置 `editorial.separate_longform_folder=true`。手动或定时任务受理时固定该选项。Drive 按日期目录的 ID 为长文创建并复用 `长文/`，相应退稿进入 `长文/退稿/`。上传重试复用预先保存的 Drive 文件 ID；升级前已经分配 ID 的部分上传沿用原路径和文件名。整篇最终退稿的任务状态为 `changes_required`。逐篇审核分别固定每个编号的正文摘要、来源、审核结论及对应轮次。只有仍需修改的编号进入下一轮。全部编号得出结论后短帖批次为 `completed`，即使有最终退稿也可交付其他通过稿。启用退稿归档的批次在日期目录的「退稿」中保留最终拒稿，来源索引链接到各篇。单篇重试复用稿件和索引的 Drive 文件 ID。网盘文件已被人工修改时，条件更新会停止。具体字段和文件名见[用户手册](User_Manual.md#delivery)。
 
 `tools.google_drive` 将项目名与实际工作目录绑定到应用创建的固定总目录下的项目子目录。授权使用个人账号 OAuth 和 `drive.file`。部署者可复用同一账号原有授权，新项目绑定独立子目录。启用日期归档后，受理时保存目录日期；按项目、父目录和日期登记远端目录 ID，供同日任务和重试复用。仅对 `TeamRequest.deliverable_kind` 明确为 `files` 或 `report` 的任务，在受理时冻结目的地。历史任务按原有声明处理。新任务可按项目成品目录匹配明确的制作指令，受理时保存制作要求和文件名。已配置目录的定时文件交付须绑定已登记的成品。上传前额外比对成品文件名。上传前再核对受理类型与最终阶段声明，执行阶段冻结声明的文档并记录哈希。成功完成后，交付 Worker 从可信记录核对原件，先保存远端文件 ID 再上传；限流和暂时性故障按同一 ID 重试。文件接口返回 401 时等待重新授权，明确缺少写权限时等待修复权限。重新连接同一项目目录后再继续这两类交付。独立报告只读取最终阶段签收的 `delivery.report_markdown`，以运行 ID 命名保存为 Markdown。缺失正文或类型不符时停止交付。执行结果与 `google_drive` 的上传结果分别查询。固定修复走原回执入口。[正式连接](Local_Acceptance_and_Deployment.md#google-drive) · [交付状态及排查](User_Manual.md#delivery) · [交付实现](../workflows/drive_delivery.py)
 

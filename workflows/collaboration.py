@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import threading
@@ -10,7 +11,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Annotated, Literal, get_args
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.mongodb import MongoDBSaver
@@ -39,6 +40,7 @@ from core.model_manager import ModelManager
 from core.project_budget import ProjectBudget
 from core.project_overview import project_overview
 from core.project_products import (
+    ArticleReviewRounds,
     ProductConflict,
     ProjectProducts,
     scheduled_filename,
@@ -102,6 +104,10 @@ class DeliveryAnswer(Answer):
         return self
 
 
+class EditorialDraft(DeliveryAnswer):
+    writing_samples: list[Annotated[str, Field(max_length=1024, pattern=r"^https://[^\s]+$")]] = Field(default_factory=list, max_length=90)
+
+
 class Arbitration(PolicyModel):
     summary: str = Field(min_length=1, max_length=6000)
     disagreements: list[str] = Field(max_length=16)
@@ -117,10 +123,14 @@ class StudyDesign(Answer):
 
 
 class EditorialReview(Answer):
+    evidence_exhausted: bool = False
+
     @model_validator(mode="after")
     def decision(self):
         if self.verdict == "information":
             raise ValueError("Fact check requires pass or revise")
+        if self.evidence_exhausted and (self.verdict != "revise" or self.charts):
+            raise ValueError("An evidence-gap rejection requires revise without charts")
         return self
 
     charts: list[Series] = Field(default_factory=list, max_length=3)
@@ -142,6 +152,8 @@ class CoverDesign(Answer):
 
 
 def answer_schema(stage: str, delivery: bool) -> type[Answer]:
+    if delivery and stage.startswith("draft-"):
+        return EditorialDraft
     if stage.startswith("fact-check-posts-"):
         return PostReview
     if stage.startswith("fact-check-"):
@@ -166,6 +178,10 @@ class StepState(TypedDict):
     status: str
     last: list[str]
     evidence: list[str]
+
+
+def _round_limit(row: Document, req: TeamRequest) -> int:
+    return TypeAdapter(ArticleReviewRounds).validate_python(row.get("article_review_rounds", req.rounds))
 
 
 class Collaboration:
@@ -216,7 +232,7 @@ class Collaboration:
     @action_window()
     def intent(self, req: TeamRequest, *, existing_only: bool = False,
                schedule_workspace: str | None = None, schedule_day: str | None = None,
-               schedule_product: str | None = None) -> TeamRequest:
+               schedule_product: str | None = None, article_review_limits: Mapping[str, int] | None = None) -> TeamRequest:
         source = {**self.scope, "binding": self.ctx.model_dump(mode="json")}
         existing = self.db.team_requests.find_one(source, {"input": 1, "commission": 1})
         saved_input = existing["input"] if existing else None
@@ -241,7 +257,8 @@ class Collaboration:
         received = time.time()
         initial: Document = {"status": "received", "admitted": False, "received_at": received}
         if req.deliverable_kind != "none" or schedule_product or (schedule_workspace is None and "deliverable_kind" not in req.model_fields_set):
-            catalog = ProjectProducts.load(self.db, ProjectWorkers.key(self.ctx.project_id, self.ctx.project))
+            workspace_key = ProjectWorkers.key(self.ctx.project_id, self.ctx.project)
+            catalog = ProjectProducts.load(self.db, workspace_key)
             product = None
             if schedule_workspace is None and (product := catalog.match(req)):
                 initial["commission"] = req.model_dump(mode="json")
@@ -263,13 +280,26 @@ class Collaboration:
                     initial["product_files"] = list(product.files)
             elif catalog.products and req.deliverable_kind != "none":
                 raise ProductConflict("这个项目只接收已登记的交付品。用 /project 查看，再交办对应的成品。")
+            if product:
+                stage_skills = product.editorial.stage_skills if product.editorial else product.stage_skills
+                if stage_skills is not None:
+                    initial["editorial_stage_skills"] = stage_skills
+            if product and product.editorial and product.editorial.review_rounds is not None:
+                ceiling = (article_review_limits or {}).get(workspace_key, self.policy.max_rounds)
+                initial["article_review_rounds"] = min(product.editorial.review_rounds, ceiling)
             if product and product.editorial and product.editorial.review_each_post:
                 initial["review_each_post"] = True
             if product and product.editorial and product.editorial.archive_rejected:
                 initial["archive_rejected"] = True
+            if product and product.editorial and product.editorial.separate_longform_folder:
+                initial["separate_longform_folder"] = True
         self.budget.reserve(self.ctx.run_id + "/admission")
         source["input"] = req.model_dump(mode="json")
         if schedule_workspace is not None:
+            board = self.db.editorial_ballots.find_one({"workspace": schedule_workspace, "project": self.ctx.project_id,
+                "state": "selected", "run_id": self.ctx.run_id, "owner": self.ctx.principal_id, "day": schedule_day}, {"episode": 1})
+            if board:
+                initial["series_episode"] = board["episode"]
             if schedule_day is not None:
                 initial["schedule_day"] = schedule_day
             initial["planning"] = {"state": "queued", "attempts": 0, "next": received,
@@ -493,10 +523,16 @@ class Collaboration:
         if "engineer" in roles:
             _ = self.ctx.regression_test()
         drive = None if req.deliverable_kind == "none" else DriveProject(self.db, self.ctx.project_id, self.ctx.project).pending_delivery(self.scope)
-        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1, "review_each_post": 1}) or {}
+        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1, "review_each_post": 1, "series_episode": 1, "article_review_rounds": 1, "editorial_stage_skills": 1}) or {}
+        episode = intake.pop("series_episode", None)
+        article_rounds = intake.pop("article_review_rounds", None)
+        stage_skills = intake.pop("editorial_stage_skills", None)
         if drive is not None:
             drive.update(intake)
         row = {
+            **({"editorial_stage_skills": stage_skills} if stage_skills is not None else {}),
+            **({"series_episode": episode} if episode else {}),
+            **({"article_review_rounds": article_rounds} if article_rounds is not None else {}),
             **({"drive_delivery": drive} if drive else {}),
             **({"editorial_files": intake} if mode == "editorial" else {}),
             **self.scope,
@@ -507,7 +543,8 @@ class Collaboration:
             "team_roles": roles,
             "project_workers": self.registry.roster.model_dump(mode="json")["workers"],
             "memory": self.store.memory(),
-            "project_context": project_overview(self.db, self.ctx, self.policy, model_grade=req.data_class),
+            "project_context": project_overview(self.db, self.ctx, self.policy, model_grade=req.data_class,
+                                                include_skill_catalog=stage_skills is None),
             "queue_spec": QueueSpec(resources=req.resources).model_dump(mode="json"),
             "queue": {"state": "queued", "created": time.time()},
         }
@@ -643,6 +680,8 @@ class Collaboration:
                 raise RecoveryError("Missing study response")
             schema = answer_schema(stage, "delivery_kind" in evidence)
             answer = schema.model_validate_json((self.ws.root / filename).read_bytes())
+            if isinstance(answer, EditorialReview) and bool(evidence.get("evidence_exhausted")) != answer.evidence_exhausted:
+                raise RecoveryError("Evidence-gap decision differs from the verified review")
             if evidence["text"] != answer.text or evidence["verdict"] != answer.verdict:
                 raise RecoveryError("Study verdict differs from the verified response")
         return evidence
@@ -809,7 +848,7 @@ class Collaboration:
             return {"post_reviews": items, "summary": f"短帖审核完成，{passed}/{len(items)} 篇通过。"}
         tail = string_field(proofs[-1], "task_id")
         round_no = tail.rsplit("-", 1)[-1]
-        if round_no not in {str(i) for i in range(1, req.rounds + 1)}:
+        if round_no not in {str(i) for i in range(1, _round_limit(row, req) + 1)}:
             raise RecoveryError("Invalid editorial review round")
         draft_id, check_id = "draft-" + round_no, "fact-check-" + round_no
         stages = {string_field(p, "task_id"): p for p in proofs}
@@ -857,20 +896,26 @@ class Collaboration:
         contract = document(row["editorial_files"])
         req = TeamRequest.from_record(row["team_request"])
         report = document(row["report"])
-        draft_id, check_id = f"draft-{req.rounds}", f"fact-check-{req.rounds}"
+        limit = _round_limit(row, req)
+        check_id = string_field(report, "decision_stage")
+        if check_id not in {f"fact-check-{i}" for i in range(1, limit + 1)}:
+            raise RecoveryError("Invalid final rejection stage")
+        draft_id = check_id.replace("fact-check-", "draft-")
         evidence = report.get("evidence")
         if (
             row["mode"] != "editorial" or req.deliverable_kind != "files"
             or contract.get("archive_rejected") is not True
             or not (contract.get("product_files") or contract.get("scheduled_filenames"))
             or document(row["queue"]).get("outcome") != "changes_required"
-            or report.get("decision_stage") != check_id
             or not is_string_list(evidence) or evidence[-2:] != [draft_id, check_id]
         ):
             raise RecoveryError("Missing final editorial rejection")
         draft, check = self.proof(draft_id), self.proof(check_id)
         self.verify_editorial_review(req, document(row["team_roles"]), draft, check, "revise")
-        return draft_texts(self.ws.root, draft), string_field(check, "text")
+        originals = draft_texts(self.ws.root, draft)
+        if check_id != f"fact-check-{limit}" and not (check.get("evidence_exhausted") and len(originals) == 1 and all(map(source_note, originals))):
+            raise RecoveryError("Early rejection requires an independently confirmed evidence gap")
+        return originals, string_field(check, "text")
 
     def _check(self, lease: Lease, boundary: bool = False) -> None:
         with self.heartbeat:
@@ -933,6 +978,8 @@ class Collaboration:
         contract = document(row.get("editorial_files", {}))
         baseline = document(row.get("post_baseline", {}))
         per_post = contract.get("review_each_post") is True or bool(baseline)
+        long_article = editorial and "architect" in document(row["team_roles"])
+        comparisons: dict[str, list[str]] = {}
         targets: list[str] = []
         post_feedback: list[Document] = []
         if per_post:
@@ -965,6 +1012,11 @@ class Collaboration:
                 if per_post and stage.startswith("draft-"):
                     texts = {n: body for n, body in texts.items() if n in targets}
                 handoff["draft_documents"] = texts
+                sample_file = upstream + "-writing-samples.json"
+                if long_article and sample_file in document(evidence["hashes"]):
+                    comparisons = TypeAdapter(dict[str, list[str]]).validate_json(
+                        attachment_bytes(self.ws.root, sample_file, 4_000_000))
+                    handoff["writing_sample_comparison"] = comparisons
             if editorial and upstream.startswith("fact-check-"):
                 review_type = PostReview if upstream.startswith("fact-check-posts-") else EditorialReview
                 review = review_type.model_validate_json(attachment_bytes(self.ws.root, upstream + ".json", 1_000_000))
@@ -1050,6 +1102,51 @@ class Collaboration:
                     + "The controller typesets the exact approved heading. Choose a palette and composition and describe a coherent visual motif "
                     + "using layered polygon, ellipse and line shapes in a 0..100 square. Each point is an object with x and y. "
                     + "Choose exactly one bar or line style per approved chart in its original order, [] if none. Return your direction in art.")
+        gap_review = long_article and stage.startswith("fact-check-") and len(texts) == 1 and all(map(source_note, texts))
+        if long_article and stage.startswith("draft-"):
+            material["article_instructions"] = (
+                "List the public HTTPS links for writing samples you actually used in writing_samples (empty if none). "
+                "Use them for comparison, not as evidence for unrelated claims. Narrow unsupported claims first. "
+                "If the selected question still cannot be answered, return verdict=revise and only the commissioned "
+                "sources Markdown with checked sources, observations, missing evidence and why a narrower article cannot be supported."
+            )
+        if long_article and stage.startswith("fact-check-") and not gap_review:
+            material["originality_comparison"] = (
+                "Compare the article against relevant writing_sample_comparison links from its verified draft. "
+                "used contains writer-declared samples, available lists links in the writer's skill references. "
+                "Check distinctive wording, metaphors and sequence where relevant. A common technique alone is not borrowing. "
+                "Open comparison sources using your assigned browser and identify what was actually checked in the review."
+            )
+        if gap_review:
+            material["role_guide"] = (
+                "You are reviewing a source note for a missing article. Independently check the evidence in the browser. "
+                "Return revise with a concrete path to a supported narrower article if possible. Otherwise return revise, "
+                "evidence_exhausted=true, charts=[] and the verified reason that the selected question cannot be answered. "
+                "An evidence gap cannot be approved as a finished article."
+            )
+        if "article_review_rounds" in row and not gap_review and stage.startswith(("draft-", "fact-check-")):
+            if stage.startswith("draft-"):
+                material["revision_guide"] = (
+                    "Check each disputed claim against its source. Correct both the article and the source notes. "
+                    "If evidence is unavailable, narrow or remove that claim. Preserve supported passages. "
+                    "In your internal text field briefly map each previous finding to its correction."
+                )
+            else:
+                material["revision_guide"] = (
+                    "Identify all material issues you can verify in this round. For each, name the passage, evidence "
+                    "and correction needed. Distinguish optional stylistic suggestions from blockers. "
+                    "On re-review, check each earlier finding against the new draft and examine any new claims. "
+                    "Pass as soon as all material issues are resolved. Apply the same evidence standard in every round."
+                )
+        if editorial and is_document(episode := row.get("series_episode")):
+            material["series_episode"] = episode
+            material["series_instructions"] = (
+                "Check whether the selected subject and angle can be supported from the sources." if gap_review else
+                "The member selected precisely the subject and angle in series_episode.selected. Write only this issue in English. "
+                + "Include Part followed by the given issue number in the article. Use previous delivered issues for continuity, "
+                + "explicitly develop a new argument or question and make this article readable on its own. "
+                + "The reviewer must request revision if the draft misses the chosen topic, its issue number or repeats prior coverage."
+            )
         if per_post and stage.startswith("draft-"):
             material["required_files_this_turn"] = targets
             material["post_feedback"] = post_feedback
@@ -1061,8 +1158,11 @@ class Collaboration:
             )
         if per_post and stage.startswith("fact-check-"):
             material["review_schema"] = PostReview.model_json_schema()
+            material["posts_to_review"] = [name for name in texts if not source_note(name)]
             material["role_guide"] = (
-                "Independently open sources. Return one posts entry per attached post filename. Give a short topic title, "
+                "Independently open the matching sources for posts_to_review. On initial review check every attached post. "
+                "On re-review check only the returned filenames and their source entries; earlier approvals stand. "
+                "Return one posts entry per listed filename. Give a short topic title, "
                 "pass/revise, a concise reason and a self-contained source note with exact URLs, scope, attention signal, observation "
                 "time and supported facts. Approve well-supported posts individually. A source problem applies only to the affected "
                 "post. Overall verdict is pass iff every post in this turn passes. charts=[]."
@@ -1208,8 +1308,31 @@ class Collaboration:
 
             try:
                 library = ProjectSkills(self.ctx.project_id, self.ctx.project, self.ctx.artifact_root)
-                with library.activate(), monitor_cancellation(lambda: self._check(lease)):
-                    if project_skills := active_skills.get():
+                selected = (TypeAdapter(list[str]).validate_python(document(row["editorial_stage_skills"]).get(role, []))
+                            if "editorial_stage_skills" in row else None)
+                with library.activate(selected), monitor_cancellation(lambda: self._check(lease)):
+                    project_skills = active_skills.get()
+                    if selected is not None and stage.startswith("artwork-"):
+                        _, heading = article(texts)
+                        material = {
+                            "role": role, "stage": stage, "role_guide": material["role_guide"], "skills": material["skills"],
+                            "approved_heading": heading,
+                            "approved_article": next(body for filename, body in texts.items() if not source_note(filename)),
+                            "approved_charts": [chart.model_dump(mode="json") for chart in charts],
+                            "response_schema": CoverDesign.model_json_schema(),
+                        }
+                    elif selected is not None:
+                        material["project_context"] = {**document(material["project_context"]),
+                                                       "skills": list(project_skills.guides) if project_skills else []}
+                        material["skill_scope"] = "The shared brief describes several roles. Apply only this stage's assigned project skills."
+                    if long_article and stage.startswith("draft-") and project_skills:
+                        links = dict.fromkeys(comparisons.get("available", []))
+                        for guide in project_skills.guides.values():
+                            for ref in document(document(guide)["references"]).values():
+                                if isinstance(ref, str):
+                                    links.update(dict.fromkeys(re.findall(r"\]\((https://[^\s()]{1,1024})\)", ref)))
+                        comparisons["available"] = list(links)
+                    if project_skills:
                         material["project_skills"] = project_skills.guides
                     reply = run_turn(
                         agent,
@@ -1256,6 +1379,25 @@ class Collaboration:
                 and answer.verdict == "information"
             ):
                 raise ValueError("Review requires an explicit decision")
+            if isinstance(answer, EditorialReview) and answer.evidence_exhausted and not gap_review:
+                # A returned draft with prose still has a normal repair path.
+                answer = answer.model_copy(update={"evidence_exhausted": False})
+            if gap_review and isinstance(answer, EditorialReview) and answer.verdict == "pass":
+                answer = answer.model_copy(update={"verdict": "revise", "charts": [],
+                    "text": "No article was supplied. Provide a supported narrower draft or document the evidence gap. Reviewer: " + answer.text[:23000]})
+            if isinstance(answer, EditorialReview) and answer.verdict == "pass" and is_document(episode := row.get("series_episode")):
+                _, title = article(texts)
+                body = next(text for name, text in texts.items() if not source_note(name))
+                number = int(str(episode["number"]))
+                reason = ""
+                if not re.search(rf"\bPart\s+{number}\b", body, flags=re.IGNORECASE):
+                    reason = f"Add the series label Part {number} to the article."
+                elif self.db.workflow_runs.find_one({"series_episode.key": episode["key"], "report.series_entry.title_key": title.casefold(),
+                                                     "queue.state": "done", "queue.outcome": "completed"}, {"_id": 1}):
+                    reason = "This series already has an approved article with this title. Choose a distinct title and angle."
+                if reason:
+                    answer = answer.model_copy(update={"verdict": "revise", "charts": [],
+                        "text": "Controller series check: " + reason + "\nReviewer: " + answer.text[:23000]})
             if isinstance(answer, DeliveryAnswer):
                 answer = answer.separate_documents(role)
             if answer.files and role != "engineer":
@@ -1282,11 +1424,19 @@ class Collaboration:
                 names = {p.name for p in paths}
                 if per_post and names != set(targets):
                     raise RecoveryError("Only the requested posts and their sources may be returned")
-                if not per_post and is_string_list(required := contract.get("product_files")) and names != set(required):
+                gap_draft = long_article and len(names) == 1 and all(map(source_note, names))
+                if not per_post and is_string_list(required := contract.get("product_files")) and names != (
+                    {n for n in required if source_note(n)} if gap_draft else set(required)
+                ):
                     raise RecoveryError("Draft filenames differ from the commissioned product")
                 if is_string_list(patterns := contract.get("scheduled_filenames")) and any(not scheduled_filename(n, patterns) for n in names):
                     raise RecoveryError("Draft contains a file outside the scheduled product")
-                if "architect" in document(row["team_roles"]):
+                if long_article and isinstance(answer, EditorialDraft):
+                    comparisons["used"] = list(dict.fromkeys([*comparisons.get("used", []), *answer.writing_samples]))
+                    sample_path = self.ws.root / (stage + "-writing-samples.json")
+                    _ = sample_path.write_text(json.dumps(comparisons, ensure_ascii=False))
+                    proof_files.append(sample_path)
+                if long_article and not gap_draft:
                     _ = article({p.name: attachment_bytes(self.ws.root, str(p.relative_to(self.ws.root)), 120_000).decode() for p in paths})
             if isinstance(answer, PostReview):
                 if {p.filename for p in answer.posts} != {n for n in texts if not source_note(n)}:
@@ -1302,7 +1452,7 @@ class Collaboration:
                 stem, title = article(texts)
                 proof_files.extend(render_artwork(self.ws.root / "deliverables" / stage, stem, title, answer.art, charts))
             observed = {key: observations(path, key) for key, path in audits.items()}
-            if isinstance(answer, EditorialReview) and (answer.verdict == "pass" or isinstance(answer, PostReview)) and (
+            if isinstance(answer, EditorialReview) and (answer.verdict == "pass" or answer.evidence_exhausted or isinstance(answer, PostReview)) and (
                 not observed or any(not any(entry["operation"] == "browser_navigate" for entry in receipts)
                                     for receipts in observed.values())
             ):
@@ -1328,6 +1478,7 @@ class Collaboration:
                 "status": "verified",
                 "text": answer.text,
                 "verdict": answer.verdict,
+                **({"evidence_exhausted": True} if isinstance(answer, EditorialReview) and answer.evidence_exhausted else {}),
                 "revision": new_rev,
                 "input_sha256": digest(material),
                 "message_ids": ids,
@@ -1495,17 +1646,20 @@ class Collaboration:
         per_post = document(row.get("editorial_files", {})).get("review_each_post") is True or bool(row.get("post_baseline"))
         retry = document(row.get("post_retry", {}))
         first_round = int(str(retry.get("round", 1)))
+        round_limit = _round_limit(row, req)
 
         def decisions(s: StepState) -> Literal["pass", "repair", "stop"]:
             info = self.proof(s["last"][0])
             test = info["controller_test"]
+            if info.get("evidence_exhausted"):
+                return "stop"
             if info["verdict"] == "pass" and (
                 test is None or document(test)["passed"] is True
             ):
                 return "pass"
             return (
                 "repair"
-                if mode in ("study", "review_repair", "editorial") and s["round"] < first_round + req.rounds - 1
+                if mode in ("study", "review_repair", "editorial") and s["round"] < first_round + round_limit - 1
                 else "stop"
             )
 
@@ -1533,7 +1687,12 @@ class Collaboration:
 
             _ = graph.add_node("draft", lambda s: perform("operator", f"draft-{s['round']}", s))
             check_prefix = "fact-check-posts-" if per_post else "fact-check-"
-            _ = graph.add_node("check", lambda s: perform("researcher", check_prefix + str(s["round"]), s))
+            def check_draft(s: StepState) -> StepState:
+                if "article_review_rounds" in row and s["round"] > 1:
+                    s = {**s, "last": [*s["last"], f"fact-check-{s['round'] - 1}"]}
+                return perform("researcher", check_prefix + str(s["round"]), s)
+
+            _ = graph.add_node("check", check_draft)
             _ = graph.add_node("repair", repair)
             _ = graph.add_node("stop", stop)
             _ = graph.add_edge(START, "draft")
@@ -1674,6 +1833,18 @@ class Collaboration:
             stage = state["last"][0]
             report["decision_stage"] = stage
             report["controller_test"] = self.proof(stage)["controller_test"]
+        if mode == "editorial" and state["status"] == "completed" and is_document(episode := row.get("series_episode")):
+            proofs = [self.proof(name) for name in state["evidence"]]
+            approved = self.editorial_result(row, proofs)
+            texts = draft_texts(self.ws.root, self.proof(string_field(approved, "reviewed_draft")))
+            _, title = article(texts)
+            body = next(text for name, text in texts.items() if not source_note(name))
+            prose = "\n".join(line for line in body.splitlines() if not line.startswith("#"))
+            paragraphs = [p.strip() for p in prose.split("\n\n") if p.strip()]
+            pitch = document(episode["selected"])
+            report["series_entry"] = {"number": episode["number"], "title": title, "title_key": title.casefold(), "pitch_title": pitch["title"],
+                                     "pitch_key": string_field(pitch, "title").strip().casefold(), "subject": pitch["subject"], "angle": pitch["angle"],
+                                     "ending": paragraphs[-1][:600] if paragraphs else ""}
         if mode == "parallel":
             report["summary"] = "\n".join(
                 stage + ": " + string_field(self.proof(stage), "text")

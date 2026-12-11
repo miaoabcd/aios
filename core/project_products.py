@@ -1,13 +1,14 @@
 """Project-owned production briefs used when a user commissions a named product."""
 
 import re
-from typing import Annotated
+from operator import not_
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 from pymongo.database import Database
 
 from core.documents import Document
-from core.identifiers import Name
+from core.identifiers import Name, SkillName
 from core.team_policy import PolicyModel, Role, TeamRequest
 
 Label = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[\w][\w -]*$")]
@@ -19,23 +20,33 @@ class ProductConflict(ValueError):
     """The requested external delivery is outside this workspace's catalog."""
 
 
+def _absent(value: object) -> bool:
+    return value is None
+
+
+ArticleReviewRounds = Annotated[int, Field(strict=True, ge=1, le=6)]
+
+
 class EditorialTeam(PolicyModel):
     writer: Name
     fact_checker: Name
     archive_rejected: bool = False
     review_each_post: bool = False
     designer: Name | None = None
+    review_rounds: ArticleReviewRounds | None = Field(default=None, exclude_if=_absent)
+    separate_longform_folder: bool = Field(default=False, exclude_if=not_)
+    stage_skills: dict[Literal["operator", "researcher", "architect"], tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
 
     @model_validator(mode="after")
     def independent(self):
+        if self.review_rounds is not None and (not self.designer or self.review_each_post):
+            raise ValueError("Article review rounds require a long-form editorial product")
+        if self.separate_longform_folder and (not self.designer or self.review_each_post):
+            raise ValueError("A separate long-form folder requires a long-form editorial product")
         members = [self.writer, self.fact_checker, *([self.designer] if self.designer else [])]
         if len(set(members)) != len(members):
             raise ValueError("Editorial stages require distinct workers")
         return self
-
-
-def _absent(value: object) -> bool:
-    return value is None
 
 
 def source_note(name: str) -> bool:
@@ -46,6 +57,7 @@ def source_note(name: str) -> bool:
 
 class ProjectProduct(PolicyModel):
     editorial: EditorialTeam | None = Field(default=None, exclude_if=_absent)
+    stage_skills: dict[Role, tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
     names: tuple[Label, ...] = Field(min_length=1, max_length=12)
     instructions: str = Field(min_length=1, max_length=1600)
     files: tuple[FileName, ...] = Field(min_length=1, max_length=10)
@@ -54,6 +66,8 @@ class ProjectProduct(PolicyModel):
 
     @model_validator(mode="after")
     def editorial_browser(self):
+        if self.editorial and self.stage_skills is not None:
+            raise ValueError("Use editorial.stage_skills for an editorial product")
         if self.editorial and not self.browser:
             raise ValueError("Reviewed publications require a project browser")
         if self.editorial and self.editorial.review_each_post:

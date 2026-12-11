@@ -14,6 +14,7 @@ from core.agent_registry import Registry
 from core.documents import Document, document, load_document, string_field
 from core.google_drive import Drive, DriveError, DriveProject, OAuthGrant
 from core.project_products import EditorialTeam, ProjectProduct
+from core.project_skills import Package, ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import Agent, TeamRequest
 from core.tool_receipts import record
@@ -52,6 +53,13 @@ class EditorialRuntimeTests(CollaborationFixture):
         scheduled: bool = False,
         archive_rejected: bool = False,
         per_post: bool = False,
+        serial: bool = False,
+        review_rounds: int | None = None,
+        workspace_ceiling: int | None = None,
+        pass_at: int = 2,
+        scoped_skills: bool = False,
+        gap_at_start: bool = False,
+        separate_folder: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -69,21 +77,33 @@ class EditorialRuntimeTests(CollaborationFixture):
             update={"home": self.root / "art"}
         )
         (self.root / "art").mkdir()
+        posts = ("one.md", "two.md", "three.md", "four.md", "five.md")
+        writing_skills = ("polish", "openings") if long else ("polish",)
         member = EditorialTeam(
             writer="claude",
+            separate_longform_folder=separate_folder,
             fact_checker="codex",
             designer="claude-2" if long else None,
-            archive_rejected=archive_rejected, review_each_post=per_post,
+            archive_rejected=archive_rejected, review_each_post=per_post, review_rounds=review_rounds,
+            stage_skills={"operator": writing_skills, "researcher": ("originality",)} if scoped_skills else None,
         )
         product = ProjectProduct(
             names=("article",),
             instructions="Write one post",
-            files=("one.md", "two.md", "sources.md") if per_post else ("article.md", "sources.md"),
+            files=(*posts, "sources.md") if per_post else ("article.md", "sources.md"),
             schedule_files=() if per_post else ("article.md", "sources.md"),
             browser="browser:alpha",
             editorial=member,
         )
         team = Collaboration(self.db, self.cfg.context("p", "edition"), policy)
+        if scoped_skills:
+            library = ProjectSkills("p", team.ctx.project, team.ctx.artifact_root)
+            for skill in ("polish", "openings", "originality", "unassigned"):
+                guide = f"---\nname: {skill}\ndescription: Check {skill}\n---\nInstructions for {skill}."
+                files = {"SKILL.md": guide.encode(), "references/note.txt": skill.encode()}
+                if skill == "openings":
+                    files["references/samples.md"] = b"[Comparison](https://example.org/example-essay)"
+                _ = library.install(Package.from_files(files), "tester")
         key = ProjectWorkers.key("p", team.ctx.project)
         _ = self.db.project_briefs.insert_one(
             {"_id": key, "products": [product.model_dump(mode="json")]}
@@ -96,16 +116,32 @@ class EditorialRuntimeTests(CollaborationFixture):
                 "date_timezone": "UTC",
             }
         )
+        episode: Document = {"key": key, "number": 2, "selected": {"title": "Second idea", "subject": "Surveys", "angle": "Compare"},
+                             "previous": [{"number": 1, "title": "First article"}]}
+        if serial:
+            _ = self.db.editorial_ballots.insert_one({"workspace": key, "state": "selected", "owner": team.ctx.principal_id,
+                "day": "2026-12-10", "episode": episode, "run_id": team.ctx.run_id, "project": "p"})
         original = TeamRequest(objective="write an article", deliverable_kind="files")
+        limits = {key: workspace_ceiling} if workspace_ceiling is not None else {}
         if scheduled:
             req = team.intent(
                 original,
                 schedule_workspace=key,
                 schedule_day="2026-12-10",
                 schedule_product="article",
+                article_review_limits=limits,
             )
         else:
-            req = team.intent(original)
+            req = team.intent(original, article_review_limits=limits)
+        if separate_folder:
+            _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.editorial.separate_longform_folder": ""}})
+        if scoped_skills:
+            _ = self.db.project_briefs.update_one({"_id": key}, {"$set": {"products.0.editorial.stage_skills": {"architect": ["unassigned"]}}})
+        effective_rounds = req.rounds if review_rounds is None else min(review_rounds, limits.get(key, policy.max_rounds))
+        if review_rounds is not None:
+            _ = self.db.project_briefs.update_one({"_id": key}, {"$set": {"products.0.editorial.review_rounds": 1}})
+            intake = self.db.team_requests.find_one(team.scope) or {}
+            self.assertEqual(intake["article_review_rounds"], effective_rounds)
         self.assertEqual(team.intent(original), req)
         self.assertEqual(req.mode, "editorial")
         stages: list[str] = []
@@ -122,40 +158,87 @@ class EditorialRuntimeTests(CollaborationFixture):
             **_options: object,
         ) -> WorkerReply:
             material = load_document(prompt)
+            if serial:
+                self.assertEqual(material["series_episode"], episode)
             stage = string_field(material, "stage")
             stages.append(stage)
-            inputs = cast(list[Document], material["verified_inputs"])
+            if scoped_skills:
+                want = {"operator": set(writing_skills), "researcher": {"originality"}, "architect": set[str]()}[string_field(material, "role")]
+                self.assertEqual(set(document(material.get("project_skills", {}))), want)
+                if stage.startswith("artwork-"):
+                    self.assertNotIn("objective", material)
+                    self.assertNotIn("project_context", material)
+                    self.assertEqual(material["approved_heading"], "Two surveys")
+                    self.assertEqual(material["approved_article"], "# Two surveys\n" + f"draft-{pass_at}")
+                    self.assertEqual(material["approved_charts"], [SERIES] if charts else [])
+                else:
+                    self.assertCountEqual(cast(list[str], document(material["project_context"])["skills"]), want)
+                snapshot = active_skills.get()
+                self.assertEqual({path.name for path in snapshot.directory.iterdir()} if snapshot else set(), want)
+                if snapshot:
+                    for skill in want:
+                        self.assertEqual((snapshot.directory / skill / "references/note.txt").read_text(), skill)
+            inputs = cast(list[Document], material.get("verified_inputs", []))
             answer: Document = {"text": stage, "verdict": "pass"}
             previous = {string_field(i, "stage"): i for i in inputs}
+            if review_rounds is not None and not stage.startswith("artwork-") and not (gap_at_start and stage == "fact-check-1"):
+                self.assertIn("revision_guide", material)
+                current = int(stage.split("-")[-1])
+                if current > 1:
+                    last_check = f"fact-check-{current - 1}"
+                    self.assertIn(last_check, string_field(previous[last_check], "text"))
+            article_heading = "# Two surveys" + ("\nPart 2\n" if serial and stage.endswith("-2") else "")
             for tool in tools.values():
                 audit = Path(tool.args[tool.args.index("--audit-file") + 1])
                 record(audit, "browser_navigate", URL.encode())
                 record(audit, "browser_snapshot", stage.encode())
             if per_post and stage.startswith("draft-"):
                 names = cast(list[str], material["required_files_this_turn"])
-                self.assertEqual(names, ["one.md", "two.md", "sources.md"] if stage == "draft-1" else ["two.md", "sources.md"])
+                self.assertEqual(names, [*posts, "sources.md"] if stage == "draft-1" else ["four.md", "sources.md"])
                 answer["delivery"] = {"kind": "files", "documents": [
                     {"name": n, "source": "utf8", "content": URL if n == "sources.md" else n + stage} for n in names]}
             elif stage.startswith("fact-check-posts-"):
                 draft = "draft-" + stage.split("-")[-1]
+                self.assertNotIn("writing_sample_comparison", previous[draft])
                 originals = document(previous[draft]["draft_documents"])
+                reviewed = set(posts) if stage == "fact-check-posts-1" else {"four.md"}
+                self.assertEqual(set(originals), {*reviewed, "sources.md"})
+                self.assertCountEqual(cast(list[str], material["posts_to_review"]), reviewed)
                 verdict = "pass" if stage == "fact-check-posts-3" else "revise"
                 answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": URL,
-                              "verdict": "pass" if n == "one.md" else verdict, "reason": "Check the date."}
+                              "verdict": verdict if n == "four.md" else "pass", "reason": "Check the date."}
                              for n in originals if n != "sources.md"])
+            elif gap_at_start and stage == "draft-1":
+                self.assertIn("article_instructions", material)
+                answer.update(verdict="revise", delivery={"kind": "files", "documents": [
+                    {"name": "sources.md", "source": "utf8", "content": URL + " covers a different population."}]})
+            elif gap_at_start and stage == "fact-check-1":
+                self.assertIn("evidence_exhausted", string_field(material, "role_guide"))
+                self.assertNotIn("originality_comparison", material)
+                if serial:
+                    self.assertNotIn("issue number", string_field(material, "series_instructions"))
+                self.assertEqual(set(document(previous["draft-1"]["draft_documents"])), {"sources.md"})
+                # An optimistic reviewer cannot send a source note to artwork as a completed article.
+                answer.update(verdict="pass" if passes else "revise", evidence_exhausted=not passes,
+                              text="Sample excludes this population. fact-check-1")
             elif stage.startswith("draft-"):
+                if long and scoped_skills:
+                    answer["writing_samples"] = ["https://example.org/actually-used"] if stage == "draft-1" else []
                 self.assertEqual(agent.home, policy.agents["claude"].home)
                 self.assertEqual(len(tools), 1)
                 if stage == "draft-2":
                     self.assertIn("fact-check-1", previous)
                     self.assertIn("draft-1", previous)
+                    if serial:
+                        finding = "No article was supplied" if gap_at_start else "Add the series label Part 2"
+                        self.assertIn(finding, string_field(previous["fact-check-1"], "text"))
                 answer["delivery"] = {
                     "kind": "files",
                     "documents": [
                         {
                             "name": "article.md",
                             "source": "utf8",
-                            "content": "# Two surveys\n" + stage,
+                            "content": article_heading + "\n" + stage,
                         },
                         {"name": "sources.md", "source": "utf8", "content": URL},
                     ],
@@ -164,12 +247,16 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertEqual(agent.engine, "codex")
                 self.assertEqual(len(tools), 1)
                 draft = "draft-" + stage[-1]
+                if long and scoped_skills:
+                    self.assertEqual(previous[draft]["writing_sample_comparison"], {
+                        "used": ["https://example.org/actually-used"], "available": ["https://example.org/example-essay"]})
+                    self.assertNotIn("openings", document(material["project_skills"]))
                 self.assertEqual(
                     document(previous[draft]["draft_documents"])["article.md"],
-                    "# Two surveys\n" + draft,
+                    article_heading + "\n" + draft,
                 )
                 answer["verdict"] = (
-                    "pass" if passes and stage == "fact-check-2" else "revise"
+                    "pass" if passes and (stage == f"fact-check-{pass_at}" or serial) else "revise"
                 )
                 if answer["verdict"] == "revise":
                     answer["text"] = (
@@ -181,7 +268,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             else:
                 self.assertEqual(agent.home, policy.agents["claude-2"].home)
                 self.assertFalse(tools)
-                self.assertEqual(set(previous), {"draft-2", "fact-check-2"})
+                self.assertEqual(set(previous), set[str]() if scoped_skills else {f"draft-{pass_at}", f"fact-check-{pass_at}"})
                 answer["art"] = {
                     "palette": "forest",
                     "composition": "art-left",
@@ -204,21 +291,22 @@ class EditorialRuntimeTests(CollaborationFixture):
             self.assertEqual(self.dispatch(team), "completed" if passes or per_post else "changes_required")
             if per_post:
                 first = team.result()
-                self.assertIn("1/2 篇通过", readable("/result", first))
+                self.assertIn("4/5 篇通过", readable("/result", first))
                 with (
                     patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
                         '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
                     patch.object(OAuthGrant, "access", return_value="test"),
                     patch.object(DriveProject, "day_folder", return_value="day"),
                     patch.object(DriveProject, "rejected_folder", return_value="rejected"),
-                    patch.object(Drive, "allocate", return_value=["a", "b", "notes"]),
+                    patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e", "notes"]),
                     patch.object(Drive, "upload") as upload,
                 ):
                     self.assertTrue(deliver_next(self.db, self.cfg, "p"))
                     self.assertEqual([c.args[:3] for c in upload.call_args_list], [
-                        ("a", "day", "01-one.md"), ("b", "rejected", "审核失败-02-two.md"), ("notes", "day", "热点与来源.md")])
-                team.retry_post("02", "request-a")
-                team.retry_post("02", "request-a")
+                        ("a", "day", "01-one.md"), ("b", "day", "02-two.md"), ("c", "day", "03-three.md"),
+                        ("d", "rejected", "审核失败-04-four.md"), ("e", "day", "05-five.md"), ("notes", "day", "热点与来源.md")])
+                team.retry_post("04", "request-a")
+                team.retry_post("04", "request-a")
                 self.assertEqual(self.dispatch(team), "completed")
                 with (
                     patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
@@ -231,21 +319,79 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertTrue(deliver_next(self.db, self.cfg, "p"))
                     new_file.assert_not_called()
                     self.assertEqual([c.args[:3] for c in replace.call_args_list],
-                                     [("b", "day", "02-two.md"), ("notes", "day", "热点与来源.md")])
+                                     [("d", "day", "04-four.md"), ("notes", "day", "热点与来源.md")])
                 final = team.result()
-                self.assertIn("2/2 篇通过", readable("/result", final))
-                self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])], ["draft-1", "draft-3"])
+                self.assertIn("5/5 篇通过", readable("/result", final))
+                self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])], ["draft-1", "draft-1", "draft-1", "draft-3", "draft-1"])
                 self.assertEqual(stages, ["draft-1", "fact-check-posts-1", "draft-2", "fact-check-posts-2", "draft-3", "fact-check-posts-3"])
                 return team
-        self.assertEqual(
-            stages,
-            ["draft-1", "fact-check-1", "draft-2", "fact-check-2"]
-            + (["artwork-2"] if long and passes else []),
-        )
+        last = pass_at if passes else 1 if gap_at_start else effective_rounds
+        expected = [f"{stage}-{i}" for i in range(1, last + 1) for stage in ("draft", "fact-check")]
+        self.assertEqual(stages, expected + ([f"artwork-{last}"] if long and passes else []))
         return team
 
+    def test_confirmed_gap_archives_only_final_note_without_artwork(self):
+        team = self.run_edition(long=True, passes=False, gap_at_start=True, archive_rejected=True, review_rounds=6, separate_folder=True)
+        originals, reason = team.rejected_edition()
+        self.assertEqual(set(originals), {"sources.md"})
+        self.assertIn("population", reason)
+        with (
+            patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+            patch.object(OAuthGrant, "access", return_value="test"),
+            patch.object(DriveProject, "day_folder", return_value="day"),
+            patch.object(DriveProject, "longform_folder", return_value="articles") as articles,
+            patch.object(DriveProject, "rejected_folder", return_value="rejected") as rejected,
+            patch.object(Drive, "allocate", return_value=["gap"]),
+            patch.object(Drive, "upload") as upload,
+        ):
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(articles.call_args.args[-1], "day")
+            self.assertEqual(rejected.call_args.args[-1], "articles")
+            self.assertEqual(upload.call_args.args[:3], ("gap", "rejected", "审核失败-sources.md"))
+            self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+
+    def test_scheduled_gap_can_recover_with_a_narrower_article(self):
+        team = self.run_edition(long=True, gap_at_start=True, scheduled=True, serial=True)
+        self.assertIn("article-cover.png", final_documents(team.ws.root, team.result(), "files"))
+
+    def test_long_article_stops_at_first_approval_within_six_rounds(self):
+        team = self.run_edition(long=True, review_rounds=6, workspace_ceiling=6, pass_at=4)
+        files = final_documents(team.ws.root, team.result(), "files")
+        self.assertIn("draft-4", files["article.md"][0].read_text())
+        self.assertIn("article-cover.png", files)
+
+    def test_last_permitted_long_article_review_can_approve_scheduled_delivery(self):
+        team = self.run_edition(long=True, scheduled=True, review_rounds=6, workspace_ceiling=6, pass_at=6)
+        self.assertEqual(team.result()["reviewed_draft"], "draft-6")
+        self.assertIn("article-cover.png", final_documents(team.ws.root, team.result(), "files"))
+
+    def test_scheduled_article_archives_only_the_sixth_failed_review(self):
+        team = self.run_edition(long=True, scheduled=True, review_rounds=6, workspace_ceiling=6,
+                                passes=False, archive_rejected=True)
+        files, reason = team.rejected_edition()
+        self.assertIn("draft-6", files["article.md"])
+        self.assertIn("fact-check-6", reason)
+        self.assertEqual(document(team.result()["google_drive"])["state"], "pending")
+
+    def test_article_without_workspace_override_obeys_existing_policy_ceiling(self):
+        team = self.run_edition(long=True, review_rounds=6, archive_rejected=True, passes=False)
+        self.assertEqual(team.record()["article_review_rounds"], team.policy.max_rounds)
+        _, reason = team.rejected_edition()
+        self.assertIn(f"fact-check-{team.policy.max_rounds}", reason)
+
+    def test_only_long_form_products_can_request_one_to_six_reviews(self):
+        fields = {"writer": "claude", "fact_checker": "codex", "review_rounds": 6}
+        for invalid in (fields, {**fields, "designer": "artist", "review_each_post": True},
+                        {**fields, "designer": "artist", "review_rounds": 0},
+                        {**fields, "designer": "artist", "review_rounds": 7}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _ = EditorialTeam.model_validate(invalid)
+        with self.assertRaises(ValueError):
+            _ = TeamRequest(objective="write an article", rounds=6)
+
     def test_scheduled_posts_pin_approved_versions_and_retry_only_one_rejection(self):
-        _ = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True)
+        _ = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True, scoped_skills=True)
 
     def test_short_posts_require_independent_approval(self):
         team = self.run_edition(long=False)
@@ -261,7 +407,7 @@ class EditorialRuntimeTests(CollaborationFixture):
 
     def test_rejected_scheduled_article_retries_marked_copies_with_same_drive_ids(self):
         team = self.run_edition(
-            long=True, passes=False, scheduled=True, archive_rejected=True
+            long=True, passes=False, scheduled=True, archive_rejected=True, separate_folder=True
         )
         status = team.result()
         self.assertEqual(document(status["google_drive"])["state"], "pending")
@@ -270,7 +416,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         writes: list[str] = []
 
         def store(ident: str, folder: str, name: str, path: Path, sha: str) -> None:
-            self.assertEqual(folder, "date-folder")
+            self.assertEqual(folder, "articles" if name == "sources.md" else "rejected-folder")
             content = path.read_bytes()
             self.assertTrue(content.startswith("# 审核失败".encode()))
             self.assertIn(
@@ -301,6 +447,8 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch.object(
                 DriveProject, "day_folder", return_value="date-folder"
             ) as folder,
+            patch.object(DriveProject, "longform_folder", return_value="articles") as articles,
+            patch.object(DriveProject, "rejected_folder", return_value="rejected-folder") as rejected_folder,
             patch.object(
                 Drive, "allocate", return_value=["remote-1", "remote-2"]
             ) as allocate,
@@ -315,15 +463,38 @@ class EditorialRuntimeTests(CollaborationFixture):
             self.assertFalse(deliver_next(self.db, self.cfg, "p"))
             allocate.assert_called_once_with(2)
             self.assertEqual(folder.call_args.args[-1], "2026-12-10")
+            self.assertEqual([c.args[-1] for c in articles.call_args_list], ["date-folder", "date-folder"])
+            self.assertEqual(rejected_folder.call_args.args[-1], "articles")
         originals = {name: content for name, content, _ in remote.values()}
-        self.assertEqual(set(originals), {"审核失败-article.md", "审核失败-sources.md"})
+        self.assertEqual(set(originals), {"审核失败-article.md", "sources.md"})
         self.assertTrue(
             originals["审核失败-article.md"].endswith(b"# Two surveys\ndraft-2")
         )
-        self.assertTrue(originals["审核失败-sources.md"].endswith(URL.encode()))
+        self.assertIn(URL.encode(), originals["sources.md"])
+        draft_id = next(ident for ident, value in remote.items() if value[0] == "审核失败-article.md")
+        self.assertIn(("https://drive.google.com/open?id=" + draft_id).encode(), originals["sources.md"])
         self.assertEqual(len(remote), 2)
         self.assertEqual(team.result()["status"], "changes_required")
         self.assertIn("退稿已归档到 Google Drive", readable("/result", team.result()))
+
+    def test_partially_uploaded_legacy_rejection_reuses_original_date_folder_and_names(self):
+        team = self.run_edition(long=True, passes=False, scheduled=True, archive_rejected=True)
+        ids = [{"name": "审核失败-article.md", "id": "remote-1"}, {"name": "审核失败-sources.md", "id": "remote-2"}]
+        _ = self.db.workflow_runs.update_one(team.scope, {"$set": {"drive_delivery.ids": ids}})
+        with (
+            patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+            patch.object(OAuthGrant, "access", return_value="test"),
+            patch.object(DriveProject, "day_folder", return_value="day"),
+            patch.object(DriveProject, "rejected_folder") as rejected,
+            patch.object(Drive, "allocate") as allocate,
+            patch.object(Drive, "upload") as upload,
+        ):
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+        rejected.assert_not_called()
+        allocate.assert_not_called()
+        self.assertCountEqual([call.args[:3] for call in upload.call_args_list],
+                              [(item["id"], "day", item["name"]) for item in ids])
 
     def test_rejected_manual_short_blocks_if_reviewed_text_changes(self):
         team = self.run_edition(long=False, passes=False, archive_rejected=True)
@@ -333,8 +504,13 @@ class EditorialRuntimeTests(CollaborationFixture):
             send.assert_not_called()
         self.assertEqual(document(team.record()["drive_delivery"])["state"], "blocked")
 
+    def test_series_writing_and_review_use_selected_story_and_record_actual_approved_title(self):
+        team = self.run_edition(long=True, scheduled=True, serial=True)
+        entry = document(document(team.record()["report"])["series_entry"])
+        self.assertEqual((entry["number"], entry["title"], entry["ending"]), (2, "Two surveys", "draft-2"))
+
     def test_chart_and_cover_are_bound_to_approved_draft(self):
-        team = self.run_edition(long=True, charts=True, scheduled=True)
+        team = self.run_edition(long=True, charts=True, scheduled=True, scoped_skills=True, separate_folder=True)
         files = final_documents(team.ws.root, team.result(), "files")
         self.assertEqual(
             set(files),
@@ -345,16 +521,22 @@ class EditorialRuntimeTests(CollaborationFixture):
         with Image.open(files["article-chart-1.png"][0]) as chart:
             self.assertEqual(chart.size, (1600, 900))
             self.assertEqual(chart.info["Source"], URL)
-        with patch(
-            "workflows.drive_delivery.transfer",
-            return_value=[{"name": n} for n in files],
-        ) as upload:
+        with (
+            patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+            patch.object(OAuthGrant, "access", return_value="test"),
+            patch.object(DriveProject, "day_folder", return_value="day"),
+            patch.object(DriveProject, "longform_folder", return_value="articles") as articles,
+            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d"]),
+            patch.object(Drive, "upload") as upload,
+        ):
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
-            upload.assert_called_once()
+            self.assertEqual(articles.call_args.args[-1], "day")
         delivery = document(team.record()["drive_delivery"])
         self.assertEqual(delivery["day"], "2026-12-10")
         self.assertEqual(delivery["state"], "uploaded")
-        self.assertEqual(upload.call_args.args[-1], files)
+        self.assertCountEqual([c.args[1:] for c in upload.call_args_list],
+                              [("articles", name, path, sha) for name, (path, sha) in files.items()])
         _ = files["article-chart-1.png"][0].write_bytes(b"replaced")
         with self.assertRaises(RecoveryError):
             _ = team.result()
@@ -365,7 +547,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             )
 
     def test_long_article_with_no_comparable_data_gets_only_a_cover(self):
-        team = self.run_edition(long=True)
+        team = self.run_edition(long=True, scoped_skills=True)
         self.assertEqual(
             set(final_documents(team.ws.root, team.result(), "files")),
             {"article.md", "sources.md", "article-cover.png"},

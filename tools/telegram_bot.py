@@ -23,6 +23,13 @@ from core.browser_access import SitePermissionsBusy
 from core.control import Access, Control, membership_access, private_file
 from core.controller_config import Config
 from core.documents import Document, document, is_document, load_document, string_field
+from core.editorial_choices import (
+    choose,
+    format_board,
+    format_pick_receipt,
+    plans,
+    signature,
+)
 from core.emergency import (
     EmergencyStop,
     action_window,
@@ -239,6 +246,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         f"/task <public|internal|restricted> <说明> 为这一次任务声明资料等级。普通文本默认 {DEFAULT_TASK_DATA_CLASS}。",
         "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划；/schedule weekly 名称 2,5 HH:MM 时区 任务说明 创建每周计划。",
         "/schedule show|pause|resume|delete 名称 查看、暂停、恢复或删除。",
+        "/pitches 查看各系列本周选题。/pitches 1 查看系列 1 的三个候选，复制 /pick <本期标识> <编号> 选一篇开写。",
         "/topics 查看当前项目的共享长文主题。项目成员可发 /topic 1 后直接描述主题，或用 /topic clear 1 清空。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
@@ -495,6 +503,9 @@ class Gateway:
         return project, prefs
 
     def message(self, update: Document, *, defer_reply: bool = False) -> None:
+        if is_document(callback := update.get("callback_query")):
+            self.weekly_pick_button(callback)
+            return
         raw = update.get("message")
         if not is_document(raw):
             return
@@ -959,6 +970,8 @@ class Gateway:
             else:
                 view["resources"] = {}
             return view
+        if cmd in ("/pitches", "/pick"):
+            return choose(ctl, project, cmd, args)
         if cmd in ("/schedule", "/schedules"):
             return schedule_command(ctl, project, cmd, args)
         if cmd in ("/topic", "/topics"):
@@ -1314,8 +1327,75 @@ class Gateway:
             raise PermissionError("Scheduled run binding changed")
         return ctl
 
+    def weekly_pick_button(self, callback: Document) -> None:
+        sender, msg = callback.get("from"), callback.get("message")
+        if not is_document(sender) or not is_document(msg) or sender.get("is_bot") is not False:
+            return
+        chat, origin = msg.get("chat"), msg.get("from")
+        user = sender.get("id")
+        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([123])", str(callback.get("data", "")))
+        if (not match or type(user) is not int or not is_document(chat) or chat.get("type") != "private" or chat.get("id") != user
+                or not is_document(origin) or origin.get("id") != self.access.bot_id or not isinstance(callback.get("id"), str)):
+            return
+        reference, index = match.groups()
+        board = self.db.editorial_ballots.find_one({"reference": reference}, {"project": 1})
+        try:
+            ctl = self.control(user)
+            result = choose(ctl, string_field(board, "project"), "/pick", reference + " " + index) if board else "本期选题已失效。"
+        except (PermissionError, ValueError):
+            result = "当前无法选择，请核对项目权限和本期状态。"
+        try:
+            _ = self.bot.call("answerCallbackQuery", {"callback_query_id": callback["id"], "text": result[:190], "show_alert": True})
+        except ValueError:
+            # Button acknowledgements expire. The durable choice remains visible via /pitches.
+            return
+
+    def send_weekly_pitches(self, *, selection_receipt: bool = False) -> None:
+        now = time.time()
+        field = "selection_notify_at" if selection_receipt else "notify_at"
+        selected = ["selected", "submitted", "selection_failed"]
+        pending: Document = {field: {"$lte": now}, "state": {"$in": selected}}
+        if not selection_receipt:
+            pending.update(state={"$in": ["ready", *selected]}, expires={"$gt": now})
+        board = self.db.editorial_ballots.find_one(pending, sort=[(field, 1)])
+        if not board:
+            return
+        project, reference = string_field(board, "project"), string_field(board, "reference")
+        guard = {**pending, "_id": board["_id"], "reference": reference}
+        if board["state"] == "ready" and signature(plans(self.db, board)) != board["snapshot"]:
+            _ = self.db.editorial_ballots.update_one({**guard, "state": "ready"},
+                        {"$set": {"state": "queued", "attempts": 0, "next": 0}, "$unset": {"notify_at": ""}})
+            return
+        retry = False
+        event = "pick-receipt" if selection_receipt else "pitches"
+        for chat, actor in self.access.telegram.items():
+            if actor.service:
+                continue
+            with membership_access(actor.principal, project, shared=True):
+                try:
+                    ctl = self.control(int(chat))
+                    workspace = ProjectWorkers.key(project, ctl.context(project).project)
+                except (PermissionError, ValueError):
+                    continue
+                if workspace != board["workspace"]:
+                    continue
+                # Someone may pick while deliveries to the other members are still pending.
+                current = self.db.editorial_ballots.find_one(guard if selection_receipt else {**guard, "expires": {"$gt": time.time()}})
+                if not current:
+                    break
+                reply: Document = {"method": "sendMessage", "chat_id": int(chat),
+                                   "text": format_pick_receipt(current) if selection_receipt else format_board(current, notification=True)}
+                if current["state"] == "ready":
+                    reply["reply_markup"] = {"inline_keyboard": [[{"text": f"选 {i}", "callback_data": f"pick/{reference}/{i}"}
+                                                                   for i in (1, 2, 3)]]}
+                outcome = self.deliver(f"{event}/{reference}/{chat}", reply)
+                retry = retry or outcome in ("RETRY", "SENDING")
+        _ = self.db.editorial_ballots.update_one(guard, {"$set": {field: now + 15}} if retry else {"$unset": {field: ""}})
+
     def refresh(self) -> None:
         self.send_replies()
+        self.send_weekly_pitches()
+        self.send_weekly_pitches(selection_receipt=True)
         for row in self.db.bot_jobs.find(
             {"bot_id": self.access.bot_id, "done": {"$in": [False, None]},
              "$or": [{"next_check": {"$exists": False}}, {"next_check": {"$lte": time.time()}}]}
@@ -1553,7 +1633,7 @@ class Gateway:
                 {
                     "offset": row.get("next", 0),
                     "timeout": 2,
-                    "allowed_updates": ["message"],
+                    "allowed_updates": ["message", "callback_query"],
                 },
             )
         )

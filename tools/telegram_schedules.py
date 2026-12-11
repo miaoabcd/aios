@@ -41,6 +41,8 @@ def _summary(row: Document, *, detail: bool = False) -> str:
     )
     days = "、".join("周" + "一二三四五六日"[d - 1] for d in spec.weekdays) if spec.weekdays else "每天"
     heading = f"{row['name']} · {days} {spec.local_time} {spec.timezone} · 下次 {next_label}"
+    if spec.weekly_selection:
+        heading += "\n到点为本系列生成三个候选，成员选定一个后写一篇。用 /pitches 查看。"
     if spec.topic:
         heading += "\n主题：" + spec.topic
     return heading + (

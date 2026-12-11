@@ -12,6 +12,7 @@ from pymongo.database import Database
 from core.documents import Document, string_field
 from core.emergency import check_restore_files, state_dir
 from core.project_permissions import BrowserSites, Permissions, https_origin
+from core.project_products import ArticleReviewRounds
 from core.resources import DEFAULT_DESKTOP_APPS, DesktopApp, default_resource_root
 from workers.mcp import StdioTool
 from workflows.pipeline import LocalWorker, Role
@@ -112,6 +113,7 @@ class Config(BaseModel):
     project_tools: dict[str, ProjectTools] = Field(default_factory=dict)
     permission_scopes: dict[str, str] = Field(default_factory=dict)
     permission_roots: dict[str, Path] = Field(default_factory=dict)
+    article_review_limits: dict[str, ArticleReviewRounds] = Field(default_factory=dict)
     capacity: int = Field(default=1, ge=1, le=64)
     resource_root: Path = Field(default_factory=default_resource_root)
     lease_seconds: int = Field(default=15, ge=2, le=3600)
