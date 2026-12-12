@@ -512,6 +512,29 @@ def fire_due_batches(
         ]
 
 
+def register_final_summary(
+    db: Database[Document], access: Access, plan: Document, spec: DailySchedule, request: str, run_id: str
+) -> None:
+    chat = plan.get("final_chat")
+    # Large Telegram chat IDs decode as bson.Int64, a subclass of int.
+    if not isinstance(chat, int) or isinstance(chat, bool):
+        return
+    recipient = access.telegram.get(str(chat))
+    if not (recipient and recipient.admin and access.bot_id and plan.get("shared_caption")
+            and spec.task.data_class == "public" and not spec.task.account_reads):
+        return
+    if not db.team_requests.find_one({
+        "_id": run_id, "request_id": request, "project_id": plan["project_id"],
+        "review_each_post": True, "principal_id": plan["principal_id"],
+    }, {"_id": 1}):
+        return
+    _ = db.bot_jobs.update_one({"_id": request}, {"$setOnInsert": {
+        "kind": "team", "bot_id": access.bot_id, "chat": chat, "project": plan["project_id"], "principal": recipient.principal,
+        "workspace_key": plan["workspace"], "final_only": True, "schedule_key": plan["_id"], "schedule_instance": plan["instance"],
+        "schedule_owner": plan["principal_id"], "watched_request": request, "run_id": run_id,
+    }}, upsert=True)
+
+
 def _fire(
     db: Database[Document],
     cfg: Config,
@@ -576,16 +599,7 @@ def _fire(
                     project, request, spec.scheduled_task(), schedule_workspace=workspace, schedule_day=day, schedule_product=spec.product
                 )
                 last.update(status="submitted", run_id=result["run_id"])
-                chat = current.get("final_chat")
-                recipient = access.telegram.get(str(chat))
-                if (type(chat) is int and recipient and recipient.admin and access.bot_id and current.get("shared_caption")
-                        and spec.task.data_class == "public" and not spec.task.account_reads and db.team_requests.find_one(
-                            {"_id": result["run_id"], "review_each_post": True, "principal_id": principal}, {"_id": 1})):
-                    _ = db.bot_jobs.update_one({"_id": request}, {"$setOnInsert": {
-                        "kind": "team", "bot_id": access.bot_id, "chat": chat, "project": project, "principal": recipient.principal,
-                        "workspace_key": workspace, "final_only": True, "schedule_key": key, "schedule_instance": current["instance"],
-                        "schedule_owner": principal, "watched_request": request, "run_id": result["run_id"],
-                    }}, upsert=True)
+                register_final_summary(db, access, current, spec, request, string_field(result, "run_id"))
         except ProjectDataDenied:
             last.update(status="policy_denied")
         except ProjectLimitReached as exc:

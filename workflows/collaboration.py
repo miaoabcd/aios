@@ -887,9 +887,28 @@ class Collaboration:
         result["editorial_artwork"] = {n: {"path": prefix+n, "sha256": hashes[prefix+n]} for n in names}
         return result
 
-    @staticmethod
+    def verify_revision_basis(self, stage: str, inputs: Mapping[str, object], roles: Document, browsers: set[str]) -> None:
+        """A text-only revision must be bound to an earlier draft and its independent review."""
+        drafts = [key for key in inputs if key.startswith("draft-")]
+        reviews = [key for key in inputs if key.startswith("fact-check-")]
+        if len(drafts) != 1 or len(reviews) != 1:
+            raise RecoveryError("Revision requires a prior draft and independent feedback")
+        draft_id, review_id = drafts[0], reviews[0]
+        previous = draft_id.removeprefix("draft-")
+        if (not previous.isdecimal() or not 0 < int(previous) < int(stage.removeprefix("draft-"))
+                or review_id not in (f"fact-check-{previous}", f"fact-check-posts-{previous}")):
+            raise RecoveryError("Revision refers to a different review round")
+        draft, review = self.proof(draft_id), self.proof(review_id)
+        if (draft.get("role") != "operator" or draft.get("worker_id") != roles["operator"]
+                or review.get("role") != "researcher" or review.get("worker_id") != roles["researcher"]
+                or review.get("verdict") != "revise" or inputs[draft_id] != digest(draft["hashes"])
+                or inputs[review_id] != digest(review["hashes"])
+                or document(review["input_artifacts"]).get(draft_id) != inputs[draft_id]
+                or not browsers or set(document(review["gui_observations"])) != browsers):
+            raise RecoveryError("Revision lacks a matching browser review")
+
     def verify_editorial_review(
-        req: TeamRequest, roles: Document, draft: Document, check: Document, verdict: Literal["pass", "revise"]
+        self, req: TeamRequest, roles: Document, draft: Document, check: Document, verdict: Literal["pass", "revise"]
     ) -> None:
         browsers = {k.replace(":", "-") for k in req.resources}
         draft_id = string_field(draft, "task_id")
@@ -898,8 +917,12 @@ class Collaboration:
                 or draft.get("role") != "operator" or check.get("role") != "researcher"
                 or draft.get("delivery_kind") != "files" or check.get("verdict") != verdict
                 or document(check["input_artifacts"]).get(draft_id) != digest(draft["hashes"])
-                or any(set(document(p["gui_observations"])) != browsers for p in (draft, check))):
+                or set(document(check["gui_observations"])) != browsers):
             raise RecoveryError("The exact delivered draft needs independent browser review")
+        if not draft["gui_observations"] and draft.get("text_only_revision") is True:
+            self.verify_revision_basis(draft_id, document(draft["input_artifacts"]), roles, browsers)
+        elif set(document(draft["gui_observations"])) != browsers:
+            raise RecoveryError("The draft needs browser observations or verified revision inputs")
 
     def rejected_edition(self) -> tuple[dict[str, str], str]:
         row = self.record()
@@ -1182,6 +1205,11 @@ class Collaboration:
                 "post. Overall verdict is pass iff every post in this turn passes. charts=[]."
             )
         if editorial:
+            if stage.startswith("draft-") and inputs:
+                material["revision_sources"] = (
+                    "For wording changes you may reuse the supplied reviewed material. "
+                    "For new or disputed facts open the original source and capture a browser snapshot."
+                )
             if settings.get("language"):
                 material["role_guide"] = str(material["role_guide"]) + "\nPublication language: " + string_field(settings, "language")
             if instruction := document(settings.get("stage_instructions", {})).get(role):
@@ -1473,13 +1501,18 @@ class Collaboration:
             if isinstance(answer, CoverDesign):
                 stem, title = article(texts)
                 proof_files.extend(render_artwork(self.ws.root / "deliverables" / stage, stem, title, answer.art, charts))
-            observed = {key: observations(path, key) for key, path in audits.items()}
+            text_only = (editorial and stage.startswith("draft-") and bool(inputs)
+                         and bool(audits) and not any(path.exists() for path in audits.values()))
+            if text_only:
+                self.verify_revision_basis(stage, input_artifacts, document(row["team_roles"]), set(audits))
+            observed = {} if text_only else {key: observations(path, key) for key, path in audits.items()}
             if isinstance(answer, EditorialReview) and (answer.verdict == "pass" or answer.evidence_exhausted or isinstance(answer, PostReview)) and (
                 not observed or any(not any(entry["operation"] == "browser_navigate" for entry in receipts)
                                     for receipts in observed.values())
             ):
                 raise RecoveryError("Independent approval requires the reviewer to open a source")
-            proof_files.extend(audits.values())
+            if not text_only:
+                proof_files.extend(audits.values())
             if patch:
                 patch_path = self.ws.root / (stage + ".patch")
                 _ = patch_path.write_text(patch)
@@ -1509,6 +1542,7 @@ class Collaboration:
                 **({"delivery_kind": answer.delivery.kind} if isinstance(answer, DeliveryAnswer) else {}),
                 "outgoing": [msg.model_dump() for msg in answer.messages],
                 "gui_observations": observed,
+                **({"text_only_revision": True} if text_only else {}),
                 "controller_test": test,
                 "hashes": {
                     str(p.relative_to(self.ws.root)): file_sha256(p)

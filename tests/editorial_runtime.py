@@ -196,6 +196,9 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertIn(last_check, string_field(previous[last_check], "text"))
             article_heading = "# Two surveys" + ("\nPart 2\n" if serial and stage.endswith("-2") else "")
             for tool in tools.values():
+                if per_post and stage.startswith("draft-") and stage != "draft-1":
+                    self.assertIn("revision_sources", material)
+                    continue
                 audit = Path(tool.args[tool.args.index("--audit-file") + 1])
                 record(audit, "browser_navigate", URL.encode())
                 record(audit, "browser_snapshot", stage.encode())
@@ -399,7 +402,17 @@ class EditorialRuntimeTests(CollaborationFixture):
             _ = TeamRequest(objective="write an article", rounds=6)
 
     def test_scheduled_posts_pin_approved_versions_and_retry_only_one_rejection(self):
-        _ = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True, scoped_skills=True)
+        team = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True, scoped_skills=True)
+        self.assertTrue(team.proof("draft-1")["gui_observations"])
+        for number in (2, 3):
+            draft = team.proof(f"draft-{number}")
+            self.assertEqual(draft["gui_observations"], {})
+            self.assertTrue(draft["text_only_revision"])
+            self.assertTrue(team.proof(f"fact-check-posts-{number}")["gui_observations"])
+        _ = self.db.executions.update_one({"_id": team.ctx.run_id + "/draft-2"},
+                                          {"$set": {"evidence.input_artifacts.fact-check-posts-1": "mismatch"}})
+        with self.assertRaisesRegex(RecoveryError, "matching browser review"):
+            _ = team.result()
 
     def test_short_posts_require_independent_approval(self):
         team = self.run_edition(long=False)

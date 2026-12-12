@@ -81,9 +81,10 @@ class TelegramDeliveryTests(ManagementFixture):
             self.assertIn("1/1 篇通过", string_field(cast(Document, send.call_args.args[1]), "text"))
 
     def test_public_scheduled_final_is_scoped_to_designated_project_admin(self):
+        chat = 5_000_000_711  # MongoDB returns this Telegram ID as bson.Int64.
         owner = self.control()
         recipient = Identity(principal="schedule-admin", projects=frozenset({"p"}), admin=True)
-        access = Access(tokens={"x" * 64: owner.actor}, bot_id=907, telegram={"711": recipient})
+        access = Access(tokens={"x" * 64: owner.actor}, bot_id=907, telegram={str(chat): recipient})
         gateway = Gateway(self.db, owner.cfg, owner.policy, access, Bot("fixture", "http://127.0.0.1"))
         workspace = ProjectWorkers.key("p", owner.context("p").project)
         product = ProjectProduct(names=("short",), instructions="Write one short post.", files=("post.md", "sources.md"),
@@ -96,24 +97,25 @@ class TelegramDeliveryTests(ManagementFixture):
         _ = schedule(owner, "p", "posts", caption="Public posts")
         schedule_key = {"principal_id": owner.actor.principal, "workspace": workspace, "name": "posts"}
         self.addCleanup(self.db.project_schedules.delete_one, schedule_key)
-        _ = self.db.project_schedules.update_one(schedule_key, {"$set": {"final_chat": 711, "next_at": 1}})
+        _ = self.db.project_schedules.update_one(schedule_key, {"$set": {"final_chat": chat, "next_at": 1}})
         self.assertTrue(fire_due(self.db, owner.cfg, owner.policy, access))
         job = self.db.bot_jobs.find_one({"bot_id": 907, "workspace_key": workspace}) or {}
         ctx = owner.context("p", string_field(job, "watched_request"))
         _ = self.db.workflow_runs.insert_one({"_id": ctx.run_id, "queue": {"state": "done", "outcome": "completed"}})
-        target = gateway.control(711)
-        self.assertEqual(gateway.final_job_owner(job, target, 711).actor.principal, owner.actor.principal)
+        target = gateway.control(chat)
+        self.assertEqual(gateway.final_job_owner(job, target, chat).actor.principal, owner.actor.principal)
         with (patch.object(Collaboration, "result", return_value={"status": "completed", "post_reviews": [
             {"slot": "01", "verdict": "pass", "title": "Example"}]}), patch.object(gateway.bot, "call", return_value={"message_id": 4}) as send):
             gateway.refresh()
             gateway.refresh()
             self.assertEqual(send.call_count, 1)
             payload = cast(Document, send.call_args.args[1])
+            self.assertEqual(payload["chat_id"], chat)
             self.assertNotIn("reply_parameters", payload)
             self.assertIn("1/1 篇通过", string_field(payload, "text"))
         _ = self.db.project_schedules.update_one(schedule_key, {"$unset": {"final_chat": ""}})
         with self.assertRaises(PermissionError):
-            _ = gateway.final_job_owner(job, target, 711)
+            _ = gateway.final_job_owner(job, target, chat)
 
     def test_verification_backoff_then_sends_only_verified_result(self):
         gateway = self.gateway(811)
