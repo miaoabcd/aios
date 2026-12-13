@@ -5,6 +5,7 @@ import os
 import re
 from html import escape
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
@@ -45,11 +46,18 @@ def _image(path: Path, alt: str) -> str:
     return f'<img alt="{escape(alt)}" src="data:image/png;base64,{data}">'
 
 
-def _blocks(text: str) -> list[tuple[str, str, str]]:
-    # Only controller-generated raster images may enter the PDF.
+class Block(NamedTuple):
+    tag: str
+    raw: str
+    html: str
+    end_line: int
+
+
+def _blocks(text: str) -> list[Block]:
+    # Only controller-generated raster images may enter the exports.
     md = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
     renderer = RendererHTML()
-    blocks: list[tuple[str, str, str]] = []
+    blocks: list[Block] = []
     current: list[Token] = []
     for token in md.parse(text):
         for child in token.children or []:
@@ -58,14 +66,16 @@ def _blocks(text: str) -> list[tuple[str, str, str]]:
         current.append(token)
         if token.level == 0 and token.nesting <= 0:
             raw = "\n".join(t.content for t in current if t.type == "inline")
-            blocks.append((current[0].tag, raw, renderer.render(current, md.options, {})))
+            lines = current[0].map
+            blocks.append(Block(current[0].tag, raw, renderer.render(current, md.options, {}),
+                                lines[1] if lines else len(text.splitlines())))
             current = []
     return blocks
 
 
-def _placement(blocks: list[tuple[str, str, str]], chart: Series) -> int:
-    candidates = [(i, " ".join(text.split())) for i, (tag, text, _) in enumerate(blocks)
-                  if tag in ("p", "table", "ul", "ol", "blockquote") and text]
+def _placement(blocks: list[Block], chart: Series) -> int:
+    candidates = [(i, " ".join(b.raw.split())) for i, b in enumerate(blocks)
+                  if b.tag in ("p", "table", "ul", "ol", "blockquote") and b.raw]
     anchor = " ".join(chart.after_text.split())
     exact = [i for i, text in candidates if anchor and anchor in text]
     if len(exact) == 1:
@@ -86,7 +96,20 @@ def _placement(blocks: list[tuple[str, str, str]], chart: Series) -> int:
     return -max(scores)[1] if scores else len(blocks) - 1
 
 
-def layout(texts: dict[str, str], assets: list[Path], charts: list[Series]) -> str:
+class Figure(NamedTuple):
+    path: Path
+    title: str
+    caption: str
+
+
+class Publication(NamedTuple):
+    title: str
+    body: str
+    blocks: list[Block]
+    figures: dict[int, list[Figure]]
+
+
+def arrange(texts: dict[str, str], assets: list[Path], charts: list[Series]) -> Publication:
     stem, title = article(texts)
     verify_series(charts, texts)
     body = next(v for k, v in texts.items() if not source_note(k))
@@ -95,17 +118,30 @@ def layout(texts: dict[str, str], assets: list[Path], charts: list[Series]) -> s
     if not notes or [p.name for p in assets] != expected:
         raise RecoveryError("Missing or unordered article assets")
     blocks = _blocks(body)
-    if blocks and blocks[0][:2] == ("h1", title):
-        _ = blocks.pop(0)  # The cover already typesets the approved title.
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for i, block in enumerate(blocks):
+        if block.tag == "h1" and block.end_line and lines[block.end_line - 1].startswith("# "):
+            _ = blocks.pop(i)
+            break
     if not blocks:
         raise RecoveryError("Cannot illustrate an empty article")
-    parts = [html for _, _, html in blocks]
+    figures: dict[int, list[Figure]] = {}
     for chart, path in zip(charts, assets[1:], strict=True):
         label = escape(chart.title) + " · " + escape(chart.unit)
         link = f'<a href="{escape(chart.source_url)}">{escape(urlsplit(chart.source_url).hostname or "")}</a>'
-        parts[_placement(blocks, chart)] += (
-            "<figure>" + _image(path, chart.title) + f"<figcaption>{label} · {link}</figcaption></figure>"
-        )
+        figures.setdefault(_placement(blocks, chart), []).append(Figure(path, chart.title, label + " · " + link))
+    return Publication(title, body, blocks, figures)
+
+
+def layout(texts: dict[str, str], assets: list[Path], charts: list[Series]) -> str:
+    title, _, blocks, figures = arrange(texts, assets, charts)
+    parts = [block.html for block in blocks]
+    for i, group in figures.items():
+        for figure in group:
+            parts[i] += (
+                "<figure>" + _image(figure.path, figure.title) + f"<figcaption>{figure.caption}</figcaption></figure>"
+            )
+    notes = [v for k, v in texts.items() if source_note(k)]
     references = _blocks("\n\n".join(notes))
     chinese = bool(re.search(r"[\u4e00-\u9fff]", title))
     heading = "参考资料" if chinese else "Sources"
@@ -114,7 +150,7 @@ def layout(texts: dict[str, str], assets: list[Path], charts: list[Series]) -> s
             _ = references.pop(0)
         else:
             heading = ""
-    appendix = (f"<h2>{heading}</h2>" if heading else "") + "".join(h for _, _, h in references)
+    appendix = (f"<h2>{heading}</h2>" if heading else "") + "".join(b.html for b in references)
     return (
         '<!doctype html><meta charset="utf-8">'
         + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">'

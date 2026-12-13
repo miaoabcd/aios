@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from PIL import Image
+from playwright.sync_api import sync_playwright
 from pydantic import SecretStr
 
 from core.agent_registry import Registry
@@ -32,6 +33,7 @@ from workflows.deliverables import final_documents
 from workflows.drive_delivery import deliver_next
 from workflows.editorial import Series, verify_series
 from workflows.illustrated import layout
+from workflows.publish_html import render_publish_html
 from workflows.verification import RecoveryError
 
 URL = "https://example.org/series"
@@ -49,6 +51,44 @@ SHAPE = {
 
 
 class IllustratedLayoutTests(TestCase):
+    def test_offline_publishing_copy_and_markdown_follow_reading_order(self):
+        texts = {
+            "story.md": (
+                "# Title & test\n\n## A heading\n\n[Survey](" + URL + ")\n\nA total of 20 rose to 45.\n\n"
+                + "Another **comparison**.\n\nConclusion <script>bad()</script> ![remote](https://example.org/x)"
+            ),
+            "sources.md": "Private appendix " + URL,
+        }
+        first = Series.model_validate(SERIES)
+        second = first.model_copy(update={"title": "B & C", "after_text": "Another **comparison**"})
+        with TemporaryDirectory() as root, sync_playwright() as pw:
+            images = [Path(root) / ("story-" + name + ".png") for name in ("cover", "chart-1", "chart-2")]
+            for path in images:
+                Image.new("RGB", (8, 8)).save(path)
+            output = render_publish_html(texts, images, [second, first])
+            browser = pw.chromium.launch(executable_path=chrome_executable())
+            page = browser.new_page(offline=True, permissions=["clipboard-read", "clipboard-write"])
+            page.set_default_timeout(5000)
+            _ = page.goto(output.as_uri())
+            self.assertEqual(page.locator("script").count(), 1)
+            self.assertEqual(page.locator("img").count(), 3)
+            self.assertEqual(page.locator("figure .asset").first.get_attribute("download"), "story-chart-2.png")
+            page.locator('[data-copy="all"]').click()
+            _ = page.wait_for_function('document.querySelector("output").textContent.startsWith("已复制")')
+            copied = cast(str, page.evaluate('navigator.clipboard.readText()'))
+            self.assertLess(copied.index("rose to 45"), copied.index("Participation by year"))
+            self.assertLess(copied.index("Participation by year"), copied.index("Another comparison"))
+            self.assertLess(copied.index("B & C"), copied.index("Conclusion"))
+            for label in ("Title & test", "Private appendix", "复制", "下载"):
+                self.assertNotIn(label, copied)
+            with page.expect_download() as marked:
+                page.locator(".export").click()
+            content = marked.value.path().read_text()
+            self.assertLess(content.index("rose to 45"), content.index("story-chart-2.png"))
+            self.assertLess(content.index("story-chart-2.png"), content.index("Another **comparison**"))
+            self.assertLess(content.index("story-chart-1.png"), content.index("Conclusion"))
+            browser.close()
+
     def test_placement_caption_and_sources_use_only_approved_inputs(self):
         texts = {
             "story.md": (
@@ -80,6 +120,9 @@ class IllustratedLayoutTests(TestCase):
             _ = EditorialTeam(writer="writer", fact_checker="checker", illustrated_pdf=True)
         team = EditorialTeam(writer="writer", fact_checker="checker", designer="artist")
         self.assertNotIn("illustrated_pdf", team.model_dump())
+        self.assertNotIn("publish_html", team.model_dump())
+        with self.assertRaises(ValueError):
+            _ = EditorialTeam(writer="writer", fact_checker="checker", publish_html=True)
 
 
 class EditorialRuntimeTests(CollaborationFixture):
@@ -100,6 +143,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         gap_at_start: bool = False,
         separate_folder: bool = False,
         illustrated: bool = False,
+        publish_html: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -125,6 +169,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             post_character_limit=500 if per_post else None, source_index_name="References.md" if per_post else None,
             separate_longform_folder=separate_folder,
             illustrated_pdf=illustrated,
+            publish_html=publish_html,
             fact_checker="codex",
             designer="claude-2" if long else None,
             archive_rejected=archive_rejected, review_each_post=per_post, review_rounds=review_rounds,
@@ -573,11 +618,12 @@ class EditorialRuntimeTests(CollaborationFixture):
 
     def test_chart_and_cover_are_bound_to_approved_draft(self):
         with patch.dict(os.environ, AIOS_CHROMIUM=str(chrome_executable())):
-            team = self.run_edition(long=True, charts=True, scheduled=True, scoped_skills=True, separate_folder=True, illustrated=True)
+            team = self.run_edition(long=True, charts=True, scheduled=True, scoped_skills=True, separate_folder=True,
+                                    illustrated=True, publish_html=True)
         files = final_documents(team.ws.root, team.result(), "files")
         self.assertEqual(
             set(files),
-            {"article.md", "sources.md", "article-cover.png", "article-chart-1.png", "article.pdf"},
+            {"article.md", "sources.md", "article-cover.png", "article-chart-1.png", "article.pdf", "article-publish.html"},
         )
         self.assertTrue(files["article.pdf"][0].read_bytes().startswith(b"%PDF-"))
         with Image.open(files["article-cover.png"][0]) as cover:
@@ -591,7 +637,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch.object(OAuthGrant, "access", return_value="test"),
             patch.object(DriveProject, "day_folder", return_value="day"),
             patch.object(DriveProject, "longform_folder", return_value="articles") as articles,
-            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e"]),
+            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e", "f"]),
             patch.object(Drive, "upload") as upload,
         ):
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
@@ -624,5 +670,17 @@ class EditorialRuntimeTests(CollaborationFixture):
         self.assertEqual(set(files), {"article.md", "sources.md", "article-cover.png", "article.pdf"})
         self.assertEqual(files["article.md"][0].read_text(), "# Two surveys\ndraft-2")
         _ = files["article.pdf"][0].write_bytes(b"replaced")
+        with self.assertRaises(RecoveryError):
+            _ = team.result()
+
+    def test_manual_publish_html_without_pdf_binds_only_the_approved_draft(self):
+        team = self.run_edition(long=True, publish_html=True)
+        files = final_documents(team.ws.root, team.result(), "files")
+        self.assertEqual(set(files), {"article.md", "sources.md", "article-cover.png", "article-publish.html"})
+        page = files["article-publish.html"][0]
+        self.assertIn("draft-2", page.read_text())
+        self.assertNotIn("draft-1", page.read_text())
+        self.assertNotIn(URL, page.read_text())
+        _ = page.write_text("replaced")
         with self.assertRaises(RecoveryError):
             _ = team.result()

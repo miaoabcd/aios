@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-$checksum'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>$title</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#f4f5f8; color:#152537; font:15px/1.65 system-ui,sans-serif}
+nav {position:sticky; top:0; z-index:1; background:#122039; color:white}
+nav div, main {width:min(800px,94vw); margin:auto}
+nav div,.row {display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap}
+nav div {padding:12px 0}
+nav strong {margin-right:auto; letter-spacing:.08em}
+nav a {color:white; padding:4px}
+button,.asset,.export {color:#155451; background:#e4f3f0; padding:8px 14px; border:0; border-radius:6px;
+  font:600 14px/1.45 system-ui,sans-serif; cursor:pointer; text-decoration:none; display:inline-block}
+button:hover,.asset:hover,.export:hover {background:#bcece2}
+nav button {background:#fff}
+nav .primary {background:#72e8cf; color:#102b32}
+main {padding:22px 0 72px; overflow-wrap:anywhere}
+header,section,figure {background:white; margin:16px 0; padding:clamp(18px,4vw,40px);
+  border:1px solid #dfe4eb; border-radius:12px}
+.row {font-weight:600; color:#345766; margin-bottom:20px}
+h1,h2,h3 {font-family:system-ui,sans-serif; line-height:1.22; letter-spacing:-.025em}
+h1 {font-size:clamp(26px,4.3vw,40px); margin:0 0 18px}
+h2 {font-size:1.4em; margin-top:1.6em}
+a {color:#17645d; text-underline-offset:3px}
+img {display:block; width:100%; border-radius:6px; margin-bottom:12px}
+.prose {font:19px/1.65 Georgia,serif}
+.prose>:first-child {margin-top:0}
+.prose>:last-child,figcaption p {margin-bottom:0}
+blockquote {margin:1em 0; border-left:3px solid #2e988c; padding-left:20px}
+pre {white-space:pre-wrap}
+table {border-collapse:collapse; display:block; overflow:auto}
+td,th {padding:6px 10px; border:1px solid #ccd6dd}
+figure {border-top:4px solid #2e988c; scroll-margin-top:120px}
+figcaption {color:#445467}
+output:not(:empty) {position:fixed; left:50%; transform:translateX(-50%); bottom:20px; padding:12px 18px;
+  border-radius:8px; background:#102b32; color:white; width:max-content; max-width:94vw}
+@media(max-width:520px) {nav strong {display:none} .prose {font-size:17px}}
+</style>
+</head>
+<body>
+<nav><div><strong>发布稿</strong>$jumps<button data-copy="title">复制标题</button>
+<button class="primary" data-copy="all">$copy_label</button></div></nav>
+<main>
+<noscript>请在浏览器中打开下载的 HTML 文件并启用 JavaScript，以使用图片预览和复制功能。</noscript>
+先粘贴标题，上传封面，再粘贴正文。$hint
+<header><h1 id="title">$title</h1>$cover</header>
+<article>$body</article>
+<aside>复制内容不含图片、操作提示或独立来源附录。发布前请检查编辑器里的格式与插图。<br>
+$export</aside>
+</main>
+<output role="status" aria-live="polite"></output>
+<script>
+"use strict";
+const statusLine = document.querySelector("output");
+let timer;
+function show(message) {
+  clearTimeout(timer);
+  statusLine.textContent = message;
+  timer = setTimeout(() => {statusLine.textContent = "";}, 4500);
+}
+for (const asset of document.querySelectorAll(".asset")) {
+  const url = asset.getAttribute("href");
+  asset.parentElement.querySelector("img").src = url;
+  asset.parentElement.querySelector("button").addEventListener("click", async () => {
+    try {
+      const bytes = Uint8Array.from(atob(url.split(",")[1]), ch => ch.charCodeAt(0));
+      const png = new Blob([bytes], {type:"image/png"});
+      await navigator.clipboard.write([new ClipboardItem({"image/png":png})]);
+      show("已复制图片。若编辑器不接受粘贴，请下载 PNG 后上传。");
+    } catch {
+      show("未能复制图片，请下载 PNG 后上传。");
+    }
+  });
+}
+async function copy(key) {
+  const nodes = key === "all" ? Array.from(document.querySelectorAll("article .copy")) : [document.getElementById(key)];
+  const text = nodes.map(node => node.innerText.trim()).join("\n\n");
+  const html = nodes.map(node => node.innerHTML).join("\n");
+  const done = key === "title" ? "已复制标题" : key === "all" ? "已复制正文，图片请单独插入" : "已复制";
+  try {
+    if (key === "title") {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const data = {"text/html":new Blob([html], {type:"text/html"}), "text/plain":new Blob([text], {type:"text/plain"})};
+      await navigator.clipboard.write([new ClipboardItem(data)]);
+    }
+    show(done);
+  } catch {
+    const box = document.createElement("div");
+    for (const node of nodes) box.append(node.cloneNode(true));
+    box.style.cssText = "position:fixed;top:0;left:-200vw;width:90vw";
+    document.body.append(box);
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let copied = false;
+    try {copied = document.execCommand("copy");} catch {}
+    box.remove();
+    if (copied) show(done);
+    else show("剪贴板不可用，请在页面中手动选取需要的文字。");
+  }
+}
+for (const button of document.querySelectorAll("[data-copy]")) {
+  button.addEventListener("click", () => copy(button.dataset.copy));
+}
+</script>
+</body>
+</html>

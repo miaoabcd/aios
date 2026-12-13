@@ -295,6 +295,7 @@ class Collaboration:
                 settings = product.editorial
                 initial["editorial_settings"] = {"language": settings.language, "stage_instructions": settings.stage_instructions or {},
                                                  "illustrated_pdf": settings.illustrated_pdf,
+                                                 "publish_html": settings.publish_html,
                                                  "post_character_limit": settings.post_character_limit}
                 if settings.review_each_post:
                     initial["source_index_name"] = settings.source_index_name or next(n for n in product.files if source_note(n))
@@ -881,8 +882,11 @@ class Collaboration:
         review = EditorialReview.model_validate_json(attachment_bytes(self.ws.root, check_id + ".json", 1_000_000))
         verify_series(review.charts, texts)
         names = [stem + "-cover.png", *(f"{stem}-chart-{i+1}.png" for i in range(len(review.charts)))]
-        if document(row.get("editorial_settings", {})).get("illustrated_pdf") is True:
+        settings = document(row.get("editorial_settings", {}))
+        if settings.get("illustrated_pdf") is True:
             names.append(stem + ".pdf")
+        if settings.get("publish_html") is True:
+            names.append(stem + "-publish.html")
         hashes = document(design["hashes"])
         prefix = "deliverables/" + tail + "/"
         if {n.removeprefix(prefix) for n in hashes if n.startswith(prefix)} != set(names):
@@ -1134,7 +1138,7 @@ class Collaboration:
                     + "title, unit, source_url (exact HTTPS URL from the source notes), points (label and numeric value). Use [] otherwise. "
                     + "Each series must have 2–8 comparable verified numbers with a period and units. Never invent data.")
                 material["long_article"] = "architect" in document(row["team_roles"])
-                if settings.get("illustrated_pdf"):
+                if settings.get("illustrated_pdf") or settings.get("publish_html"):
                     material["role_guide"] = str(material["role_guide"]) + (
                         " For each chart set after_text to a short unique verbatim excerpt (up to 180 characters) "
                         "from the body paragraph discussing those data. The chart will appear after that paragraph. "
@@ -1515,6 +1519,10 @@ class Collaboration:
                     from workflows.illustrated import render_pdf
 
                     proof_files.append(render_pdf(texts, assets, charts))
+                if settings.get("publish_html"):
+                    from workflows.publish_html import render_publish_html
+
+                    proof_files.append(render_publish_html(texts, assets, charts))
             text_only = (editorial and stage.startswith("draft-") and bool(inputs)
                          and bool(audits) and not any(path.exists() for path in audits.values()))
             if text_only:

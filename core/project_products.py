@@ -34,6 +34,7 @@ class EditorialTeam(PolicyModel):
     review_each_post: bool = False
     designer: Name | None = None
     illustrated_pdf: bool = Field(default=False, strict=True, exclude_if=not_)
+    publish_html: bool = Field(default=False, strict=True, exclude_if=not_)
     review_rounds: ArticleReviewRounds | None = Field(default=None, exclude_if=_absent)
     # Read previously stored contracts; new products select delivery_subfolder at product level.
     separate_longform_folder: bool = Field(default=False, exclude_if=not_)
@@ -45,8 +46,8 @@ class EditorialTeam(PolicyModel):
 
     @model_validator(mode="after")
     def independent(self):
-        if self.illustrated_pdf and (not self.designer or self.review_each_post):
-            raise ValueError("Illustrated PDF requires a long article with a designer")
+        if (self.illustrated_pdf or self.publish_html) and (not self.designer or self.review_each_post):
+            raise ValueError("Illustrated exports require a long article with a designer")
         if self.review_rounds is not None and self.review_each_post:
             raise ValueError("Article review rounds require a long-form editorial product")
         if (self.post_character_limit or self.source_index_name) and not self.review_each_post:

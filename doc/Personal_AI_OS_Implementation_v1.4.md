@@ -128,7 +128,7 @@ AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" AIOS_BROWSER_EVIDENCE="$PWD/art
 
 项目配置管理使用发指令者的工作区绑定。Telegram 的 `/manage worker` 和 `/manage schedule` 把单一目标及允许调整的字段交给本项目规划模型。控制层复核权限、版本和 Worker 配置后应用变更。计划仍以创建者的身份提交。工作区的成品目录供临时制作请求和定时计划复用，文件范围在受理时保存，Drive 交付时按阶段回执和文件名再次核对。[管理和交付手册](User_Manual.md#daily-schedules)
 
-工作区成品可选择 `editorial` 模式。临时交办和定时触发都使用成品登记的撰稿人与独立审核员。要求配图的长文增加一名设计 Worker，审核通过后才生成封面及可选数据图。项目可设置 `editorial.illustrated_pdf=true`，在设计阶段合排正文、封面、带来源的图表及文末参考资料，并保留原稿和独立图片。[成品配置、工作分配与文件命名](User_Manual.md#delivery)
+工作区成品可选择 `editorial` 模式。临时交办和定时触发都使用成品登记的撰稿人与独立审核员。要求配图的长文增加一名设计 Worker，审核通过后才生成封面及可选数据图。项目可设置 `editorial.illustrated_pdf=true`，在设计阶段合排正文、封面、带来源的图表及文末参考资料，并保留原稿和独立图片。也可独立设置 `editorial.publish_html=true`，按同一图表位置生成用于手动发布的离线富文本页面。[成品配置、工作分配与文件命名](User_Manual.md#delivery)
 
 `tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后，将每个 Worker 的 `home` 改成已为该实例准备的绝对路径，再填写模型等本机参数。此阶段的兼容性复验使用 Gemini CLI 0.71.1。仅启用 Codex 和 Claude 的部署可以使用自己的两个引擎；复现 Gemini 用例时才需安装相应 CLI。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
 
