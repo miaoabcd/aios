@@ -21,6 +21,7 @@ from typing_extensions import override
 from core.control import Control, Identity
 from core.documents import Document, document, load_document, string_field
 from core.model_manager import ModelManager, WaitingMaster
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectLimitReached, ProjectLimits
 from core.project_workers import ProjectWorkers, WorkerOptions
 from core.team_policy import Management, Mode, Proposal, Role, TeamRequest
@@ -377,6 +378,20 @@ class CollaborationTests(CollaborationFixture):
         entry = team.registry.inventory("internal")[0]
         self.assertEqual(entry["verified_roles"], [])
         self.assertIn("researcher", str(entry["eligible_roles"]))
+
+    def test_expired_login_parks_a_started_stage_and_resumes_it_once(self):
+        team = self.setup_team(self.policy(), "login-required")
+        task = TeamRequest(objective="Summarize the evidence", mode="single", single_role="researcher",
+                           assignments={"researcher": "codex"})
+        _ = team.submit(task, {})
+        with patch("workflows.collaboration.run_turn", side_effect=WorkerLoginRequired("codex")):
+            self.assertEqual(self.dispatch(team), "waiting_worker")
+        self.assertEqual(team.status()["login_engine"], "codex")
+        scheduler = Scheduler(self.db, capacity=self.capacity, ttl=10, resource_root=self.root / "locks",
+                              project_tools=self.cfg.tool_servers())
+        self.assertEqual(scheduler.control(team.ctx, "resume"), "queued")
+        self.assertEqual(self.dispatch(team), "completed")
+        self.assertEqual(team.proof("researcher-1")["attempt"], 2)
 
     def test_project_worker_model_is_pinned_across_dispatch(self):
         policy = self.policy()

@@ -13,6 +13,7 @@ from core.controller_config import Config
 from core.documents import Document, document, string_field
 from core.emergency import EmergencyStop, private_state_dir
 from core.locks import ResourceBusy, locked
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied
 from core.project_schedules import human_control
@@ -128,7 +129,9 @@ def dispatch_plan(
         _ = db.team_requests.update_one(guard, {"$set": {"status": "cancelled", "planning.state": "withdrawn"}})
         return
     active: Document = {**planning, "attempts": attempts + 1, "state": "running"}
-    if not db.team_requests.update_one(guard, {"$set": {"planning": active}}).matched_count:
+    if not db.team_requests.update_one(
+        guard, {"$set": {"planning": active}, "$unset": {"login_alert": "", "login_engine": ""}}
+    ).matched_count:
         return
     guard = {"_id": run, "planning": active, "status": {"$ne": "cancelled"}}
     fields: Document = {"planning.state": "finished"}
@@ -142,6 +145,8 @@ def dispatch_plan(
         if "schedule_workspace" in planning or task.mode == "editorial":
             ctl.refresh_browser_workers(project, request, task)
         _ = ctl.submit(project, request, task, dispatching=True)
+    except WorkerLoginRequired as exc:
+        fields.update(status="waiting_worker", login_alert=exc.alert(), login_engine=exc.engine)
     except WorkerBlocked:
         fields.update(status="waiting_worker")
         if attempts + 1 < 3:

@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from mcp.server.lowlevel import Server
-from mcp.server.stdio import stdio_server
 from mcp.types import Tool
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
@@ -19,6 +18,7 @@ from core.master_tool_guard import (
     check_tool_list,
     load_allowed_operations,
 )
+from tools.orchestrator_mcp.stdio import serve
 from tools.telegram_ingress import load_telegram_context
 from workflows.pipeline import LocalWorker, Role
 from workflows.plans import FixPlan, LocalPlanSubmission, RequestContext
@@ -72,11 +72,6 @@ def build_server(policy: Path, workers: Mapping[str, LocalWorker], submission: L
         return dict(await asyncio.to_thread(handler, **arguments))
 
     return server
-
-
-async def serve(server: Server[object, object]) -> None:
-    async with stdio_server() as (reader, writer):
-        await server.run(reader, writer, server.create_initialization_options())
 
 
 class _Arguments(argparse.Namespace):

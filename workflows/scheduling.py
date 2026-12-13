@@ -23,6 +23,7 @@ from core.documents import Document, document, string_field
 from core.emergency import action_window, stopped
 from core.locks import ResourceBusy
 from core.model_manager import WaitingMaster
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied
 from core.resources import default_resource_root, reserve_resources
@@ -528,6 +529,9 @@ class Scheduler:
             outcome = state = "waiting_policy"
         except WaitingMaster:
             outcome = state = "waiting_master"
+        except WorkerLoginRequired as exc:
+            outcome = state = "waiting_worker"
+            changes.update({"queue.login_engine": exc.engine, "login_alert": exc.alert()})
         except WorkerBlocked:
             outcome = state = "waiting_worker"
         except TaskCancelled:
@@ -671,7 +675,7 @@ class Scheduler:
             },
             {
                 "$set": {"queue.pause": False, "queue.state": "queued"},
-                "$unset": {"queue.limit": "", "queue.outcome": ""},
+                "$unset": {"queue.limit": "", "queue.outcome": "", "queue.login_engine": "", "login_alert": ""},
             },
         ).matched_count:
             return "queued"

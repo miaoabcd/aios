@@ -22,6 +22,7 @@ from core.attachments import file_sha256
 from core.cancellation import TaskCancelled, monitor_cancellation
 from core.documents import Document, document, string_field
 from core.emergency import stopped
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectBudget, ProjectLimitReached
 from core.project_models import ProjectDataDenied
 from core.project_skills import ProjectSkills
@@ -193,8 +194,8 @@ class MongoFixWorkflow:
                 if sealed.matched_count != 1:
                     self._check_cancel(run_id)
                     raise RecoveryError(f"{operation}: missing run")
-        except (ProjectDataDenied, ProjectLimitReached):
-            # The call reservation runs before the native process starts. Release only our claim.
+        except (ProjectDataDenied, ProjectLimitReached, WorkerLoginRequired):
+            # No task action ran. Release only this lease's claim for a later resume.
             fence = self.lease.stage_filter() if self.lease is not None else {}
             _ = self.executions.delete_one({"_id": operation, "state": "started", **fence})
             raise

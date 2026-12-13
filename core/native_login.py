@@ -1,6 +1,7 @@
 """Locate a deployment user's native login without reading credential contents."""
 
 import os
+import time
 from pathlib import Path
 
 
@@ -24,3 +25,14 @@ def private_login(path: Path) -> bool:
         and path.stat().st_uid == os.getuid()
         and not path.stat().st_mode & 0o077
     )
+
+
+class WorkerLoginRequired(ValueError):
+    """The native client rejected the login before executing any work."""
+
+    def __init__(self, engine: str):
+        self.engine: str = engine
+        super().__init__(f"{engine} login required")
+
+    def alert(self) -> dict[str, object]:
+        return {"engine": self.engine, "id": time.time_ns(), "next": 0}

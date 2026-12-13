@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import deque
 from functools import partial
+from pathlib import Path
 
 from core.documents import Document, document, is_document, load_document, string_field
 from core.planning_cli import (
@@ -129,9 +130,13 @@ def server_arguments() -> list[str]:
 
 
 async def refresh_login(profile: Profile) -> None:
+    await renew_account(profile.codex_executable)
+
+
+async def renew_account(executable: Path | None) -> None:
     # Only the native account RPC can renew the shared login. This process receives no task.
     async with cli_process(
-        profile.codex_executable,
+        executable,
         (*HOSTS, "auth.openai.com"),
         server_arguments(),
         partial(planning_login, engine="codex", renew=True),

@@ -45,6 +45,7 @@ from core.history import BATCH, UsageHistoryPending
 from core.identifiers import Name
 from core.locks import ResourceBusy, locked
 from core.model_manager import PROBE, ModelManager
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectBudget, ProjectLimits
 from core.project_models import ProjectModels
 from core.project_permissions import PermissionEdit, PermissionView, project_permissions
@@ -784,6 +785,8 @@ class Control:
         if task.mode == "editorial" and not (planned or dispatching):
             try:
                 self.refresh_browser_workers(project, request, task)
+            except WorkerLoginRequired as exc:
+                return team.waiting("waiting_worker", login=exc)
             except WorkerBlocked:
                 return team.waiting("waiting_worker")
         if not planned and self.policy.primary:

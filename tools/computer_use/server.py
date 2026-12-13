@@ -18,7 +18,7 @@ from core.resources import (
     use_resource,
 )
 from core.tool_receipts import record
-from tools.orchestrator_mcp.server import serve
+from tools.orchestrator_mcp.stdio import serve
 
 from .desktop import TOOLS, Application, Desktop
 from .policy import Policy

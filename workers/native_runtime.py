@@ -23,6 +23,7 @@ from core.vault_keys import vault_directory
 from tools.browser.inside import PROXY_URL, origin_socket
 from tools.linux_runtime import isolated_command
 from tools.stdio_binding import serve_local, stdio_socket
+from workers.login_retry import SharedLogin, active_login
 from workers.mcp import StdioTool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -379,4 +380,10 @@ def native_runtime(
                 ],
             ]
 
-        yield wrap, wrapped
+        audits = tuple(Path(tool.args[tool.args.index("--audit-file") + 1])
+                       for tool in (tools or {}).values() if "--audit-file" in tool.args)
+        token = active_login.set(SharedLogin(agent.engine, exe, login, audits) if login else None)
+        try:
+            yield wrap, wrapped
+        finally:
+            active_login.reset(token)

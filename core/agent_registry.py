@@ -16,6 +16,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from core.documents import Document, document, load_document
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectBudget, ProjectLimitReached
 from core.project_models import ProjectDataDenied
 from core.project_workers import ProjectWorkers
@@ -210,7 +211,7 @@ class Registry:
                         )
                     if valid:
                         state = "ready"
-        except ProjectDataDenied:
+        except (ProjectDataDenied, WorkerLoginRequired):
             raise
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             state = "unavailable"

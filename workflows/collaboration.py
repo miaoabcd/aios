@@ -38,6 +38,7 @@ from core.google_drive import DriveProject
 from core.identifiers import Objective
 from core.locks import locked
 from core.model_manager import ModelManager
+from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectBudget
 from core.project_overview import project_overview
 from core.project_products import (
@@ -330,18 +331,23 @@ class Collaboration:
                          {"$set": {"principal_id": self.ctx.principal_id, "project_id": self.ctx.project_id}})
         return req
 
-    def waiting(self, reason: str, *, limit: str | None = None) -> Document:
+    def waiting(self, reason: str, *, limit: str | None = None, login: WorkerLoginRequired | None = None) -> Document:
         details: Document = {"status": reason}
         if limit:
             details["limit"] = limit
+        if login:
+            details.update(login_engine=login.engine, login_alert=login.alert())
+        update: Document = {"$set": details}
+        if not login:
+            update["$unset"] = {"login_alert": "", "login_engine": ""}
         if not self.db.team_requests.update_one(
-            {**self.scope, "status": {"$ne": "cancelled"}}, {"$set": details}
+            {**self.scope, "status": {"$ne": "cancelled"}}, update
         ).matched_count:
             return self.status()
         return {
             "run_id": self.ctx.run_id,
             "request_id": self.ctx.request_id,
-            **details,
+            **{k: v for k, v in details.items() if k != "login_alert"},
         }
 
     @staticmethod
@@ -607,6 +613,7 @@ class Collaboration:
                     "run_id": self.ctx.run_id,
                     "request_id": self.ctx.request_id,
                     "status": pending["status"],
+                    **({"login_engine": pending["login_engine"]} if pending["status"] == "waiting_worker" and "login_engine" in pending else {}),
                     **(
                         {"limit": pending.get("limit")}
                         if pending["status"] == "waiting_budget"
@@ -627,6 +634,8 @@ class Collaboration:
         }
         if is_document(delivery := row.get("drive_delivery")):
             status["google_drive"] = {k: delivery[k] for k in ("state", "files", "error", "day") if k in delivery}
+        if status["status"] == "waiting_worker" and "login_engine" in queue:
+            status["login_engine"] = queue["login_engine"]
         if status["status"] == "waiting_site":
             status["site"] = queue["site"]
         if status["status"] == "dependency_failed":
@@ -1276,9 +1285,11 @@ class Collaboration:
             skill: (ROOT / "skills" / skill / "SKILL.md").read_text()
             for skill in skills
         }
-        parked = self.db.executions.find_one({"_id": ident, "state": "waiting_site"})
+        parked = self.db.executions.find_one({"_id": ident, "state": {"$in": ["waiting_site", "waiting_login"]}})
         attempt = 1
-        if parked:
+        if parked and parked["state"] == "waiting_login":
+            attempt = TypeAdapter(int).validate_python(parked["attempt"], strict=True) + 1
+        elif parked:
             previous = document(parked["site"])
             decision = document(row["queue"]).get("site")
             if (
@@ -1360,12 +1371,12 @@ class Collaboration:
                 if not self.db.executions.update_one(
                     {
                         "_id": ident,
-                        "state": "waiting_site",
-                        "site.reference": document(parked["site"])["reference"],
+                        "state": parked["state"], "attempt": parked["attempt"],
+                        **({"site.reference": document(parked["site"])["reference"]} if parked["state"] == "waiting_site" else {}),
                     },
                     {"$set": fields},
                 ).matched_count:
-                    raise RecoveryError("Website retry already started")
+                    raise RecoveryError("Worker retry already started")
             else:
                 try:
                     _ = self.db.executions.insert_one({"_id": ident, **fields})
@@ -1431,6 +1442,14 @@ class Collaboration:
                         if agent.engine == "claude"
                         else None,
                     )
+            except WorkerLoginRequired:
+                self._check(lease)
+                if not self.db.executions.update_one(
+                    {"_id": ident, "state": "started", **lease.stage_filter()},
+                    {"$set": {"state": "waiting_login"}},
+                ).matched_count:
+                    raise RecoveryError("Lost execution lease before login recovery") from None
+                raise
             except (ValueError, OSError, subprocess.SubprocessError):
                 park_requested_site()
                 raise

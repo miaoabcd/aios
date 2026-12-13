@@ -29,7 +29,7 @@ from core.team_policy import (
     bounded_response,
     safe_name,
 )
-from tools.orchestrator_mcp.server import serve
+from tools.orchestrator_mcp.stdio import serve
 from tools.team_gateway import gateway
 from workers.native_runtime import subscription_worker
 from workflows.collaboration import Collaboration

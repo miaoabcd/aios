@@ -15,6 +15,7 @@ from core.control import Access, Identity
 from core.documents import Document, document, load_document, string_field
 from core.emergency import stopped
 from core.locks import ResourceBusy
+from core.native_login import WorkerLoginRequired
 from core.project_products import EditorialTeam, ProjectProduct
 from core.project_schedules import DailySchedule, fire_due, schedule
 from core.project_skills import Package
@@ -24,6 +25,7 @@ from tests.control_runtime import ManagementFixture
 from tests.dispatch_runtime import message
 from tests.project_skills import GUIDE
 from tests.team_runtime import CollaborationFixture
+from tools.dispatch import plan_next
 from tools.telegram_bot import Bot, BotRateLimited, Gateway
 from tools.telegram_text import raw_request
 from workflows.collaboration import Collaboration
@@ -46,6 +48,30 @@ class TelegramDeliveryTests(ManagementFixture):
             {"_id": gateway.delivery_id(f"{bot_id}/711/1"), "status": "SENT", "message_id": 99}
         )
         return req
+
+    def test_login_failure_pauses_scheduled_planning_and_only_alerts_admin_once(self):
+        member = Identity(principal="member", projects=frozenset({"p"}))
+        gateway = self.gateway(910, member)
+        ctl = gateway.control(712)
+        _ = schedule(ctl, "p", "login-check", DailySchedule.model_validate({
+            "local_time": "07:00", "timezone": "Australia/Sydney", "task": {"objective": "Make a digest"},
+        }))
+        _ = self.db.project_schedules.update_one({"name": "login-check"}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(self.db, ctl.cfg, ctl.policy, gateway.access))
+        with patch("core.control.Control.refresh_browser_workers", side_effect=WorkerLoginRequired("claude")):
+            self.assertTrue(plan_next(self.db, ctl.cfg, ctl.policy, gateway.access))
+            self.assertFalse(plan_next(self.db, ctl.cfg, ctl.policy, gateway.access))
+        last = document(schedule(ctl, "p", "login-check")["last"])
+        run = string_field(last, "run_id")
+        self.assertEqual(ctl.task("p", run, "status")["status"], "waiting_worker")
+        with patch.object(gateway.bot, "call", return_value={"message_id": 55}) as send:
+            gateway.refresh()
+            gateway.refresh()
+            send.assert_called_once()
+            payload = document(cast(object, send.call_args.args[1]))
+            self.assertEqual(payload["chat_id"], 712)
+            self.assertIn("claude auth login", string_field(payload, "text"))
+            self.assertIn(run, string_field(payload, "text"))
 
     def test_individual_posts_only_send_one_final_after_drive(self):
         gateway = self.gateway(906)

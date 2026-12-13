@@ -39,7 +39,7 @@ from core.resources import default_resource_root, use_resource
 from core.team_policy import digest
 from core.tool_receipts import record
 from tools.linux_runtime import isolated_command, socket_directory
-from tools.orchestrator_mcp.server import serve
+from tools.orchestrator_mcp.stdio import serve
 
 from .inside import PROXY_URL, PUBLIC_SOCKET, origin_socket, relay
 

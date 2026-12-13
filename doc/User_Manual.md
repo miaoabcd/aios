@@ -209,6 +209,10 @@ git check-ignore -v -- .env
 
 Hermes 使用 Claude CLI 或 Codex CLI 规划任务时，主模型和备用模型的推理强度（effort）均为 `medium`。在终端单独启动 CLI 时，仍按该用户自己的设置运行。Hermes 与 Worker 使用独立的配置目录，可以复用宿主账号登录。
 
+**Worker 的 CLI 登录过期怎么办？** 使用宿主登录的 Claude、Codex Worker 平时直接执行。只有 CLI 在开始工作前明确报告令牌过期时，AIOS 才尝试续期。续期成功后自动重试当前调用一次，沿用原任务、模型和推理强度。多个 Worker 共用一份登录时，只需一个实例续期。普通网页的登录失效、限流或 Google Drive 授权问题各自处理。
+
+若续期失败或重试仍提示过期，任务停在 `waiting_worker`。已接入 Telegram 的项目超管会收到私聊，包含 CLI 名称、项目和任务 ID。部署者应使用运行 AIOS 服务的系统账号检查对应 CLI，必要时运行 `claude auth login` 或 `codex login`。登录恢复后，由任务所有者在控制台恢复原任务。有权限操作原任务的 Telegram 用户也可发送 `/resume RUN_ID`。请勿把登录令牌发给 Bot。
+
 **实例、角色、模型分开选择。** Hermes 负责规划与委派。规划模型接收任务目标并决定如何组织工作，Worker 使用本机的原生 CLI 执行具体阶段。同一 CLI 可以登记多个实例，例如两个 Codex 和两个 Claude 分任实现、研究、审核和 QA。实例 ID、支持角色及可用状态以「团队 → 智能体」或 `/agents` 为准。Gemini 是可配置的引擎，已有 Codex 和 Claude 的项目无需为此安装 Gemini。
 
 1. 部署者先在宿主安装、登录要使用的原生 CLI，在部署策略中登记实例及各自的持久 HOME，启用并验证角色。日常成员选择已配置的 Worker 即可。GUI 操作员还需通过对应资源的能力验证。
@@ -337,7 +341,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6157:127.0.0.1:6157 USER@HOST
 | `site_access_revoked`、`site_access_unavailable` | 网站授权已撤销，或项目浏览器配置已不可用，任务已结束 | 查看原申请和当前项目规则。仍需访问时提交新任务 |
 | `dependency_failed` | 前置任务已结束且未满足成功条件，本任务也已结束 | 从详情中的前置任务 ID 查原因，处理后用新请求安排依赖链 |
 | `waiting_master` | 规划工作缺少可用或获准的模型 | 管理员检查主备健康、数据分类和额度。条件恢复后用「恢复」或 `/resume RUN_ID` 继续原任务 |
-| `waiting_worker`、`worker_unavailable` | 没有符合角色、模型、项目名单或工具要求的实例 | 到「智能体」核对实例、角色、GUI 探测和授权，有可用实例后恢复 |
+| `waiting_worker`、`worker_unavailable` | 没有符合要求的实例，或 Worker 登录需要处理 | 如有登录告警，先恢复对应 CLI 登录。否则到「智能体」核对实例、角色、GUI 探测和授权，再恢复原任务 |
 | `waiting_policy` | 已受理任务的资料等级被项目策略拦截 | 管理员核对「模型与数据权限」，条件恢复后用原任务 ID 恢复 |
 | `waiting_budget` | 已达到额度或项目资源限制 | 管理员查看限额与用量。可用额度恢复后，通过「恢复」或 `/resume RUN_ID` 继续 |
 | `pause_requested`、`paused` | 已请求暂停或已在安全检查点暂停 | 等到已暂停再操作。准备好后点「恢复」或发 `/resume RUN_ID` |

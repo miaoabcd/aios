@@ -411,6 +411,8 @@ Hermes 在理解自然语言后通过 MCP `submit_plan` 提交计划，而不是
 
 本地 Python 入口接受受信任的实例表。例如，将 `{"audit": LocalWorker("codex", audit_home, frozenset({"reviewer"}))}` 传给 `workers`，再指定 `reviewer="audit"`，即可让该实例承担本次审核。`LocalWorker` 可从 `workflows.pipeline` 导入。开始跑基线测试前，入口校验两名 Worker 的注册名、允许岗位、HOME 目录和 CLI 可执行文件。登录状态和服务配额由实际 CLI 调用检验。部署者应按各实例隔离环境支持的岗位登记权限。
 
+共用宿主登录的 Worker 在首次调用遇到明确的过期错误时，由 [login_retry](../workers/login_retry.py) 协调 Claude 或 Codex 官方 CLI 续期。控制器检查结构化错误和工具审计记录，有已执行操作的证据时禁止自动重放。成功时在原超时内重试一次，保留两次运行日志。无法恢复时，计划请求停止自动重试，已运行的协作阶段记录 `waiting_login`，任务对外显示 `waiting_worker`。Telegram 根据当前项目权限向超管发送去重告警。恢复原任务后，已完成阶段继续使用已核验结果。
+
 实现 Pydantic 严格 schema（禁止额外字段），验证任务 ID 唯一、依赖存在、DAG 无环、角色与 engine/profile 在允许列表中、任务数及轮次在上限内。路径、权限、超时、工具能力、审批要求、网络及预算由可信控制层根据策略计算，不能由模型自行授权。服务保存 plan revision/hash，分配 run_id 和 thread_id；用稳定请求 ID 去重。工作流模板控制循环，任意计划不得注入可执行 Python/Shell 或修改图定义。
 
 ```mermaid

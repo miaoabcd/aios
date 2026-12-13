@@ -401,6 +401,8 @@ class Gateway:
         self.policy: Management = policy
         self.access: Access = access
         self.bot: Bot = bot
+        for records in (db.team_requests, db.workflow_runs):
+            _ = records.create_index("login_alert.next", sparse=True)
         _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
         _ = db.bot_jobs.create_index([("bot_id", 1), ("chat", 1), ("project", 1), ("run_id", 1)],
                                      partialFilterExpression={"schedule_key": {"$exists": True}}, name="scheduled_final_recipient")
@@ -1393,8 +1395,47 @@ class Gateway:
                 retry = retry or outcome in ("RETRY", "SENDING")
         _ = self.db.editorial_ballots.update_one(guard, {"$set": {field: now + 15}} if retry else {"$unset": {field: ""}})
 
+    def send_login_alerts(self) -> None:
+        """Use the existing delivery ledger even when a schedule has no Telegram owner."""
+        for records, pending in ((self.db.team_requests, True), (self.db.workflow_runs, False)):
+            row = records.find_one({"login_alert.next": {"$lte": time.time()}},
+                                   {"project_id": 1, "login_alert": 1, "binding.project": 1,
+                                    "queue_binding.project": 1, "project": 1}, sort=[("login_alert.next", 1)])
+            if row is None:
+                continue
+            project, run = string_field(row, "project_id"), string_field(row, "_id")
+            alert = document(row["login_alert"])
+            engine = string_field(alert, "engine")
+            guard: Document = {"_id": run, "login_alert.id": alert["id"]}
+            waiting: Document = ({"status": "waiting_worker", "admitted": {"$ne": True}} if pending
+                                 else {"queue.state": "waiting_worker", "queue.login_engine": engine})
+            binding = document(row.get("binding" if pending else "queue_binding", {}))
+            workspace = binding.get("project", row.get("project"))
+            retry = False
+            for chat, actor in self.access.telegram.items():
+                if not actor.admin or actor.service or not chat.isdecimal() or int(chat) <= 0:
+                    continue
+                try:
+                    ctl = self.control(int(chat))
+                    ctl.admin()
+                    if str(ctl.context(project).project) != workspace:
+                        continue
+                except (ValueError, PermissionError, OSError):
+                    continue
+                if not records.find_one({**guard, **waiting}, {"_id": 1}):
+                    break
+                command = "claude auth login" if engine == "claude" else "codex login"
+                text = (f"项目 {project} 的 {engine} 登录未能自动恢复，任务已暂停。"
+                        + f"请在部署账号下检查登录，必要时执行 {command}，然后在控制台恢复原任务。\n任务 {run}")
+                status = self.deliver(f"worker-login/{run}/{alert['id']}/{chat}",
+                                      {"method": "sendMessage", "chat_id": int(chat), "text": text})
+                retry = retry or status == "RETRY"
+            _ = records.update_one(guard, {"$set": {"login_alert.next": time.time() + 10}}
+                                   if retry else {"$unset": {"login_alert": ""}})
+
     def refresh(self) -> None:
         self.send_replies()
+        self.send_login_alerts()
         self.send_weekly_pitches()
         self.send_weekly_pitches(selection_receipt=True)
         for row in self.db.bot_jobs.find(

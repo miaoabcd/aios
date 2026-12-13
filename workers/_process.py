@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Literal
 
 from core.cancellation import cancellation_check
+from core.native_login import WorkerLoginRequired
+from workers.login_retry import active_login, expired, generation, recover
 from workers.mcp import StdioTool
 
 command_wrapper = ContextVar[Callable[[list[str]], list[str]] | None](
@@ -38,6 +41,30 @@ def capture_command(
     timeout: float,
     stdout_name: str,
 ) -> CommandOutput:
+    client = active_login.get()
+    before = generation(client.login) if client else None
+    deadline = time.monotonic() + timeout
+
+    def run(seconds: float) -> CommandOutput:
+        return _capture(command, prompt, workspace, log_root, worker_home, worker_path, seconds, stdout_name)
+
+    output = run(timeout)
+    if (not client or not before or not expired(client.engine, output.stdout_path)
+            or any(path.exists() for path in client.audits)):
+        return output
+    model = command[command.index("--model") + 1] if "--model" in command else None
+    recover(client, before, model, deadline)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorkerLoginRequired(client.engine)
+    retry = run(remaining)
+    if expired(client.engine, retry.stdout_path) and not any(path.exists() for path in client.audits):
+        raise WorkerLoginRequired(client.engine)
+    return retry
+
+
+def _capture(command: list[str], prompt: str, workspace: Path, log_root: Path, worker_home: Path,
+             worker_path: str, timeout: float, stdout_name: str) -> CommandOutput:
     workspace = Path(workspace).resolve(strict=True)
     worker_home = Path(worker_home).resolve(strict=True)
     log_root = Path(log_root).resolve()
