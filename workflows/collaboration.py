@@ -30,6 +30,7 @@ from core.documents import (
     document,
     is_document,
     is_string_list,
+    load_document,
     string_field,
 )
 from core.emergency import action_window, private_state_dir
@@ -163,12 +164,17 @@ def answer_schema(stage: str, delivery: bool) -> type[Answer]:
     return StudyDesign if stage == "design" else DeliveryAnswer if delivery else Answer
 
 
-def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False, stage: str = "") -> Answer:
+def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False, stage: str = "",
+                        linked_posts: tuple[dict[str, str], int] | None = None) -> Answer:
     text = raw.strip()
     opening, _, body = text.partition("\n")
     if opening.rstrip() in {"```json", "```"} and body.endswith("\n```"):
         text = body.removesuffix("\n```")
     schema = answer_schema("design" if design else stage, delivery)
+    if schema is PostReview and linked_posts is not None:
+        from workflows.x_posts import enforce_sources
+
+        return PostReview.model_validate(enforce_sources(load_document(text), *linked_posts))
     return schema.model_validate_json(text)
 
 
@@ -298,6 +304,8 @@ class Collaboration:
                                                  "publish_html": settings.publish_html,
                                                  "post_character_limit": settings.post_character_limit}
                 if settings.review_each_post:
+                    if settings.post_format:
+                        document(initial["editorial_settings"])["post_format"] = settings.post_format
                     initial["source_index_name"] = settings.source_index_name or next(n for n in product.files if source_note(n))
             if product and product.delivery_subfolder:
                 initial["delivery_subfolder"] = product.delivery_subfolder
@@ -1021,6 +1029,7 @@ class Collaboration:
         long_article = editorial and "architect" in document(row["team_roles"])
         settings = document(row.get("editorial_settings", {}))
         post_limit = settings.get("post_character_limit") if "editorial_settings" in row else 260
+        linked_limit = post_limit if per_post and settings.get("post_format") == "x_with_source" and isinstance(post_limit, int) else None
         comparisons: dict[str, list[str]] = {}
         targets: list[str] = []
         post_feedback: list[Document] = []
@@ -1227,7 +1236,17 @@ class Collaboration:
                 material["role_guide"] = str(material["role_guide"]) + "\nPublication language: " + string_field(settings, "language")
             if instruction := document(settings.get("stage_instructions", {})).get(role):
                 material["role_guide"] = str(material["role_guide"]) + "\nProject instructions: " + str(instruction)
-            if per_post and post_limit:
+            if linked_limit:
+                material["role_guide"] = str(material["role_guide"]) + (
+                    f"\nEach post must contain only a body of at most {linked_limit} X-weighted characters, "
+                    + "then one blank line and ONE bare HTTPS source URL on its own last line. No other URLs, "
+                    + "labels or Markdown links. The two newlines and link count as 25 additional characters. "
+                    + "Prefer a dated primary source directly supporting the key claim. Keep all supporting URLs in the source note."
+                    + (" Open that exact URL in the browser, check it is accessible, authoritative and relevant to this post, "
+                       + "and include it verbatim in this post's sources. Request revision if the link or format fails."
+                       if stage.startswith("fact-check-") else "")
+                )
+            elif per_post and post_limit:
                 material["role_guide"] = str(material["role_guide"]) + f"\nMaximum characters per item: {post_limit}."
         if accounts := req.account_reads.get(role):
             from core.accounts import Accounts
@@ -1418,7 +1437,8 @@ class Collaboration:
             park_requested_site()
             if reply.status not in ("completed", "review_received") or not reply.text:
                 raise RecoveryError("Worker produced no successful turn")
-            answer = parse_worker_answer(reply.text, design=stage == "design", delivery=declares, stage=stage)
+            answer = parse_worker_answer(reply.text, design=stage == "design", delivery=declares, stage=stage,
+                                         linked_posts=(texts, linked_limit) if linked_limit else None)
             if isinstance(answer, StudyDesign):
                 first, second = answer.branches
                 permitted = (
@@ -1504,7 +1524,7 @@ class Collaboration:
             if isinstance(answer, PostReview):
                 if {p.filename for p in answer.posts} != {n for n in texts if not source_note(n)}:
                     raise RecoveryError("Expected one independent decision per supplied post")
-                if isinstance(post_limit, int) and any(p.verdict == "pass" and len(texts[p.filename].strip()) > post_limit for p in answer.posts):
+                if not linked_limit and isinstance(post_limit, int) and any(p.verdict == "pass" and len(texts[p.filename].strip()) > post_limit for p in answer.posts):
                     raise RecoveryError(f"Approved post exceeds {post_limit} characters")
             if isinstance(answer, EditorialReview):
                 if answer.charts and "architect" not in document(row["team_roles"]):

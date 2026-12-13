@@ -41,6 +41,7 @@ class EditorialTeam(PolicyModel):
     language: Label | None = Field(default=None, exclude_if=_absent)
     stage_instructions: dict[Literal["operator", "researcher", "architect"], Annotated[str, Field(min_length=1, max_length=1600)]] | None = Field(default=None, exclude_if=_absent)
     post_character_limit: int | None = Field(default=None, strict=True, ge=1, le=120000, exclude_if=_absent)
+    post_format: Literal["x_with_source"] | None = Field(default=None, exclude_if=_absent)
     source_index_name: Annotated[str, Field(pattern=r"^[\w-][\w .-]{0,99}\.md$")] | None = Field(default=None, exclude_if=_absent)
     stage_skills: dict[Literal["operator", "researcher", "architect"], tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
 
@@ -50,6 +51,8 @@ class EditorialTeam(PolicyModel):
             raise ValueError("Illustrated exports require a long article with a designer")
         if self.review_rounds is not None and self.review_each_post:
             raise ValueError("Article review rounds require a long-form editorial product")
+        if self.post_format and (not self.review_each_post or not self.post_character_limit or self.post_character_limit > 255):
+            raise ValueError("Linked X posts require per-item review and a body limit of 1–255 weighted characters")
         if (self.post_character_limit or self.source_index_name) and not self.review_each_post:
             raise ValueError("Post limits and the batch index require per-item review")
         members = [self.writer, self.fact_checker, *([self.designer] if self.designer else [])]

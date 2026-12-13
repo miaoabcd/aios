@@ -35,6 +35,7 @@ from workflows.editorial import Series, verify_series
 from workflows.illustrated import layout
 from workflows.publish_html import render_publish_html
 from workflows.verification import RecoveryError
+from workflows.x_posts import source_issue
 
 URL = "https://example.org/series"
 SERIES = {
@@ -48,6 +49,31 @@ SHAPE = {
     "color": "accent",
     "points": [{"x": 10, "y": 10}, {"x": 70, "y": 53}],
 }
+
+
+class LinkedPostTests(TestCase):
+    def test_weighted_body_and_single_verified_source(self):
+        link = URL + "?id=" + "x" * 320
+        note = f"[Original]({link}) and {URL}/other"
+        for body in ("a" * 250, "汉" * 125, "👩‍💻" * 125, "e\u0301" * 250):
+            with self.subTest(body=body[:5]):
+                self.assertIsNone(source_issue(body + "\r\n\r\n" + link + "\n", note, 250))
+                self.assertIsNotNone(source_issue(body + "a\n\n" + link, note, 250))
+
+    def test_rejects_missing_extra_unmatched_and_malformed_links(self):
+        for text in ("Body", "Body\n" + URL, "Body\n\n[Source](" + URL + ")",
+                     "Body\n\n" + URL + ".", "Body\n\n" + URL + "\nMore",
+                     "Body " + URL + "\n\n" + URL, "\n\n" + URL,
+                     "Body\n\nhttps://127.0.0.1/x", "Body\n\nhttp://example.org/series"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(source_issue(text, text, 250))
+        self.assertIsNotNone(source_issue("Body\n\n" + URL, URL + "-other", 250))
+        with self.assertRaises(ValueError):
+            _ = EditorialTeam(writer="writer", fact_checker="checker", post_format="x_with_source", post_character_limit=250)
+        for limit in (None, 256):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                _ = EditorialTeam(writer="writer", fact_checker="checker", review_each_post=True,
+                                  post_format="x_with_source", post_character_limit=limit)
 
 
 class IllustratedLayoutTests(TestCase):
@@ -144,6 +170,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         separate_folder: bool = False,
         illustrated: bool = False,
         publish_html: bool = False,
+        linked: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -166,7 +193,9 @@ class EditorialRuntimeTests(CollaborationFixture):
         member = EditorialTeam(
             writer="claude", language="Italian",
             stage_instructions={"architect": "Use field journal artwork."},
-            post_character_limit=500 if per_post else None, source_index_name="References.md" if per_post else None,
+            post_character_limit=250 if linked else 500 if per_post else None,
+            post_format="x_with_source" if linked else None,
+            source_index_name="References.md" if per_post else None,
             separate_longform_folder=separate_folder,
             illustrated_pdf=illustrated,
             publish_html=publish_html,
@@ -254,7 +283,9 @@ class EditorialRuntimeTests(CollaborationFixture):
             if stage.startswith("artwork-"):
                 self.assertIn("field journal", string_field(material, "role_guide"))
             if per_post:
-                self.assertIn("500", string_field(material, "role_guide"))
+                self.assertIn("250" if linked else "500", string_field(material, "role_guide"))
+                if linked:
+                    self.assertIn("HTTPS", string_field(material, "role_guide"))
             if scoped_skills:
                 want = {"operator": set(writing_skills), "researcher": {"originality"}, "architect": set[str]()}[string_field(material, "role")]
                 self.assertEqual(set(document(material.get("project_skills", {}))), want)
@@ -288,11 +319,19 @@ class EditorialRuntimeTests(CollaborationFixture):
                 audit = Path(tool.args[tool.args.index("--audit-file") + 1])
                 record(audit, "browser_navigate", URL.encode())
                 record(audit, "browser_snapshot", stage.encode())
+            source = URL + "/story/" + "a" * 280 if linked else URL
             if per_post and stage.startswith("draft-"):
                 names = cast(list[str], material["required_files_this_turn"])
                 self.assertEqual(names, [*posts, "sources.md"] if stage == "draft-1" else ["four.md", "sources.md"])
+                def content(n: str) -> str:
+                    if n == "sources.md":
+                        return source
+                    if not linked or (n == "four.md" and stage == "draft-1"):
+                        return n + stage
+                    body = "a" * 251 if n == "four.md" and stage == "draft-2" else "An opinion"
+                    return body + "\n\n" + source
                 answer["delivery"] = {"kind": "files", "documents": [
-                    {"name": n, "source": "utf8", "content": URL if n == "sources.md" else n + stage} for n in names]}
+                    {"name": n, "source": "utf8", "content": content(n)} for n in names]}
             elif stage.startswith("fact-check-posts-"):
                 draft = "draft-" + stage.split("-")[-1]
                 self.assertNotIn("writing_sample_comparison", previous[draft])
@@ -300,8 +339,8 @@ class EditorialRuntimeTests(CollaborationFixture):
                 reviewed = set(posts) if stage == "fact-check-posts-1" else {"four.md"}
                 self.assertEqual(set(originals), {*reviewed, "sources.md"})
                 self.assertCountEqual(cast(list[str], material["posts_to_review"]), reviewed)
-                verdict = "pass" if stage == "fact-check-posts-3" else "revise"
-                answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": URL,
+                verdict = "pass" if linked or stage == "fact-check-posts-3" else "revise"
+                answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": source,
                               "verdict": verdict if n == "four.md" else "pass", "reason": "Check the date."}
                              for n in originals if n != "sources.md"])
             elif gap_at_start and stage == "draft-1":
@@ -486,6 +525,16 @@ class EditorialRuntimeTests(CollaborationFixture):
                 _ = EditorialTeam.model_validate(invalid)
         with self.assertRaises(ValueError):
             _ = TeamRequest(objective="write an article", rounds=6)
+
+    def test_linked_manual_posts_repair_only_missing_or_oversized_item(self):
+        team = self.run_edition(long=False, archive_rejected=True, per_post=True, linked=True)
+        self.assertEqual(team.proof("fact-check-posts-1")["verdict"], "revise")
+        self.assertIn("250", string_field(team.proof("fact-check-posts-2"), "text"))
+
+    def test_linked_schedule_checks_source_and_preserves_url_on_retry(self):
+        team = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True, linked=True)
+        self.assertIn("HTTPS", string_field(team.proof("fact-check-posts-1"), "text"))
+        self.assertEqual(team.proof("fact-check-posts-3")["verdict"], "pass")
 
     def test_scheduled_posts_pin_approved_versions_and_retry_only_one_rejection(self):
         team = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True, scoped_skills=True)

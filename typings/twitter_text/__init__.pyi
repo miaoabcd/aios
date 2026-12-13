@@ -1,0 +1,6 @@
+class ParsedResult:
+    valid: bool
+    weightedLength: int
+
+def parse_tweet(text: str) -> ParsedResult: ...
+def extract_urls(text: str, extract_urls_without_protocol: bool = True) -> list[str]: ...

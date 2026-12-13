@@ -397,6 +397,12 @@ Telegram 的执行状态与附件投递分别记录。收到「核验暂缓」�
 
 **审核与退稿。** 整篇审核的成品可用 `editorial.review_rounds` 设置总审核次数（1–6，含初审，受工作区部署上限约束），省略则沿用任务设置。最终稿仍需修改时显示 `changes_required`。有设计阶段的文章在资料不足时可先收窄论点，再交来源说明；审核员独立确认后仅归档最终说明和原因。启用 `editorial.archive_rejected` 后，失败正文进入交付位置的 `退稿/`，文件名前缀和正文均标明审核失败。来源说明链接失败稿。仅通过的成稿进入封面制作。
 
+**如何在每篇 X 短帖后附上来源？** 在成品的 `editorial` 中启用 `review_each_post`，将 `post_format` 设为 `"x_with_source"`，并将 `post_character_limit` 设为 1–255 的整数。同步更新制作要求和已保存的计划说明，避免保留旧的字数要求。省略 `post_format` 时沿用普通逐项审核规则。
+
+每篇只写正文，空一行，再单独放一个完整的 HTTPS 网址。正文中不要加其他链接，网址前后不要加标签、Markdown 标记或句号。审核员需要打开该网址，核对它能否直接支持正文的关键事实，并在本篇来源记录中保留相同网址。完整来源索引照常交付。
+
+正文上限按 [X 加权字符规则](https://docs.x.com/fundamentals/counting-characters) 计算。例如上限设为 250，两个换行与一个网址再占 25，全篇最多 275。控制器会检查审核员放行的稿件，若格式、长度或来源匹配有误，该篇进入原有返修流程。已受理的任务保留原有规则。
+
 **逐项审核与 Drive 归档。** 设置 `editorial.review_each_post=true`，在 `files` 中列出固定的 Markdown 稿件和一份来源说明，`schedule_files` 留空。可选的 `editorial.post_character_limit` 限制每篇字符数；省略表示采用任务制作要求。可用 `editorial.source_index_name` 自定义归档的来源索引文件名，省略沿用成品的来源文件名。无论是否需要编辑或设计 Worker，各类成品均可在顶层设置 `delivery_subfolder`，例如 `Reading Briefs`。如果 Drive 开启按日期交付，则路径为 `项目/YYYY-MM-DD/Reading Briefs/`，否则直接位于项目目录下。字段省略时沿用绑定目录及其日期规则。受理后修改配置只影响新任务。旧任务重试沿用原文件 ID 和位置。
 
 管理员可通过项目成品 API 设置 `editorial.stage_skills`，分别用 `operator`（撰稿）、`researcher`（审核）、`architect`（设计）列出项目技能名。普通成品在成品顶层用 `stage_skills` 按 Worker 角色配置。例如 `"stage_skills": {}` 表示各角色都不加载项目技能。省略整个字段时按原方式提供已安装的项目技能。配置了该字段后，缺省角色或空数组表示该角色不加载项目技能。角色名单在任务受理时固定。每次派工时，控制器只把名单里当前已安装的技能说明和文件交给该阶段。可以用 `/skills` 查看整个项目的安装清单。
