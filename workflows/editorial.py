@@ -3,6 +3,7 @@
 import hashlib
 import math
 import re
+from operator import not_
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -47,6 +48,7 @@ class Datum(PolicyModel):
 
 class Series(PolicyModel):
     title: Label
+    after_text: Annotated[str, Field(max_length=180)] = Field(default="", exclude_if=not_)
     unit: Annotated[str, Field(min_length=1, max_length=28)]
     source_url: Annotated[
         str, Field(min_length=9, max_length=1024, pattern=r"^https://[^\s]+$")

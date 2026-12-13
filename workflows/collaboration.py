@@ -294,6 +294,7 @@ class Collaboration:
             if product and product.editorial:
                 settings = product.editorial
                 initial["editorial_settings"] = {"language": settings.language, "stage_instructions": settings.stage_instructions or {},
+                                                 "illustrated_pdf": settings.illustrated_pdf,
                                                  "post_character_limit": settings.post_character_limit}
                 if settings.review_each_post:
                     initial["source_index_name"] = settings.source_index_name or next(n for n in product.files if source_note(n))
@@ -880,6 +881,8 @@ class Collaboration:
         review = EditorialReview.model_validate_json(attachment_bytes(self.ws.root, check_id + ".json", 1_000_000))
         verify_series(review.charts, texts)
         names = [stem + "-cover.png", *(f"{stem}-chart-{i+1}.png" for i in range(len(review.charts)))]
+        if document(row.get("editorial_settings", {})).get("illustrated_pdf") is True:
+            names.append(stem + ".pdf")
         hashes = document(design["hashes"])
         prefix = "deliverables/" + tail + "/"
         if {n.removeprefix(prefix) for n in hashes if n.startswith(prefix)} != set(names):
@@ -1131,6 +1134,12 @@ class Collaboration:
                     + "title, unit, source_url (exact HTTPS URL from the source notes), points (label and numeric value). Use [] otherwise. "
                     + "Each series must have 2–8 comparable verified numbers with a period and units. Never invent data.")
                 material["long_article"] = "architect" in document(row["team_roles"])
+                if settings.get("illustrated_pdf"):
+                    material["role_guide"] = str(material["role_guide"]) + (
+                        " For each chart set after_text to a short unique verbatim excerpt (up to 180 characters) "
+                        "from the body paragraph discussing those data. The chart will appear after that paragraph. "
+                        "Use a descriptive chart title that also works as a caption."
+                    )
                 material["review_schema"] = EditorialReview.model_json_schema()
             else:
                 material["role_guide"] = ("Design an original topic-specific editorial illustration for this reviewed publication. "
@@ -1500,7 +1509,12 @@ class Collaboration:
                     verify_series(answer.charts, texts)
             if isinstance(answer, CoverDesign):
                 stem, title = article(texts)
-                proof_files.extend(render_artwork(self.ws.root / "deliverables" / stage, stem, title, answer.art, charts))
+                assets = render_artwork(self.ws.root / "deliverables" / stage, stem, title, answer.art, charts)
+                proof_files.extend(assets)
+                if settings.get("illustrated_pdf"):
+                    from workflows.illustrated import render_pdf
+
+                    proof_files.append(render_pdf(texts, assets, charts))
             text_only = (editorial and stage.startswith("draft-") and bool(inputs)
                          and bool(audits) and not any(path.exists() for path in audits.values()))
             if text_only:

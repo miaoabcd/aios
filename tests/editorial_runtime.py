@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -18,6 +21,7 @@ from core.project_skills import Package, ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import Agent, TeamRequest
 from core.tool_receipts import record
+from tests.gui import chrome_executable
 from tests.team_runtime import CollaborationFixture
 from tools.telegram_text import readable
 from workers._process import CommandOutput
@@ -27,6 +31,7 @@ from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
 from workflows.drive_delivery import deliver_next
 from workflows.editorial import Series, verify_series
+from workflows.illustrated import layout
 from workflows.verification import RecoveryError
 
 URL = "https://example.org/series"
@@ -41,6 +46,40 @@ SHAPE = {
     "color": "accent",
     "points": [{"x": 10, "y": 10}, {"x": 70, "y": 53}],
 }
+
+
+class IllustratedLayoutTests(TestCase):
+    def test_placement_caption_and_sources_use_only_approved_inputs(self):
+        texts = {
+            "story.md": (
+                "# Heading\n\n[Survey](" + URL + ")\n\nA total of 20 rose to 45.\n\n"
+                + "The second comparison.\n\nConclusion <script>bad()</script> ![remote](https://example.org/x)"
+            ),
+            "sources.md": "Study " + URL,
+        }
+        first = Series.model_validate(SERIES)
+        second = first.model_copy(update={"title": "B & C", "after_text": "second comparison"})
+        with TemporaryDirectory() as root:
+            images = [Path(root) / ("story-" + name + ".png") for name in ("cover", "chart-1", "chart-2")]
+            for path in images:
+                _ = path.write_bytes(b"image")
+            html = layout(texts, images, [second, first])
+            with self.assertRaises(RecoveryError):
+                _ = layout(texts, images[::-1], [second, first])
+        self.assertEqual(html.count("<img "), 3)
+        self.assertEqual(html.count("<figure>"), 2)
+        self.assertEqual(html.count('href="' + URL + '"'), 3)
+        self.assertNotIn("<script>", html)
+        sequence = ["rose to 45", "Participation by year · people", "second comparison",
+                    "B &amp; C · people", "Conclusion", "<section>", "Study "]
+        offsets = [html.index(s) for s in sequence]
+        self.assertEqual(offsets, sorted(offsets))
+
+    def test_pdf_requires_designer_and_is_opt_in(self):
+        with self.assertRaises(ValueError):
+            _ = EditorialTeam(writer="writer", fact_checker="checker", illustrated_pdf=True)
+        team = EditorialTeam(writer="writer", fact_checker="checker", designer="artist")
+        self.assertNotIn("illustrated_pdf", team.model_dump())
 
 
 class EditorialRuntimeTests(CollaborationFixture):
@@ -60,6 +99,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         scoped_skills: bool = False,
         gap_at_start: bool = False,
         separate_folder: bool = False,
+        illustrated: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -84,6 +124,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             stage_instructions={"architect": "Use field journal artwork."},
             post_character_limit=500 if per_post else None, source_index_name="References.md" if per_post else None,
             separate_longform_folder=separate_folder,
+            illustrated_pdf=illustrated,
             fact_checker="codex",
             designer="claude-2" if long else None,
             archive_rejected=archive_rejected, review_each_post=per_post, review_rounds=review_rounds,
@@ -531,12 +572,14 @@ class EditorialRuntimeTests(CollaborationFixture):
         self.assertEqual((entry["number"], entry["title"], entry["ending"]), (2, "Two surveys", "draft-2"))
 
     def test_chart_and_cover_are_bound_to_approved_draft(self):
-        team = self.run_edition(long=True, charts=True, scheduled=True, scoped_skills=True, separate_folder=True)
+        with patch.dict(os.environ, AIOS_CHROMIUM=str(chrome_executable())):
+            team = self.run_edition(long=True, charts=True, scheduled=True, scoped_skills=True, separate_folder=True, illustrated=True)
         files = final_documents(team.ws.root, team.result(), "files")
         self.assertEqual(
             set(files),
-            {"article.md", "sources.md", "article-cover.png", "article-chart-1.png"},
+            {"article.md", "sources.md", "article-cover.png", "article-chart-1.png", "article.pdf"},
         )
+        self.assertTrue(files["article.pdf"][0].read_bytes().startswith(b"%PDF-"))
         with Image.open(files["article-cover.png"][0]) as cover:
             self.assertEqual(cover.size, (1600, 640))
         with Image.open(files["article-chart-1.png"][0]) as chart:
@@ -548,7 +591,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch.object(OAuthGrant, "access", return_value="test"),
             patch.object(DriveProject, "day_folder", return_value="day"),
             patch.object(DriveProject, "longform_folder", return_value="articles") as articles,
-            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d"]),
+            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e"]),
             patch.object(Drive, "upload") as upload,
         ):
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
@@ -573,3 +616,13 @@ class EditorialRuntimeTests(CollaborationFixture):
             set(final_documents(team.ws.root, team.result(), "files")),
             {"article.md", "sources.md", "article-cover.png"},
         )
+
+    def test_manual_illustrated_article_without_chart_keeps_approved_text(self):
+        with patch.dict(os.environ, AIOS_CHROMIUM=str(chrome_executable())):
+            team = self.run_edition(long=True, illustrated=True)
+        files = final_documents(team.ws.root, team.result(), "files")
+        self.assertEqual(set(files), {"article.md", "sources.md", "article-cover.png", "article.pdf"})
+        self.assertEqual(files["article.md"][0].read_text(), "# Two surveys\ndraft-2")
+        _ = files["article.pdf"][0].write_bytes(b"replaced")
+        with self.assertRaises(RecoveryError):
+            _ = team.result()
