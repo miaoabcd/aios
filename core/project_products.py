@@ -27,6 +27,14 @@ def _absent(value: object) -> bool:
 ArticleReviewRounds = Annotated[int, Field(strict=True, ge=1, le=6)]
 
 
+class PinnedSkill(PolicyModel):
+    skill: SkillName
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+RequiredPolish = PinnedSkill
+
+
 class EditorialTeam(PolicyModel):
     writer: Name
     fact_checker: Name
@@ -36,6 +44,7 @@ class EditorialTeam(PolicyModel):
     illustrated_pdf: bool = Field(default=False, strict=True, exclude_if=not_)
     publish_html: bool = Field(default=False, strict=True, exclude_if=not_)
     review_rounds: ArticleReviewRounds | None = Field(default=None, exclude_if=_absent)
+    required_polish: RequiredPolish | None = Field(default=None, exclude_if=_absent)
     # Read previously stored contracts; new products select delivery_subfolder at product level.
     separate_longform_folder: bool = Field(default=False, exclude_if=not_)
     language: Label | None = Field(default=None, exclude_if=_absent)
@@ -47,6 +56,8 @@ class EditorialTeam(PolicyModel):
 
     @model_validator(mode="after")
     def independent(self):
+        if self.required_polish and not (self.designer or self.review_each_post):
+            raise ValueError("Independent polishing requires a designed article or individually reviewed posts")
         if (self.illustrated_pdf or self.publish_html) and (not self.designer or self.review_each_post):
             raise ValueError("Illustrated exports require a long article with a designer")
         if self.review_rounds is not None and self.review_each_post:
@@ -68,6 +79,8 @@ def source_note(name: str) -> bool:
 
 
 class ProjectProduct(PolicyModel):
+    pitch_skill: PinnedSkill | None = Field(default=None, exclude_if=_absent)
+    workspace_copy: bool = Field(default=False, strict=True, exclude_if=not_)
     delivery_subfolder: Label | None = Field(default=None, exclude_if=_absent)
     editorial: EditorialTeam | None = Field(default=None, exclude_if=_absent)
     stage_skills: dict[Role, tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)

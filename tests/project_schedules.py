@@ -27,7 +27,12 @@ from core.project_budget import ProjectLimits
 from core.project_management import Change, Changes, edit_project
 from core.project_models import ProjectModels
 from core.project_overview import project_overview
-from core.project_products import EditorialTeam, ProjectProduct, ProjectProducts
+from core.project_products import (
+    EditorialTeam,
+    PinnedSkill,
+    ProjectProduct,
+    ProjectProducts,
+)
 from core.project_schedules import (
     DailySchedule,
     fire_due,
@@ -37,6 +42,7 @@ from core.project_schedules import (
     set_topic,
     topic_schedules,
 )
+from core.project_skills import Package
 from core.project_workers import ProjectWorkers
 from core.team_policy import TeamRequest
 from tests.control_runtime import ManagementFixture
@@ -270,8 +276,11 @@ class ScheduleTests(ManagementFixture):
 
     def test_project_controls_shared_series_names_and_selection_without_a_designer(self):
         admin = self.control()
+        package = Package.read(b"---\nname: topics\ndescription: Choose topics\n---\nCompare alternatives.", archive=False)
+        _ = admin.install_skill("p", package)
+        pin = PinnedSkill(skill=package.name, sha256=package.checksum())
         product = ProjectProduct(names=("brief",), instructions="Compile a bibliography", files=("bibliography.md",),
-                                 delivery_subfolder="Research")
+                                 delivery_subfolder="Research", pitch_skill=pin)
         catalog = ProjectProducts(topic_series=("library",), products=(product,))
         _ = admin.products("p", catalog)
         key = ProjectWorkers.key("p", admin.context("p").project)
@@ -296,8 +305,10 @@ class ScheduleTests(ManagementFixture):
         self.assertTrue(fire_due(self.db, admin.cfg, admin.policy, access))
         choices = WeeklyPitches(choices=[Pitch(series="library", title=f"Lecture {i}", subject="Books", angle="Bibliography")
                                          for i in range(1, 5)])
-        with patch("core.model_manager.ModelManager.decide", return_value=choices):
+        with patch("core.model_manager.ModelManager.decide", return_value=choices) as decide:
             self.assertTrue(work_next(self.db, admin.cfg, admin.policy, access))
+            brief = cast(list[Document], decide.call_args.args[2]["series"])[0]
+            self.assertEqual(brief["pitch_skill"], {**pin.model_dump(), "instructions": package.files["SKILL.md"].decode()})
         board = self.db.editorial_ballots.find_one({"workspace": key, "series": "library"}) or {}
         self.assertIn("Lecture 4", choose(admin, "p", "/pitches", "library"))
         _ = choose(admin, "p", "/pick", string_field(board, "reference") + " 4")

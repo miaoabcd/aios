@@ -2,6 +2,7 @@
 
 import subprocess
 import time
+import zipfile
 from contextlib import ExitStack
 from typing import Annotated
 
@@ -15,6 +16,7 @@ from core.emergency import EmergencyStop, action_window, epoch, private_state_di
 from core.locks import ResourceBusy, locked
 from core.model_manager import WaitingMaster
 from core.project_budget import ProjectLimitReached
+from core.project_products import ProjectProducts
 from core.project_schedules import (
     MAX_CHOICES,
     DailySchedule,
@@ -180,13 +182,20 @@ def propose(ctl: Control, board: Document, rows: dict[str, Document]) -> Documen
     project = string_field(board, "project")
     team = ctl.team(project, "pitches-" + string_field(board, "_id"))
     briefs: list[Document] = []
+    catalog = ProjectProducts.load(ctl.db, ProjectWorkers.key(project, team.ctx.project))
     grades: set[DataClass] = set()
     for name, row in rows.items():
         spec = DailySchedule.model_validate(row["spec"])
         grades.add(spec.task.data_class)
         prior = history(ctl.db, series_key(row))
-        briefs.append({"series": name, "topic": spec.topic, "delivered": [
-            {k: p[k] for k in ("number", "pitch_title", "subject", "angle")} for p in prior]})
+        brief: Document = {"series": name, "topic": spec.topic, "delivered": [
+            {k: p[k] for k in ("number", "pitch_title", "subject", "angle")} for p in prior]}
+        pin = next((p.pitch_skill for p in catalog.products if spec.product in p.names), None)
+        if pin:
+            with ctl.skill_library(project).require(pin.skill, pin.sha256) as snapshot:
+                guide = document(snapshot.guides[pin.skill])
+                brief["pitch_skill"] = {**pin.model_dump(), "instructions": string_field(guide, "instructions")}
+        briefs.append(brief)
     if len(grades) != 1:
         raise ScheduleConflict("共享选题的资料等级不一致。")
     spec = DailySchedule.model_validate(next(iter(rows.values()))["spec"])
@@ -196,7 +205,8 @@ def propose(ctl: Control, board: Document, rows: dict[str, Document]) -> Documen
         "operation": (f"Propose exactly {count} distinct choices across the listed series, representing every series. "
                      + f"Use only the exact series identifiers. Write concise titles and angles in {language}. Name the specific "
                      + "subject/person, the new question and its connection to earlier delivered issues. Avoid repeating earlier ideas or people "
-                     + "when alternatives fit. Propose questions to investigate, without writing articles or inventing quotes."),
+                     + "when alternatives fit. Apply each series' pitch_skill only to its choice of subjects and angles. "
+                     + "Keep the specified count, language and schema. Propose questions to investigate, without writing articles or inventing quotes."),
         "series": briefs, "week_of": board["day"]}, WeeklyPitches)
     titles = [p.title.casefold().strip() for p in decision.choices]
     if ({p.series for p in decision.choices} != set(rows) or len(titles) != count or len(set(titles)) != count
@@ -313,7 +323,7 @@ def work_next(db: Database[Document], cfg: Config, policy: Management, access: A
                     _ = db.editorial_ballots.update_one(guard, {"$set": changes})
     except (ResourceBusy, EmergencyStop):
         return False
-    except (ValueError, PermissionError, ProjectLimitReached, WaitingMaster, OSError, subprocess.SubprocessError):
+    except (ValueError, PermissionError, ProjectLimitReached, WaitingMaster, OSError, subprocess.SubprocessError, zipfile.BadZipFile):
         attempts = int(str(board.get("attempts", 0))) + 1
         fields: Document = {"attempts": attempts, "next": now + min(3600, 60 * attempts)}
         if attempts >= 3:

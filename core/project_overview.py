@@ -72,9 +72,11 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     return {
         "project": ctx.project_id, "purpose": brief.get("purpose"), "workers": workers,
         "products": [p.names[0] for p in catalog.products],
-        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=({"stage_skills", "stage_instructions"} if not include_skill_catalog else {"stage_instructions"} if model_grade else None))
+        "pitch_skills": {p.names[0]: p.pitch_skill.skill for p in catalog.products if p.pitch_skill and include_skill_catalog},
+        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=({"stage_skills", "stage_instructions", "required_polish"} if not include_skill_catalog else {"stage_instructions"} if model_grade else None))
                             for p in catalog.products if p.editorial},
         "product_folders": {p.names[0]: p.delivery_subfolder for p in catalog.products if p.delivery_subfolder},
+        "workspace_copies": [p.names[0] for p in catalog.products if p.workspace_copy],
         "topic_series": catalog.topic_series,
         "product_files": {p.names[0]: list(p.files) for p in catalog.products},
         "worker_pool": "继承部署池" if roster.workers is None else "项目指定",
@@ -104,9 +106,14 @@ def overview_text(view: Document) -> str:
                  if products else "项目交付品由任务或计划单独指定。")
     for product, folder in document(view.get("product_folders", {})).items():
         lines.append(f"• {product}的交付子目录：{folder}")
+    if copies := view.get("workspace_copies"):
+        lines.append("• 下列成品在 Drive 交付时另存至项目工作区的交付目录：" + "、".join(cast(list[str], copies)))
+    for product, skill in document(view.get("pitch_skills", {})).items():
+        lines.append(f"• {product}由主控使用 {skill} 策划候选题。")
     for product, team in document(view.get("editorial_teams", {})).items():
         staff = document(team)
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"
+                     + (f"每轮送审前必须单独使用 {pin['skill']} 润色本轮正文。" if is_document(pin := staff.get("required_polish")) else "")
                      + (f"最多审核 {staff['review_rounds']} 轮（含初审）。" if staff.get("review_rounds") else "")
                      + (f"通过后由 {staff['designer']} 设计封面，按核准数据绘制必要的图表。" if staff.get("designer") else "")
                      + ("逐篇放行，只返修未通过的稿件；Drive 和 Telegram 仅交付最终结果。" if staff.get("review_each_post") else "")

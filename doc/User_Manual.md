@@ -81,6 +81,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 USER@HOST
 ~/work/agentWorks/<实际目录>/
   workspace/                工作文件和项目 Git 仓库，初始分支 main
     .git/
+    交付/                   启用工作区副本后保存已上传的成品
   artifacts/                运行记录、阶段产物、交付文件
     .project-skills/        通过控制台或 Telegram 安装的项目技能包
   settings/permissions/     配置资源后生成的权限文件
@@ -410,6 +411,22 @@ Telegram 的执行状态与附件投递分别记录。收到「核验暂缓」�
 **逐项审核与 Drive 归档。** 设置 `editorial.review_each_post=true`，在 `files` 中列出固定的 Markdown 稿件和一份来源说明，`schedule_files` 留空。可选的 `editorial.post_character_limit` 限制每篇字符数；省略表示采用任务制作要求。可用 `editorial.source_index_name` 自定义归档的来源索引文件名，省略沿用成品的来源文件名。无论是否需要编辑或设计 Worker，各类成品均可在顶层设置 `delivery_subfolder`，例如 `Reading Briefs`。如果 Drive 开启按日期交付，则路径为 `项目/YYYY-MM-DD/Reading Briefs/`，否则直接位于项目目录下。字段省略时沿用绑定目录及其日期规则。受理后修改配置只影响新任务。旧任务重试沿用原文件 ID 和位置。
 
 管理员可通过项目成品 API 设置 `editorial.stage_skills`，分别用 `operator`（撰稿）、`researcher`（审核）、`architect`（设计）列出项目技能名。普通成品在成品顶层用 `stage_skills` 按 Worker 角色配置。例如 `"stage_skills": {}` 表示各角色都不加载项目技能。省略整个字段时按原方式提供已安装的项目技能。配置了该字段后，缺省角色或空数组表示该角色不加载项目技能。角色名单在任务受理时固定。每次派工时，控制器只把名单里当前已安装的技能说明和文件交给该阶段。可以用 `/skills` 查看整个项目的安装清单。
+
+**如何为周选题指定策划技能？** 超级用户在对应成品的顶层配置 `pitch_skill`，填写项目已安装技能的 `skill` 和 `sha256`，获取方式同下。主控生成候选时核对该版本，仅读取技能正文。主题、候选数、语言和成员选择规则不变。该字段不会把技能加入撰稿和审核名单。缺失或校验不通过时不会绕过技能生成候选。按原流程重试，修复后可用 `/pitches retry <系列>`。已生成的候选不会仅因修改成品设置而重写。
+
+**怎样保留本地成品副本？** 有 Drive 绑定的项目可按成品开启。先在项目 `workspace/.git/info/exclude` 另起一行加入 `/交付/`，用 `git check-ignore -v -- 交付/示例.md` 确认。超级用户在成品顶层设置 `"workspace_copy": true`，默认关闭。新任务的每份文件上传成功后，控制器另存独立副本到 `workspace/交付/`，沿用 Drive 的日期、成品子目录和退稿分类。打开工作区副本修改不会改动原始证据或 Drive。相同内容复用，同名不同内容在文件名后附加内容摘要。单篇重试后旧的本地退稿和来源索引可能仍在，请按回执的 `google_drive.workspace_files` 查看本次文件。不会删除手工编辑的本地文件。
+
+工作区须为项目自己的 Git 仓库，目标文件须被 Git 忽略。复制失败时 Drive 上传结果仍有效，查看 `google_drive.workspace_error` 并检查磁盘和目录权限。只有已上传的成品走此路径。未绑定 Drive 的任务及未上传的文件仍在项目 `artifacts/` 下。旧任务和平台外手工上传的文件不会自动补录。
+
+**怎样让正文每次送审前都必须润色？** 对逐篇审核的短帖批次或配有设计师的长文，超级用户可设置 `editorial.required_polish`。省略该字段时沿用原流程。启用步骤如下。
+
+1. 从 `GET /projects/{project}/skills` 的 `installed` 中选择项目技能，复制该条的 `name` 和 `sha256`。校验值覆盖整个安装包。
+2. 读取 `GET /projects/{project}/products`，保留其他成品与设置。给目标成品的 `editorial` 添加 `required_polish` 对象，将名称填入 `skill`，将 64 位小写十六进制校验值填入 `sha256`。若只想在独立润色时使用该技能，显式设置 `stage_skills` 并从普通撰稿名单中移除它。
+3. 将完整配置发到 `PUT /projects/{project}/products`，回读确认。升级技能时同步更新校验值。已受理任务仍使用原先指定的版本。
+
+新受理的手动和定时任务中，每轮有正文时，作者都要额外调用一次模型，单独加载指定技能。长文处理全文并核对主标题和网址。短帖每轮一次批量处理当轮的所有正文，返修和单篇重试只处理返回的编号。控制器保留来源说明，分离并原样接回格式正确的文末来源链接，核对每篇文件名及对应正文。每轮润色禁用浏览器和桌面工具，润色完成后再独立审核。缺少技能、版本不符、调用明确失败或返回的正文不合格时，任务以 `polish_failed` 结束并释放名额，既不送审也不上传退稿。修好设置后重新提交。只提交证据不足说明时没有正文可润色，该说明只能进入补写或证据不足的退稿流程。
+
+在任务执行记录中查找 `draft-polished-N` 及其回执。回执记录技能包、输入和输出正文的 SHA-256。润色前后可以逐字相同。审核、设计、正式交付和最终退稿均核对对应版本。平台外手工修改文件不会自动触发新任务，改稿须重新提交走完整流程。
 
 定时计划可在 Web 的「项目成品」中选定类型，或在计划 API 中保存 `product` 和 `task.deliverable_kind="files"`。Telegram 建立计划可在可选资料等级后加 `product:短帖`，接着写任务说明。已有成品目录的项目会拒绝目录之外的正式交付。未绑定 Drive 的项目仍可在本地完成任务。
 

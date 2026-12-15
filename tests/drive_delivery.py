@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
@@ -42,9 +43,37 @@ from workflows.deliverables import (
 )
 from workflows.drive_delivery import deliver_next
 from workflows.verification import RecoveryError
+from workflows.workspace_delivery import save_copy
 
 
 class DocumentTests(WorkspaceTest):
+    def test_workspace_copies_are_ignored_independent_and_never_overwrite_edits(self):
+        project = self.root / "workspace"
+        _ = subprocess.run(["git", "init", "-q", str(project)], check=True)
+        original = self.root / "article.md"
+        _ = original.write_text("final")
+        sha = hashlib.sha256(original.read_bytes()).hexdigest()
+        layout: Document = {"day": "2026-12-15", "delivery_subfolder": "Articles"}
+        with self.assertRaises(subprocess.CalledProcessError):
+            _ = save_copy(project, layout, original.name, original, sha)
+        _ = (project / ".git/info/exclude").write_text("/交付/\n")
+        dest = project / save_copy(project, layout, original.name, original, sha)
+        self.assertEqual(dest, project / "交付/2026-12-15/Articles/article.md")
+        self.assertFalse(dest.samefile(original))
+        _ = dest.write_text("my changes")
+        other = project / save_copy(project, layout, original.name, original, sha)
+        self.assertEqual(other, project / save_copy(project, layout, original.name, original, sha))
+        self.assertEqual(other.read_text(), "final")
+        self.assertEqual(dest.read_text(), "my changes")
+        with self.assertRaises(ValueError):
+            _ = save_copy(project, layout, "../elsewhere", original, sha)
+        with self.assertRaises(ValueError):
+            _ = save_copy(project, layout, "wrong.md", original, "0"*64)
+        (dest.parent / "退稿").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(OSError):
+            _ = save_copy(project, layout, "rejected.md", original, sha, rejected=True)
+        self.assertFalse((self.root / "rejected.md").exists())
+
     def test_post_replacement_checks_previous_version_and_replays_committed_update(self):
         output = self.root / "post.md"
         _ = output.write_text("verified post")

@@ -1502,6 +1502,9 @@ class Gateway:
                         terminal = True
                         reply = _command_reply(address, "/result", report, raw=row.get("raw_reply") is True,
                                                as_document=row.get("raw_reply") is True, run=ctx.run_id)
+                    elif report.get("status") == "polish_failed":
+                        terminal = final_result = True
+                        reply = _command_reply(address, "/result", report, raw=row.get("raw_reply") is True, run=ctx.run_id)
                     elif report.get("status") == "changes_required" and report.get("mode") == "editorial":
                         drive = report.get("google_drive")
                         archiving = is_document(drive) and drive.get("review_status") == "rejected" and drive.get("state") in ("pending", "retry")

@@ -138,7 +138,9 @@ class DriveProject:
             return None
         binding = FolderBinding(connection=string_field(row, "connection"), folder=string_field(row, "folder"))
         delivery: Document = {"binding": binding.model_dump(), "state": "pending", "next": 0}
-        intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1, "delivery_subfolder": 1, "source_index_name": 1}) or {}
+        intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1, "delivery_subfolder": 1, "source_index_name": 1, "workspace_copy": 1}) or {}
+        if intake.get("workspace_copy") is True:
+            delivery["workspace_copy"] = True
         for field in ("delivery_subfolder", "source_index_name"):
             if field in intake:
                 delivery[field] = intake[field]

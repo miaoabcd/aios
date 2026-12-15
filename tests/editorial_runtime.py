@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +18,7 @@ from pydantic import SecretStr
 from core.agent_registry import Registry
 from core.documents import Document, document, load_document, string_field
 from core.google_drive import Drive, DriveError, DriveProject, OAuthGrant
-from core.project_products import EditorialTeam, ProjectProduct
+from core.project_products import EditorialTeam, ProjectProduct, RequiredPolish
 from core.project_skills import Package, ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import Agent, TeamRequest
@@ -100,7 +101,7 @@ class IllustratedLayoutTests(TestCase):
             self.assertEqual(page.locator("img").count(), 3)
             self.assertEqual(page.locator("figure .asset").first.get_attribute("download"), "story-chart-2.png")
             page.locator('[data-copy="all"]').click()
-            _ = page.wait_for_function('document.querySelector("output").textContent.startsWith("已复制")')
+            page.locator("output").filter(has_text="已复制正文").wait_for()
             copied = cast(str, page.evaluate('navigator.clipboard.readText()'))
             self.assertLess(copied.index("rose to 45"), copied.index("Participation by year"))
             self.assertLess(copied.index("Participation by year"), copied.index("Another comparison"))
@@ -171,6 +172,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         illustrated: bool = False,
         publish_html: bool = False,
         linked: bool = False,
+        polish: str = "",
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -189,7 +191,10 @@ class EditorialRuntimeTests(CollaborationFixture):
         )
         (self.root / "art").mkdir()
         posts = ("one.md", "two.md", "three.md", "four.md", "five.md")
-        writing_skills = ("polish", "openings") if long else ("polish",)
+        writing_skills = ("trends",) if polish and per_post else ("openings",) if polish else ("polish", "openings") if long else ("polish",)
+        art_skills = ("visuals",) if long and polish else ()
+        package = Package.read(b"---\nname: copyedit\ndescription: Revise\n---\nEdit prose.", archive=False)
+        required = RequiredPolish(skill=package.name, sha256=package.checksum()) if polish else None
         member = EditorialTeam(
             writer="claude", language="Italian",
             stage_instructions={"architect": "Use field journal artwork."},
@@ -199,13 +204,15 @@ class EditorialRuntimeTests(CollaborationFixture):
             separate_longform_folder=separate_folder,
             illustrated_pdf=illustrated,
             publish_html=publish_html,
+            required_polish=required,
             fact_checker="codex",
             designer="claude-2" if long else None,
             archive_rejected=archive_rejected, review_each_post=per_post, review_rounds=review_rounds,
-            stage_skills={"operator": writing_skills, "researcher": ("originality",)} if scoped_skills else None,
+            stage_skills={"operator": writing_skills, "researcher": ("originality",), "architect": art_skills} if scoped_skills else None,
         )
         product = ProjectProduct(
             names=("article",),
+            workspace_copy=bool(polish and per_post),
             instructions="Write one post",
             files=(*posts, "sources.md") if per_post else ("article.md", "sources.md"),
             schedule_files=() if per_post else ("article.md", "sources.md"),
@@ -213,9 +220,17 @@ class EditorialRuntimeTests(CollaborationFixture):
             editorial=member,
         )
         team = Collaboration(self.db, self.cfg.context("p", "edition"), policy)
+        if product.workspace_copy:
+            _ = subprocess.run(["git", "init", "-q", str(team.ctx.project)], check=True)
+            _ = (team.ctx.project / ".git/info/exclude").write_text("/交付/\n")
+        if polish and polish != "missing":
+            library = ProjectSkills("p", team.ctx.project, team.ctx.artifact_root)
+            if polish == "wrong":
+                package.files["SKILL.md"] += b" Different revision."
+            _ = library.install(package, "tester")
         if scoped_skills:
             library = ProjectSkills("p", team.ctx.project, team.ctx.artifact_root)
-            for skill in ("polish", "openings", "originality", "unassigned"):
+            for skill in ("polish", "openings", "originality", "unassigned", "trends", "visuals"):
                 guide = f"---\nname: {skill}\ndescription: Check {skill}\n---\nInstructions for {skill}."
                 files = {"SKILL.md": guide.encode(), "references/note.txt": skill.encode()}
                 if skill == "openings":
@@ -254,6 +269,8 @@ class EditorialRuntimeTests(CollaborationFixture):
             _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.editorial.separate_longform_folder": ""}})
         if scoped_skills:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$set": {"products.0.editorial.stage_skills": {"architect": ["unassigned"]}}})
+        if polish:
+            _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.editorial.required_polish": ""}})
         effective_rounds = req.rounds if review_rounds is None else min(review_rounds, limits.get(key, policy.max_rounds))
         if review_rounds is not None:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$set": {"products.0.editorial.review_rounds": 1}})
@@ -262,6 +279,9 @@ class EditorialRuntimeTests(CollaborationFixture):
         self.assertEqual(team.intent(original), req)
         self.assertEqual(req.mode, "editorial")
         stages: list[str] = []
+
+        def reviewed_stage(number: int) -> str:
+            return f"draft-polished-{number}" if polish and not (gap_at_start and number == 1) else f"draft-{number}"
 
         def turn(
             agent: Agent,
@@ -275,10 +295,36 @@ class EditorialRuntimeTests(CollaborationFixture):
             **_options: object,
         ) -> WorkerReply:
             material = load_document(prompt)
-            if serial:
-                self.assertEqual(material["series_episode"], episode)
             stage = string_field(material, "stage")
             stages.append(stage)
+            if stage.startswith("draft-polished-"):
+                self.assertFalse(tools)
+                self.assertEqual(agent.home, policy.agents["claude"].home)
+                self.assertEqual(set(document(material["project_skills"])), {"copyedit"})
+                self.assertNotIn("objective", material)
+                self.assertNotIn("verified_inputs", material)
+                self.assertFalse(any(_cwd.iterdir()))
+                if per_post:
+                    items = cast(list[Document], material["posts"])
+                    self.assertCountEqual([it["filename"] for it in items], posts if stage.endswith("-1") else ["four.md"])
+                    self.assertNotIn(URL, str(items))
+                    self.assertIn("250", string_field(material, "role_guide"))
+                    for item in items:
+                        item["body"] = "Edited " + string_field(item, "body")
+                    if polish == "invalid":
+                        items[1] = items[0]
+                    output = logs / (stage + "-output")
+                    _ = output.write_text(json.dumps({"posts": items[::-1]}))
+                    return WorkerReply(CommandOutput(0, output, output), "completed", output.read_text())
+                body = string_field(material, "article")
+                self.assertTrue(body.endswith(stage.replace("draft-polished-", "draft-")))
+                output = logs / (stage + "-output")
+                _ = output.write_text(json.dumps({"markdown": body + (URL if polish == "invalid" else " edited")}))
+                if polish == "failed":
+                    return WorkerReply(CommandOutput(1, output, output), "process_failed")
+                return WorkerReply(CommandOutput(0, output, output), "completed", output.read_text())
+            if serial:
+                self.assertEqual(material["series_episode"], episode)
             self.assertIn("Italian", string_field(material, "role_guide"))
             if stage.startswith("artwork-"):
                 self.assertIn("field journal", string_field(material, "role_guide"))
@@ -287,13 +333,13 @@ class EditorialRuntimeTests(CollaborationFixture):
                 if linked:
                     self.assertIn("HTTPS", string_field(material, "role_guide"))
             if scoped_skills:
-                want = {"operator": set(writing_skills), "researcher": {"originality"}, "architect": set[str]()}[string_field(material, "role")]
+                want = {"operator": set(writing_skills), "researcher": {"originality"}, "architect": set(art_skills)}[string_field(material, "role")]
                 self.assertEqual(set(document(material.get("project_skills", {}))), want)
                 if stage.startswith("artwork-"):
                     self.assertNotIn("objective", material)
                     self.assertNotIn("project_context", material)
                     self.assertEqual(material["approved_heading"], "Two surveys")
-                    self.assertEqual(material["approved_article"], "# Two surveys\n" + f"draft-{pass_at}")
+                    self.assertEqual(material["approved_article"], "# Two surveys\n" + f"draft-{pass_at}" + (" edited" if polish else ""))
                     self.assertEqual(material["approved_charts"], [SERIES] if charts else [])
                 else:
                     self.assertCountEqual(cast(list[str], document(material["project_context"])["skills"]), want)
@@ -313,6 +359,8 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertIn(last_check, string_field(previous[last_check], "text"))
             article_heading = "# Two surveys" + ("\nPart 2\n" if serial and stage.endswith("-2") else "")
             for tool in tools.values():
+                if polish and not gap_at_start and stage == "draft-2":
+                    continue  # Pure text revision, based on the prior polished draft and review.
                 if per_post and stage.startswith("draft-") and stage != "draft-1":
                     self.assertIn("revision_sources", material)
                     continue
@@ -333,11 +381,16 @@ class EditorialRuntimeTests(CollaborationFixture):
                 answer["delivery"] = {"kind": "files", "documents": [
                     {"name": n, "source": "utf8", "content": content(n)} for n in names]}
             elif stage.startswith("fact-check-posts-"):
-                draft = "draft-" + stage.split("-")[-1]
+                draft = reviewed_stage(int(stage.split("-")[-1]))
                 self.assertNotIn("writing_sample_comparison", previous[draft])
                 originals = document(previous[draft]["draft_documents"])
                 reviewed = set(posts) if stage == "fact-check-posts-1" else {"four.md"}
                 self.assertEqual(set(originals), {*reviewed, "sources.md"})
+                if polish:
+                    self.assertEqual(originals["sources.md"], source)
+                    self.assertTrue(all(string_field(originals, n).startswith("Edited ") for n in reviewed))
+                    if stage != "fact-check-posts-1":
+                        self.assertTrue(string_field(originals, "four.md").endswith("\n\n" + source))
                 self.assertCountEqual(cast(list[str], material["posts_to_review"]), reviewed)
                 verdict = "pass" if linked or stage == "fact-check-posts-3" else "revise"
                 answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": source,
@@ -363,7 +416,7 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertEqual(len(tools), 1)
                 if stage == "draft-2":
                     self.assertIn("fact-check-1", previous)
-                    self.assertIn("draft-1", previous)
+                    self.assertIn(reviewed_stage(1), previous)
                     if serial:
                         finding = "No article was supplied" if gap_at_start else "Add the series label Part 2"
                         self.assertIn(finding, string_field(previous["fact-check-1"], "text"))
@@ -381,14 +434,14 @@ class EditorialRuntimeTests(CollaborationFixture):
             elif stage.startswith("fact-check-"):
                 self.assertEqual(agent.engine, "codex")
                 self.assertEqual(len(tools), 1)
-                draft = "draft-" + stage[-1]
+                draft = reviewed_stage(int(stage[-1]))
                 if long and scoped_skills:
                     self.assertEqual(previous[draft]["writing_sample_comparison"], {
                         "used": ["https://example.org/actually-used"], "available": ["https://example.org/example-essay"]})
                     self.assertNotIn("openings", document(material["project_skills"]))
                 self.assertEqual(
                     document(previous[draft]["draft_documents"])["article.md"],
-                    article_heading + "\n" + draft,
+                    article_heading + "\ndraft-" + stage[-1] + (" edited" if polish else ""),
                 )
                 answer["verdict"] = (
                     "pass" if passes and (stage == f"fact-check-{pass_at}" or serial) else "revise"
@@ -403,7 +456,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             else:
                 self.assertEqual(agent.home, policy.agents["claude-2"].home)
                 self.assertFalse(tools)
-                self.assertEqual(set(previous), set[str]() if scoped_skills else {f"draft-{pass_at}", f"fact-check-{pass_at}"})
+                self.assertEqual(set(previous), set[str]() if scoped_skills else {reviewed_stage(pass_at), f"fact-check-{pass_at}"})
                 answer["art"] = {
                     "palette": "forest",
                     "composition": "art-left",
@@ -423,6 +476,14 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch("workflows.collaboration.run_turn", side_effect=turn),
         ):
             _ = team.submit(req, self.cfg.tool_servers()["p"])
+            if polish in ("missing", "wrong", "failed", "invalid"):
+                self.assertEqual(self.dispatch(team), "polish_failed")
+                self.assertEqual(stages, ["draft-1", "draft-polished-1"] if polish in ("failed", "invalid") else ["draft-1"])
+                self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+                self.assertEqual(team.status()["scheduler"], "done")
+                self.assertIn("本轮未送审，未上传", readable("/result", team.result()))
+                self.assertEqual(document(team.status()["google_drive"])["state"], "not_delivered")
+                return team
             self.assertEqual(self.dispatch(team), "completed" if passes or per_post else "changes_required")
             if per_post:
                 first = team.result()
@@ -456,14 +517,64 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertEqual([c.args[:3] for c in replace.call_args_list],
                                      [("d", "day", "04-four.md"), ("notes", "day", "References.md")])
                 final = team.result()
+                if product.workspace_copy:
+                    drive = document(final["google_drive"])
+                    self.assertIsNone(drive["workspace_error"])
+                    saved = [team.ctx.project / n for n in cast(list[str], drive["workspace_files"])]
+                    self.assertEqual(len(saved), 6)
+                    self.assertEqual(saved[3].read_text(), (team.ws.root / "deliverables/draft-polished-3/four.md").read_text())
+                    self.assertIn("04 · four · 通过", saved[-1].read_text())
                 self.assertIn("5/5 篇通过", readable("/result", final))
-                self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])], ["draft-1", "draft-1", "draft-1", "draft-3", "draft-1"])
-                self.assertEqual(stages, ["draft-1", "fact-check-posts-1", "draft-2", "fact-check-posts-2", "draft-3", "fact-check-posts-3"])
+                self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])],
+                                 [reviewed_stage(i) for i in (1, 1, 1, 3, 1)])
+                self.assertEqual(stages, [stage for i in range(1, 4) for stage in
+                                         dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-posts-{i}"])])
                 return team
         last = pass_at if passes else 1 if gap_at_start else effective_rounds
-        expected = [f"{stage}-{i}" for i in range(1, last + 1) for stage in ("draft", "fact-check")]
+        expected = [name for i in range(1, last + 1) for name in dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-{i}"])]
         self.assertEqual(stages, expected + ([f"artwork-{last}"] if long and passes else []))
         return team
+
+    def test_required_polish_precedes_every_review_and_binds_final_copy(self):
+        team = self.run_edition(long=True, polish="required", scoped_skills=True, publish_html=True)
+        result = team.result()
+        self.assertEqual(result["reviewed_draft"], "draft-polished-2")
+        self.assertTrue(team.proof("draft-2")["text_only_revision"])
+        files = final_documents(team.ws.root, result, "files")
+        self.assertEqual(files["article.md"][0].read_text(), "# Two surveys\ndraft-2 edited")
+        self.assertEqual(files["sources.md"][0].read_text(), URL)
+        self.assertIn("draft-2 edited", files["article-publish.html"][0].read_text())
+        receipt = team.ws.root / "draft-polished-2-receipt.json"
+        data = load_document(receipt.read_bytes())
+        self.assertEqual(data["skill"], "copyedit")
+        self.assertEqual(data["output_sha256"], files["article.md"][1])
+        self.assertNotEqual(data["input_sha256"], data["output_sha256"])
+        receipt.unlink()
+        with self.assertRaises(RecoveryError):
+            _ = team.result()
+
+    def test_required_polish_binds_scheduled_rejected_copy(self):
+        team = self.run_edition(long=True, polish="required", scheduled=True, passes=False, archive_rejected=True)
+        self.assertIn("draft-2 edited", team.rejected_edition()[0]["article.md"])
+        _ = (team.ws.root / "deliverables/draft-polished-2/article.md").write_text("changed")
+        with self.assertRaises(RecoveryError):
+            _ = team.rejected_edition()
+
+    def test_missing_polish_blocks_review(self):
+        _ = self.run_edition(long=True, polish="missing", archive_rejected=True)
+
+    def test_changed_polish_blocks_review(self):
+        _ = self.run_edition(long=True, polish="wrong")
+
+    def test_failed_polish_blocks_review(self):
+        _ = self.run_edition(long=True, polish="failed")
+
+    def test_polish_cannot_insert_a_link_before_review(self):
+        _ = self.run_edition(long=True, polish="invalid")
+
+    def test_only_source_gap_skips_polish_until_article_exists(self):
+        team = self.run_edition(long=True, polish="required", scheduled=True, gap_at_start=True, serial=True)
+        self.assertEqual(team.result()["reviewed_draft"], "draft-polished-2")
 
     def test_confirmed_gap_archives_only_final_note_without_artwork(self):
         team = self.run_edition(long=True, passes=False, gap_at_start=True, archive_rejected=True, review_rounds=6, separate_folder=True)
@@ -525,6 +636,21 @@ class EditorialRuntimeTests(CollaborationFixture):
                 _ = EditorialTeam.model_validate(invalid)
         with self.assertRaises(ValueError):
             _ = TeamRequest(objective="write an article", rounds=6)
+
+    def test_polished_batch_and_single_retry_bind_exact_reviewed_files(self):
+        team = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                                scoped_skills=True, polish="required")
+        receipt = team.ws.root / "draft-polished-3-receipt.json"
+        self.assertEqual(set(document(load_document(receipt.read_bytes())["posts"])), {"four.md"})
+        _ = receipt.write_text("{}")
+        with self.assertRaises(RecoveryError):
+            _ = team.result()
+
+    def test_duplicate_polished_post_blocks_review_and_upload(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, polish="invalid")
+
+    def test_missing_post_skill_blocks_review_and_upload(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, polish="missing")
 
     def test_linked_manual_posts_repair_only_missing_or_oversized_item(self):
         team = self.run_edition(long=False, archive_rejected=True, per_post=True, linked=True)

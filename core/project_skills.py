@@ -303,6 +303,23 @@ class ProjectSkills:
         path.unlink()
 
     @contextmanager
+    def require(self, name: str, sha256: str) -> Generator[WorkerSkills, None, None]:
+        # Check the actual mounted snapshot, even if the catalog changed after admission.
+        with self.activate([name]):
+            snapshot = active_skills.get()
+            if not snapshot or name not in snapshot.guides:
+                raise SkillError(f"缺少必需的项目技能 {name}。")
+            root = snapshot.directory / name
+            files = {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
+            package = Package.from_files(
+                {key: path.read_bytes() for key, path in files.items()},
+                frozenset(key for key, path in files.items() if path.stat().st_mode & 0o111),
+            )
+            if package.name != name or package.checksum() != sha256:
+                raise SkillError(f"项目技能 {name} 与指定版本不符。")
+            yield snapshot
+
+    @contextmanager
     def activate(self, selected: Collection[str] | None = None) -> Generator[None, None, None]:
         with ExitStack() as stack:
             snapshot: WorkerSkills | None = None

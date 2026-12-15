@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -32,6 +33,7 @@ from core.team_policy import Management, TeamRequest, digest
 from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
 from workflows.verification import RecoveryError
+from workflows.workspace_delivery import save_copy
 
 
 def due_deliveries() -> Document:
@@ -86,6 +88,9 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
             ):
                 return False
             delivery = document(current["drive_delivery"])
+            if delivery.get("workspace_copy") is True:
+                delivery["workspace_files"] = []
+                delivery["workspace_error"] = None
             outcome: Document
             try:
                 binding = FolderBinding.model_validate(delivery["binding"])
@@ -125,6 +130,8 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
                         "state": "uploaded" if files else "no_documents",
                         "files": files,
                     }
+                    if delivery.get("workspace_copy") is True:
+                        outcome.update(workspace_files=delivery["workspace_files"], workspace_error=delivery["workspace_error"])
             except EmergencyStop:
                 raise
             except AuthorizationExpired as exc:
@@ -159,6 +166,17 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
         return False
 
 
+def _copy(team: Collaboration, delivery: Document, name: str, path: Path, sha: str, rejected: bool) -> None:
+    if delivery.get("workspace_copy") is not True:
+        return
+    try:
+        dest = save_copy(team.ctx.project, delivery, name, path, sha, rejected=rejected)
+        delivery["workspace_files"] = [*TypeAdapter(list[str]).validate_python(delivery.get("workspace_files", [])), dest]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Don't repeat a successful external write because a local path is unavailable.
+        delivery["workspace_error"] = "工作区副本未全部保存，请检查交付目录、Git 忽略规则和磁盘空间。"
+
+
 def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBinding, delivery: Document) -> list[Document]:
     result = team.result()
     reviews = TypeAdapter(list[Document]).validate_python(result["post_reviews"])
@@ -188,6 +206,7 @@ def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBin
                     drive.replace_markdown(ident, folder, name, path, sha, prior)
             else:
                 drive.upload(ident, folder, name, path, sha)
+            _copy(team, delivery, name, path, sha, folder != day)
             files.append(item)
         index_name = str(delivery.get("source_index_name", "热点与来源.md"))
         notes = ["# " + Path(index_name).stem]
@@ -311,6 +330,7 @@ def transfer(
                 _ = path.write_bytes(content)
                 sha256 = hashlib.sha256(content).hexdigest()
             drive.upload(ident, rejected_folder if is_rejection else folder, name, path, sha256)
+            _copy(team, delivery, name, path, sha256, is_rejection)
             files.append(
                 {"name": name, "url": "https://drive.google.com/open?id=" + ident}
             )

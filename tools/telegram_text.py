@@ -69,6 +69,8 @@ def readable(cmd: str, value: object) -> str:
         return overview_text(value)
     if cmd == "/use" and "project" in value:
         return f"已切换到项目 {value['project']}。"
+    if cmd in ("/status", "/result") and value.get("status") == "polish_failed":
+        return f"正文润色失败。本轮未送审，未上传。{value.get('reason', '')}\n任务 {value['run_id']}"
     if cmd in ("/result", "/status") and isinstance(value.get("post_reviews"), list):
         posts = cast(list[Document], value["post_reviews"])
         drive = document(value["google_drive"]) if is_document(value.get("google_drive")) else {}
@@ -88,6 +90,8 @@ def readable(cmd: str, value: object) -> str:
             lines.append(str(files["sources"].get("name", "来源索引")) + " " + str(files["sources"]["url"]))
         elif drive:
             lines.append("Drive 交付：" + str(drive.get("error") or drive.get("state")))
+        if drive.get("workspace_error"):
+            lines.append(str(drive["workspace_error"]))
         return "\n".join(lines)
     if cmd in ("/result", "/status") and value.get("status") == "changes_required" and value.get("mode") == "editorial":
         feedback = value.get("feedback")
@@ -98,6 +102,8 @@ def readable(cmd: str, value: object) -> str:
             state = drive.get("state")
             if state == "uploaded":
                 lines.extend(["退稿已归档到 Google Drive", _plain(drive.get("files", []))])
+                if drive.get("workspace_error"):
+                    lines.append(str(drive["workspace_error"]))
             elif state in ("pending", "retry"):
                 lines.append("退稿等待上传到 Google Drive。")
             else:
@@ -119,6 +125,8 @@ def readable(cmd: str, value: object) -> str:
         drive = value.get("google_drive")
         if is_document(drive) and drive.get("files"):
             texts.append("Drive 交付\n" + _plain(drive["files"]))
+            if drive.get("workspace_error"):
+                texts.append(str(drive["workspace_error"]))
         return "\n\n".join(texts) or "任务已完成，成果材料已核验。"
     if cmd == "/result" and value.get("status") == "review_received":
         return "修复已审核。\n" + _plain({k: value[k] for k in ("review", "tests", "patch") if k in value})
