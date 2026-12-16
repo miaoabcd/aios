@@ -71,6 +71,7 @@ class Arguments(argparse.Namespace):
     display: int | None = None
     authority: Path | None = None
     persistent: bool = False
+    research_only: bool = False
     client: str | None = None
     resource_root: Path = Path()
     scheduler_run: str | None = None
@@ -86,6 +87,7 @@ async def gateway(
     *,
     request_scope: str | None = None,
     public_web: bool = False,
+    research_only: bool = False,
 ) -> None:
     started_epoch = epoch()
     registry = {
@@ -95,6 +97,10 @@ async def gateway(
         raise ValueError(
             "Installed Playwright MCP tool list differs from the verified version"
         )
+    if research_only:
+        registry = {k: v for k, v in registry.items() if k in {
+            "browser_navigate", "browser_snapshot", "browser_take_screenshot", "browser_wait_for", "browser_close"
+        }}
     server: Server[object, object] = Server("aios-browser")
 
     @server.list_tools()
@@ -145,6 +151,8 @@ async def gateway(
         result = await client.call_tool(name, dict(arguments), read_timeout_seconds=timeout)
         if not result.isError:
             record(audit, name, result.model_dump_json().encode())
+            if research_only and name == "browser_navigate":
+                record(audit, "research_url", str(arguments["url"]).encode())
         return result
 
     await serve(server)
@@ -415,14 +423,15 @@ async def run(args: Arguments) -> None:
             streams = await services.enter_async_context(stdio_client(params))
             client = await services.enter_async_context(ClientSession(*streams))
             _ = await client.initialize()
-            if request_scope or sites.public_web:
+            if request_scope or sites.public_web or args.research_only:
                 await gateway(
                     client,
                     sites.allowed,
                     validate_owner,
                     args.audit_file,
-                    request_scope=request_scope,
+                    request_scope=None if args.research_only else request_scope,
                     public_web=sites.public_web,
+                    research_only=args.research_only,
                 )
             else:
                 await gateway(client, sites.allowed, validate_owner, args.audit_file)
@@ -439,6 +448,7 @@ def browser_arguments(argv: list[str] | None = None) -> Arguments:
     _ = location.add_argument("--site", type=Path)
     _ = location.add_argument("--origin")
     _ = parser.add_argument("--persistent", action="store_true")
+    _ = parser.add_argument("--research-only", action="store_true")
     _ = parser.add_argument("--display", type=int)
     _ = parser.add_argument("--authority", type=Path)
     _ = parser.add_argument("--audit-file", type=Path)
@@ -478,6 +488,8 @@ def main() -> None:
             params += ["--permission-project", args.permission_project]
         if args.scheduler_run:
             params += ["--scheduler-run", args.scheduler_run]
+        if args.research_only:
+            params.append("--research-only")
         if args.site is not None:
             params += ["--site", str(args.site.resolve())]
         elif args.origin:

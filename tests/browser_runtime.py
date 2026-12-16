@@ -37,6 +37,29 @@ from tools.browser.server import ALLOWED, FIXTURE
 
 
 class BrowserRuntimeTest(WorkspaceTest):
+    def test_research_browser_exposes_only_reading_tools_and_records_navigations(self):
+        site = self.root / "articles"
+        site.mkdir()
+        _ = (site / "index.html").write_text("<title>Evidence</title><p>Observed event</p>")
+        audit = self.root / "evidence.jsonl"
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-B", "-m", "tools.browser.server", "--project", "read", "--site", str(site),
+            "--chrome", str(chrome_executable()), "--root", str(self.root / "profiles"),
+            "--resource-root", str(self.root / "locks"), "--research-only", "--audit-file", str(audit),
+        ])
+
+        async def check():
+            async with stdio_client(params) as streams, ClientSession(*streams) as client:
+                _ = await client.initialize()
+                self.assertEqual({t.name for t in (await client.list_tools()).tools}, {
+                    "browser_navigate", "browser_snapshot", "browser_take_screenshot", "browser_wait_for", "browser_close"})
+                result = await client.call_tool("browser_navigate", {"url": FIXTURE + "/"})
+                self.assertFalse(result.isError)
+                self.assertTrue((await client.call_tool("browser_click", {"ref": "invalid"})).isError)
+        asyncio.run(check())
+        records = [load_document(line) for line in audit.read_text().splitlines()]
+        self.assertIn({"operation": "research_url", "sha256": hashlib.sha256((FIXTURE + "/").encode()).hexdigest()}, records)
+
     def test_public_browser_proxy_allows_https_and_keeps_private_destinations_closed(self):
         async def check():
             path = self.root / "public.sock"

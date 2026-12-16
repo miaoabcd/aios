@@ -4,7 +4,8 @@ import { usePoll } from "../lib/hooks";
 import { Button, Card, Empty, Loaded, useApp, useFeedback } from "../ui";
 
 type Task = { objective: string; data_class: string; deliverable_kind?: string; [key: string]: unknown };
-type Spec = { candidate_count?: number; candidate_language?: string | null; issue_label?: string | null; weekly_selection?: boolean; product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
+type Research = { skill: string; sha256: string; days: number; pool_size: number };
+type Spec = { pitch_research?: Research | null; candidate_count?: number; candidate_language?: string | null; issue_label?: string | null; weekly_selection?: boolean; product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
 const days = [1, 2, 3, 4, 5, 6, 7];
 const dayLabel = (n: number) => "周" + "一二三四五六日"[n - 1];
 function executionDays(value: Spec["weekdays"]): number[] {
@@ -65,6 +66,12 @@ export function Schedules() {
   const base = "/projects/" + encodeURIComponent(project) + "/schedules";
   const productsPath = "/projects/" + encodeURIComponent(project) + "/products";
   const products = usePoll(productsPath, signal => api<{products: {names: string[]}[]}>(productsPath, "GET", undefined, signal), 30000);
+  const skillsPath = "/projects/" + encodeURIComponent(project) + "/skills";
+  const skills = usePoll(spec.weekly_selection ? skillsPath : "", signal =>
+    api<{installed: {name: string; sha256: string}[]}>(skillsPath, "GET", undefined, signal), 30000);
+  const research = spec.pitch_research;
+  const researchKey = research ? research.skill + "/" + research.sha256 : "";
+  const installed = skills.data?.installed ?? [];
   const scope = shared ? "&shared=true" : "";
   const path =
     base + "?after=" + encodeURIComponent(cursors[cursors.length - 1]) + scope;
@@ -193,7 +200,7 @@ export function Schedules() {
           <label>
             <input type="checkbox" checked={typeof spec.topic === "string"}
               onChange={e => setSpec({ ...spec, topic: e.target.checked ? "" : null, weekly_selection: false,
-                candidate_count: undefined, candidate_language: undefined, issue_label: undefined })} /> 共享主题计划
+                candidate_count: undefined, candidate_language: undefined, issue_label: undefined, pitch_research: null })} /> 共享主题计划
           </label>
           {typeof spec.topic === "string" && (
             <label className="field">
@@ -205,7 +212,7 @@ export function Schedules() {
           {typeof spec.topic === "string" && <label>
             <input type="checkbox" checked={!!spec.weekly_selection}
               onChange={e => setSpec({ ...spec, weekly_selection: e.target.checked, candidate_count: undefined,
-                candidate_language: undefined, issue_label: undefined })} /> 每周先由成员选题（选择一个执行日和一个项目成品）
+                candidate_language: undefined, issue_label: undefined, pitch_research: null })} /> 每周先由成员选题（选择一个执行日和一个项目成品）
           </label>}
           {spec.weekly_selection && <div className="grid gap-3 sm:grid-cols-3">
             <label className="field">每期候选数
@@ -221,6 +228,35 @@ export function Schedules() {
                 onChange={e => setSpec({ ...spec, issue_label: e.target.value || null })} />
             </label>
           </div>}
+          {spec.weekly_selection && <fieldset className="grid gap-3">
+            <label className="field">选题前调研技能
+              <select value={researchKey} onChange={e => {
+                const skill = installed.find(s => s.name + "/" + s.sha256 === e.target.value);
+                setSpec({ ...spec, pitch_research: skill ? {
+                  skill: skill.name, sha256: skill.sha256, days: research?.days ?? 7, pool_size: research?.pool_size ?? 10
+                } : null });
+              }}>
+                <option value="">跳过调研，直接策划候选题</option>
+                {research && !installed.some(s => s.name + "/" + s.sha256 === researchKey) &&
+                  <option value={researchKey}>{research.skill}（{skills.loading ? "核对中" : "请检查已绑定版本"}）</option>}
+                {installed.map(s => <option key={s.name} value={s.name + "/" + s.sha256}>{s.name} · {s.sha256.slice(0, 8)}</option>)}
+              </select>
+            </label>
+            {skills.error && <p role="alert">{skills.error}</p>}
+            {research && <>
+              <p>仅用于公开资料的编辑成品。撰稿人用项目临时浏览器查证，事件不足时重试。请选用适合调研的项目技能。</p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="field">回溯天数
+                  <input type="number" min={1} max={31} required value={research.days}
+                    onChange={e => setSpec({ ...spec, pitch_research: { ...research, days: Number(e.target.value) } })} />
+                </label>
+                <label className="field">调研目标事件数
+                  <input type="number" min={spec.candidate_count ?? 3} max={15} required value={research.pool_size}
+                    onChange={e => setSpec({ ...spec, pitch_research: { ...research, pool_size: Number(e.target.value) } })} />
+                </label>
+              </div>
+            </>}
+          </fieldset>}
           <label className="field">
             任务说明
             <textarea
@@ -296,6 +332,7 @@ export function Schedules() {
                   {frequency(row.spec?.weekdays)} {row.spec?.local_time} · {row.spec?.timezone} ·{" "}
                   {row.spec?.task?.data_class}
                 </p>
+                {row.spec?.pitch_research && <p>选题前由 {row.spec.pitch_research.skill} 辅助调研近 {row.spec.pitch_research.days} 天的事件，目标 {row.spec.pitch_research.pool_size} 件。</p>}
                 {row.spec?.weekly_selection && <p>每期 {row.spec.candidate_count ?? 3} 个候选，成员选定后执行。在 Telegram 用 /pitches 查看。</p>}
                 {row.spec?.topic && <p className="whitespace-pre-wrap break-words">主题：{row.spec.topic}</p>}
                 <p>

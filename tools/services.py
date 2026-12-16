@@ -173,6 +173,8 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
                                 recover=False,
                             )
                             found = result.get("status") != "idle" or found
+                    if not delivery and not found:
+                        found = weekly_editorial_work(db, cfg, policy, access, research=True)
             _ = finishing.wait(0.2 if found else 1)
 
     with ThreadPoolExecutor(max_workers=cfg.capacity + 2) as pool:

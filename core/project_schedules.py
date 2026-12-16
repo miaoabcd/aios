@@ -21,7 +21,7 @@ from core.emergency import EmergencyStop, action_window, private_state_dir
 from core.locks import ResourceBusy, locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
-from core.project_products import ProjectProducts
+from core.project_products import PinnedSkill, ProjectProducts
 from core.project_workers import ProjectWorkers
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 
@@ -49,6 +49,11 @@ def _is_false(value: object) -> bool:
     return value is False
 
 
+class PitchResearch(PinnedSkill):
+    days: int = Field(strict=True, ge=1, le=31)
+    pool_size: int = Field(strict=True, ge=2, le=15)
+
+
 class ScheduleSummary(PolicyModel):
     local_time: Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
     timezone: Annotated[str, Field(min_length=1, max_length=128)]
@@ -57,6 +62,7 @@ class ScheduleSummary(PolicyModel):
     )
     # None is an ordinary schedule. An empty brief reserves an inactive topic slot.
     weekly_selection: bool = Field(default=False, exclude_if=_is_false)
+    pitch_research: PitchResearch | None = Field(default=None, exclude_if=_is_none)
     candidate_count: int | None = Field(default=None, strict=True, ge=2, le=MAX_CHOICES, exclude_if=_is_none)
     candidate_language: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"\S", exclude_if=_is_none)
     issue_label: str | None = Field(default=None, min_length=1, max_length=40, pattern=r"^[\w -]+$", exclude_if=_is_none)
@@ -99,6 +105,11 @@ class DailySchedule(ScheduleSummary):
 
     @model_validator(mode="after")
     def check_objective_length(self):
+        if self.pitch_research and (
+            not self.weekly_selection or self.task.data_class != "public" or self.task.account_reads
+            or self.pitch_research.pool_size < (self.candidate_count or 3)
+        ):
+            raise ValueError("Pitch research requires public weekly selection, no account reads and enough events")
         if self.weekly_selection and (self.topic is None or not self.product or not self.weekdays or len(self.weekdays) != 1):
             raise ValueError("Weekly editorial selection needs a topic slot, a product and one weekday")
         if not self.weekly_selection and any((self.candidate_count, self.candidate_language, self.issue_label)):
@@ -234,7 +245,7 @@ def _topic_view(row: Document) -> Document:
     return {
         "name": row["name"], "enabled": row["enabled"], "next_at": row.get("next_at"), "paused_reason": row.get("paused_reason"),
         "revision": _revision(row),
-        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic", "weekly_selection", "candidate_count", "candidate_language", "issue_label") if k in spec},
+        "spec": {k: spec[k] for k in ("local_time", "timezone", "weekdays", "topic", "weekly_selection", "candidate_count", "candidate_language", "issue_label", "pitch_research") if k in spec},
     }
 
 
@@ -359,7 +370,7 @@ def schedule(
                     spec = change
                     if old and document(old["spec"]).get("weekly_selection") and (change.weekly_selection or "weekly_selection" not in change.model_fields_set):
                         previous_spec = document(old["spec"])
-                        carry = {k: previous_spec[k] for k in ("weekly_selection", "candidate_count", "candidate_language", "issue_label")
+                        carry = {k: previous_spec[k] for k in ("weekly_selection", "candidate_count", "candidate_language", "issue_label", "pitch_research")
                                  if k in previous_spec and k not in change.model_fields_set}
                         spec = DailySchedule.model_validate({**change.model_dump(), **carry})
                     if shared and old and owner != ctl.actor.principal:
@@ -374,6 +385,8 @@ def schedule(
                                 or not any(spec.product in product.names for product in catalog.products)):
                             raise ScheduleConflict("请选择项目已登记的成品，并使用文件交付。")
                         product = next((p for p in catalog.products if spec.product in p.names), None)
+                        if spec.pitch_research and (not product or not product.editorial or not product.browser):
+                            raise ScheduleConflict("选题调研需要已配置项目浏览器的编辑成品。")
                         if product and product.editorial:
                             if spec.task.mode not in (None, "editorial"):
                                 raise ScheduleConflict("此成品需要 editorial 独立审核工作流。")

@@ -17,12 +17,15 @@ from core.controller_config import BrowserBinding, BrowserProbe
 from core.documents import Document, document, load_document, string_field
 from core.editorial_choices import (
     Pitch,
+    SourcedPitch,
+    SourcedPitches,
     WeeklyPitches,
     choose,
     series_key,
     work_next,
 )
 from core.emergency import epoch, mark_stopped
+from core.pitch_research import Findings, Lead, research_result, verified_events
 from core.project_budget import ProjectLimits
 from core.project_management import Change, Changes, edit_project
 from core.project_models import ProjectModels
@@ -35,6 +38,7 @@ from core.project_products import (
 )
 from core.project_schedules import (
     DailySchedule,
+    PitchResearch,
     fire_due,
     fire_due_batches,
     schedule,
@@ -45,6 +49,7 @@ from core.project_schedules import (
 from core.project_skills import Package
 from core.project_workers import ProjectWorkers
 from core.team_policy import TeamRequest
+from core.tool_receipts import record
 from tests.control_runtime import ManagementFixture
 from tests.dashboard_runtime import serve
 from tests.dispatch_runtime import message
@@ -55,6 +60,8 @@ from tools.local_tasks import Arguments, execute
 from tools.operations import quarantine_restored_work
 from tools.telegram_bot import Bot, BotRateLimited, Gateway
 from tools.telegram_schedules import schedule_command
+from workers._process import CommandOutput
+from workers.reply import WorkerReply
 
 
 def stamp(instant: str) -> int:
@@ -70,6 +77,91 @@ def daily(clock: str = "09:00", zone: str = "Asia/Shanghai") -> DailySchedule:
 
 
 class ScheduleTests(ManagementFixture):
+    def test_pitch_sources_need_recent_independent_evidence_and_browser_visits(self):
+        start = datetime.fromisoformat("2026-03-01T06:00:00+00:00")
+        end = datetime.fromisoformat("2026-03-08T06:00:00+00:00")
+        audit = self.root / "research.jsonl"
+        lead = Lead(event="Launch", event_at=start.isoformat(), source="https://example.org/launch",
+                    signal="Regional ranking", signal_at="2026-03-08", signal_url="https://example.com/list",
+                    dilemma="Which product to buy")
+        record(audit, "research_url", lead.source.encode())
+        with self.assertRaises(ValueError):
+            _ = verified_events(Findings(events=[lead]), audit, "browser:p", start, end)
+        record(audit, "browser_snapshot", b"results")
+        self.assertFalse(verified_events(Findings(events=[lead]), audit, "browser:p", start, end))
+        record(audit, "research_url", lead.signal_url.encode())
+        for edit in ({"event_at": "2026-03-01"}, {"event_at": "2026-03-08T06:00:01Z"},
+                     {"event_at": "2026-03-06 UTC", "signal_at": "2026-03-05T23:00:00Z"},
+                     {"event_at": "2026-03-06T11:00:00Z", "signal_at": "2026-03-06T10:00:00Z"},
+                     {"signal_at": "2025-01-01"}, {"signal_at": "not-a-date"},
+                     {"source": lead.signal_url}, {"signal_url": "https://example.com/missing"}):
+            self.assertFalse(verified_events(Findings(events=[lead.model_copy(update=edit)]), audit, "browser:p", start, end))
+        self.assertEqual(verified_events(Findings(events=[lead, lead]), audit, "browser:p", start, end), [lead])
+        event = lead.model_copy(update={"event_at": "2026-03-02 UTC"})
+        data = Findings(events=[event]).model_dump_json()
+        output = CommandOutput(0, self.root / "out", self.root / "err")
+        for reply in (WorkerReply(output, "completed", data), WorkerReply(output, "review_received", data)):
+            self.assertEqual(research_result(reply, audit, "browser:p", start, end, 1, 5), [event.model_dump()])
+            with self.assertRaisesRegex(ValueError, "Insufficient"):
+                _ = research_result(reply, audit, "browser:p", start, end, 2, 5)
+        with self.assertRaisesRegex(ValueError, "did not complete"):
+            _ = research_result(WorkerReply(output, "incomplete", data), audit, "browser:p", start, end, 1, 5)
+
+    def test_research_precedes_ballot_and_only_selected_evidence_reaches_author(self):
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        access = Access(tokens={"x" * 64: owner.actor})
+        product = ProjectProduct(names=("article",), instructions="Write a reviewed article", files=("article.md", "sources.md"),
+                                 browser="browser:alpha", editorial=EditorialTeam(writer="writer", fact_checker="checker"))
+        _ = self.db.project_briefs.insert_one({"_id": key, "products": [product.model_dump(mode="json")]})
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        spec = DailySchedule(weekdays=(3,), local_time="12:00", timezone="UTC", weekly_selection=True, product="article",
+                             topic="Industry", task=TeamRequest(objective="Investigate", deliverable_kind="files"),
+                             pitch_research=PitchResearch(days=7, pool_size=10, skill="events", sha256="a" * 64))
+        for change in ({"weekly_selection": False}, {"task": {**spec.task.model_dump(), "data_class": "internal"}},
+                       {"pitch_research": {"days": 7, "pool_size": 2, "skill": "events", "sha256": "a" * 64}}):
+            with self.assertRaises(ValueError):
+                _ = DailySchedule.model_validate({**spec.model_dump(), **change})
+        _ = schedule(owner, "p", "news", spec)
+        _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
+        args = (self.db, owner.cfg, owner.policy, access)
+        self.assertTrue(fire_due(*args))
+        events = [Lead(event=f"News {i}", event_at="2026-01-01", signal="Attention", signal_at="2026-01-02",
+                       source=f"https://example.com/{i}", signal_url="https://example.org/rank", dilemma="Cost of living")
+                  for i in range(1, 5)]
+        def ideas(*ids: int) -> SourcedPitches:
+            return SourcedPitches(choices=[SourcedPitch(series="news", title=f"Title {i}", subject="News",
+                                                       angle="Question", event_id=i) for i in ids])
+
+        for bad in (ideas(1, 2, 5), ideas(1, 1, 2)):
+            with self.assertRaises(ValueError):
+                _ = bad.bind(events)
+        with (patch("core.editorial_choices.collect", return_value={"events": [e.model_dump() for e in events]}) as collect,
+              patch("core.model_manager.ModelManager.decide", side_effect=[ideas(1, 2, 5), ideas(4, 3, 1)]) as planner):
+            self.assertTrue(work_next(*args))
+            self.assertFalse(work_next(*args))
+            self.assertTrue(work_next(*args, research=True))
+            self.assertFalse(work_next(*args, research=True))
+            planner.assert_not_called()
+            self.assertTrue(work_next(*args))
+            self.assertNotIn("reference", self.db.editorial_ballots.find_one({"workspace": key}) or {})
+            _ = self.db.editorial_ballots.update_one({"workspace": key}, {"$set": {"next": 0}})
+            self.assertTrue(work_next(*args))
+            collect.assert_called_once()
+            self.assertIn("News 4", str(cast(Document, planner.call_args.args[2])["events"]))
+        board = self.db.editorial_ballots.find_one({"workspace": key}) or {}
+        self.assertEqual(board["state"], "ready")
+        self.assertNotIn("run_id", board)
+        _ = choose(owner, "p", "/pick", string_field(board, "reference") + " 2")
+        self.assertTrue(work_next(*args))
+        sent = self.db.editorial_ballots.find_one({"workspace": key}) or {}
+        intake = self.db.team_requests.find_one({"_id": sent["run_id"]}) or {}
+        self.addCleanup(self.db.team_requests.delete_one, {"_id": sent["run_id"]})
+        self.assertEqual(document(intake["series_episode"])["research"], events[2].model_dump())
+        self.assertNotIn("News 4", str(intake))
+
     def test_catalog_freezes_products_and_excludes_questions(self):
         ctl = self.control()
         member, _, _ = self.member()
@@ -880,6 +972,8 @@ class ScheduleTests(ManagementFixture):
 
     def test_console_member_can_manage_daily_task(self):
         ctl, access, token = self.member()
+        package = Package.read(b"---\nname: current-events\ndescription: Check sources\n---\nResearch.", archive=False)
+        _ = ctl.install_skill("p", package)
         with (
             serve(application(self.db, ctl.cfg, ctl.policy, access)) as url,
             sync_playwright() as pw,
@@ -891,6 +985,13 @@ class ScheduleTests(ManagementFixture):
                 page.get_by_label("访问令牌").fill(token)
                 page.get_by_role("button", name="登录", exact=True).click()
                 page.get_by_role("button", name="定时任务", exact=True).click()
+                page.get_by_label("共享主题计划").check()
+                page.get_by_label("每周先由成员选题").check()
+                _ = page.get_by_label("选题前调研技能").select_option("current-events/" + package.checksum())
+                expect(page.get_by_label("回溯天数")).to_have_value("7")
+                page.get_by_label("调研目标事件数").fill("6")
+                page.get_by_label("共享主题计划").uncheck()
+                expect(page.get_by_label("回溯天数")).to_have_count(0)
                 page.get_by_label("计划名称").fill("morning-report")
                 page.get_by_label("时区").fill("Asia/Shanghai")
                 page.get_by_label("任务说明").fill("本日变更摘要")

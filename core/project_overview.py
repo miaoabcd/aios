@@ -46,7 +46,7 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
         query["spec.task.data_class"] = {"$in": grades[:grades.index(model_grade) + 1]}
     schedules: list[Document] = []
     fields = {field: 1 for field in (
-        "name", "shared_caption", "principal_id", "enabled", "paused_reason", "spec.local_time",
+        "name", "shared_caption", "principal_id", "enabled", "paused_reason", "spec.local_time", "spec.pitch_research",
         "spec.timezone", "spec.weekdays", "spec.weekly_selection", "spec.candidate_count", "spec.candidate_language", "spec.product", "spec.task.data_class", "spec.task.assignments", "spec.task.deliverable_kind", "spec.task.mode",
     )}
     if model_grade is None:
@@ -60,6 +60,8 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
                           "workflow": task.get("mode") or "auto", "assignments": task.get("assignments", {}), "data_class": task.get("data_class")}
         if spec.get("weekly_selection"):
             item.update(weekly_selection=True, candidate_count=spec.get("candidate_count", 3), candidate_language=spec.get("candidate_language"))
+            if is_document(research := spec.get("pitch_research")):
+                item.update(research_days=research["days"], research_target=research["pool_size"])
         if caption := row.get("shared_caption"):
             item["description"] = caption
         elif model_grade is None and row["principal_id"] == ctx.principal_id and "topic" not in spec:
@@ -126,6 +128,7 @@ def overview_text(view: Document) -> str:
         duties = {"operator": "撰稿", "researcher": "独立事实审核", "architect": "封面与数据图"} if plan.get("workflow") == "editorial" else roles
         duty = "、".join(f"{w} 负责{duties.get(r, r)}" for r, w in document(plan["assignments"]).items()) or "按任务分配 Worker"
         lines.append(f"• {plan['name']} · {when} {plan['time']} {plan['timezone']} · {state}。工作流 {plan.get('workflow', 'auto')}。{duty}。"
+                     + (f"选题前由撰稿人调研近 {plan['research_days']} 天的事件，目标 {plan['research_target']} 件。" if plan.get("research_days") else "")
                      + (f"每期提出 {plan['candidate_count']} 个候选，成员选定后执行。" if plan.get("weekly_selection") else "")
                      + (f"项目成品：{plan['product']}。" if plan.get("product") else "")
                      + {"files": "交付最终文件。", "report": "交付独立文字报告。"}.get(str(plan["deliverable_kind"]), "")
