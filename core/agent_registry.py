@@ -87,7 +87,7 @@ class Registry:
         model = self.roster.model_for(name)
         return (
             agent.model_copy(update={"models": agent.models | {model}})
-            if model
+            if model and agent.engine != "gemini"
             else agent
         )
 
@@ -133,7 +133,7 @@ class Registry:
         version = ""
         nonce = secrets.token_hex(12)
         try:
-            exe = shutil.which(agent.engine, path=self.path)
+            exe = shutil.which(agent.executable, path=self.path)
             if not exe or not agent.home.is_dir():
                 raise WorkerBlocked("CLI or HOME unavailable")
             with self.permit(agent, data=classification), tempfile.TemporaryDirectory() as wd:
@@ -142,7 +142,7 @@ class Registry:
                     _tools,
                 ):
                     version = subprocess.check_output(
-                        wrap([agent.engine, "--version"]),
+                        wrap([agent.executable, "--version"]),
                         cwd=wd,
                         env={},
                         text=True,
@@ -350,12 +350,13 @@ class Registry:
                 for item in document(evidence.get("resources", {})).values()
                 if fresh(item) and "capability" in (v := document(item))
             }
+            selected = self.roster.effective(name, agent)
             result.append(
                 {
                     "agent_id": name,
                     "engine": agent.engine,
-                    "model": self.roster.model_for(name),
-                    "effort": self.roster.effort_for(name),
+                    "model": selected.model,
+                    "effort": selected.effort,
                     "roles": sorted(agent.roles),
                     "verified_roles": verified,
                     "eligible_roles": roles,

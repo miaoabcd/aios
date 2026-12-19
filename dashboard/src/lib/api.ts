@@ -45,6 +45,7 @@ function failure(path: string, method: string, status: number, body: Refusal) {
     return "请填写有效的公网 HTTPS 来源，每行一个，仅包含主机和可选端口";
   if (status === 429)
     return `已达项目限额（${limitLabel(body.limit)}），额度恢复或调整限额后可继续`;
+  if (body.code === "studio_error" && typeof body.detail === "string") return body.detail;
   if (body.code === "usage_upgrade_pending")
     return "正在补齐历史用量记录，升级完成后请刷新";
   if ((body.code === "site_capacity" || body.code === "site_permissions_busy" || body.code === "invalid_skill" || body.code === "schedule_conflict" || body.code === "project_data_denied") && typeof body.detail === "string")

@@ -22,9 +22,10 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     roster = ProjectWorkers.load(db, ctx.project_id, ctx.project)
     workers: list[Document] = [
         {"id": name, "engine": agent.engine, "roles": sorted(agent.roles),
-         "model": roster.model_for(name) or "引擎默认", "effort": roster.effort_for(name) or "继承 Worker 默认"}
+         "model": selected.model or "引擎默认", "effort": selected.effort or "继承 Worker 默认"}
         for name, agent in policy.agents.items() if agent.enabled and roster.includes(name)
         and (model_grade is None or model_grade in agent.data_classes)
+        for selected in (roster.effective(name, agent),)
     ]
     settings = ProjectModels.load(db, key)
     manager = ModelManager(db, policy)

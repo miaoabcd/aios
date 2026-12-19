@@ -25,9 +25,9 @@ def install(
     )
     directory = (
         root / "skills"
-        if engine is None
+        if engine is None or engine == "gemini"
         else root
-        / {"claude": ".claude", "gemini": ".gemini", "codex": ".agents"}[engine]
+        / {"claude": ".claude", "codex": ".agents"}[engine]
         / "skills"
     )
     for name in names:

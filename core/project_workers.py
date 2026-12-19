@@ -6,6 +6,7 @@ from typing import Literal
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from core import antigravity
 from core.documents import Document
 from core.identifiers import Name
 from core.team_policy import Agent, Engine, Management, PolicyModel, digest
@@ -14,8 +15,20 @@ WorkerEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max", "ultr
 WORKER_EFFORTS: dict[Engine, tuple[WorkerEffort, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
     "codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
-    "gemini": ("minimal", "low", "medium", "high"),
+    "gemini": ("low", "medium", "high", "xhigh"),
 }
+
+
+def worker_choices(agent: Agent) -> Document:
+    if agent.engine == "gemini":
+        models = antigravity.model_choices(agent.models)
+        return {
+            "models": models,
+            "efforts": [v for v in antigravity.LEVELS if any(v in antigravity.MODELS[m] for m in models)],
+            "model_efforts": {m: list(antigravity.MODELS[m]) for m in models},
+            "default_model": models[0], "default_effort": "medium",
+        }
+    return {"models": sorted(agent.models), "efforts": list(WORKER_EFFORTS[agent.engine])}
 
 
 class WorkerOptions(PolicyModel):
@@ -63,12 +76,28 @@ class ProjectWorkers(PolicyModel):
     def includes(self, name: str) -> bool:
         return self.workers is None or name in self.workers
 
+    def effective(self, name: str, agent: Agent, requested: str | None = None) -> WorkerOptions:
+        model = self.model_for(name) or requested
+        effort = self.effort_for(name)
+        if agent.engine == "gemini":
+            model = model or antigravity.model_choices(agent.models)[0]
+            effort = effort or "medium"
+        return WorkerOptions(model=model, effort=effort)
+
     def allows_model(
         self, name: str, agent: Agent, requested: str | None = None
     ) -> bool:
+        selected = self.model_for(name)
+        if agent.engine == "gemini":
+            if selected and requested and requested != selected:
+                return False
+            try:
+                _ = antigravity.model_id(agent.models, selected or requested, self.effort_for(name))
+            except ValueError:
+                return False
+            return True
         if not self.supports_effort(name, agent.engine):
             return False
-        selected = self.model_for(name)
         if selected:
             return requested in (None, selected) and (
                 not agent.models or selected in agent.models

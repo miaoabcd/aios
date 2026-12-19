@@ -20,6 +20,7 @@ import yaml
 from typing_extensions import override
 
 from core.accounts import Accounts
+from core.antigravity import login_home
 from core.documents import Document, document, load_document, string_field
 from core.emergency import state_dir
 from core.master_tool_guard import GATEWAY, check_tool_list, load_allowed_operations
@@ -284,6 +285,7 @@ def plan_with_hermes(
                         "AIOS_STATE_DIR": str(state_dir()),
                         "AIOS_WORKER_PATH": os.environ.get("AIOS_WORKER_PATH", os.environ["PATH"]),
                         "AIOS_BROWSER_PATH": os.environ.get("AIOS_BROWSER_PATH", os.environ["PATH"]),
+                        "AIOS_AGY_LOGIN_HOME": str(login_home()),
                         "CODEX_HOME": str(login_path("codex").parent),
                         "CLAUDE_CONFIG_DIR": str(login_path("claude").parent),
                     },

@@ -1490,8 +1490,6 @@ class Collaboration:
                 ),
                 "output_folders": visible,
             }
-        model = self.registry.roster.model_for(name) or req.models.get(role)
-        effort = self.registry.roster.effort_for(name)
         with self.registry.allocate(
             name,
             role,
@@ -1499,6 +1497,8 @@ class Collaboration:
             req.models.get(role),
             operation=ident if attempt == 1 else f"{ident}/{attempt}",
         ) as agent:
+            selected_options = self.registry.roster.effective(name, agent, req.models.get(role))
+            model, effort = selected_options.model, selected_options.effort
             self._check(lease, True)
             fields: Document = {
                 "run_id": self.ctx.run_id,

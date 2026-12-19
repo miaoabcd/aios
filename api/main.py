@@ -43,6 +43,7 @@ from core.project_products import ProductConflict, ProjectProducts
 from core.project_schedules import DailySchedule, ScheduleConflict, schedule, schedules
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
+from core.studio import MAX_UPLOAD, Desk, StudioError, summary
 from core.team_policy import (
     Management,
     ModelCallLimit,
@@ -254,6 +255,31 @@ def application(
             "global": global_names(),
             "installed": control.skill_library(project).installed(),
         }
+
+    @app.exception_handler(StudioError)
+    async def studio_error(_: Request, exc: StudioError) -> JSONResponse:
+        return JSONResponse({"code": "studio_error", "detail": str(exc)}, status_code=409)
+
+    @app.get("/projects/{project}/studio")
+    def studio_board(project: str, control: Annotated[Control, Depends(session)]) -> Document:
+        return Desk(control, project).board()
+
+    @app.post("/projects/{project}/studio/{request_id}")
+    async def studio_job(project: str, request_id: Name, request: Request,
+                         control: Annotated[Control, Depends(session)], upload: bool = False,
+                         upload_kind: Literal["analyze", "asset"] = "analyze") -> Document:
+        desk = await asyncio.to_thread(Desk, control, project)
+        if not desk.enabled:
+            raise PermissionError("Studio not enabled")
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > (MAX_UPLOAD if upload else 16384):
+                raise StudioError("附件或文字超过上限。")
+            data.extend(chunk)
+        command = upload_kind if upload else data.decode()
+        row = await asyncio.to_thread(desk.submit, command, "web/" + request_id,
+                                      payload=bytes(data) if upload else None)
+        return summary(row)
 
     @app.post("/projects/{project}/skills/upload")
     async def upload_skill(

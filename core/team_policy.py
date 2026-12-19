@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from core import antigravity
 from core.documents import document
 from core.identifiers import Name, Objective
 
@@ -78,8 +79,19 @@ class Agent(PolicyModel):
     max_calls: int = Field(100, ge=1, le=1000000)
     models: frozenset[Name] = frozenset()
 
+    @property
+    def executable(self) -> str:
+        return "agy" if self.engine == "gemini" else self.engine
+
     @model_validator(mode="after")
     def check_origin(self):
+        if self.engine == "gemini":
+            if self.model_origin not in (None, antigravity.ORIGIN):
+                raise ValueError("Gemini uses the fixed Antigravity subscription endpoint")
+            if not self.models.issubset(antigravity.MODELS):
+                raise ValueError("Use Gemini base model IDs without effort suffixes")
+            if "operator" in self.roles:
+                raise ValueError("Gemini subscriptions support text roles only")
         if self.model_origin:
             url = urlsplit(self.model_origin)
             if (

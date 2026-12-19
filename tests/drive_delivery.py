@@ -565,7 +565,7 @@ class DriveWorkflowTests(CollaborationFixture):
                 },
             ],
         }
-        for exe in (self.root / "bin" / name for name in ("codex", "claude", "gemini")):
+        for exe in (self.root / "bin" / name for name in ("codex", "claude", "agy")):
             fixture = exe.read_text().replace(
                 "    answer=json.dumps(answer)",
                 "    if 'delivery' in material: answer['delivery']="

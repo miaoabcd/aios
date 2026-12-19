@@ -13,6 +13,9 @@ type View = {
     roles: string[];
     models: string[];
     efforts: string[];
+    default_model?: string;
+    default_effort?: string;
+    model_efforts?: Record<string, string[]>;
   }[];
 };
 
@@ -98,8 +101,20 @@ export function ProjectWorkers({
                   typeof saved === "object" && saved
                     ? saved
                     : { model: saved ?? null, effort: null };
+                function levels(model: string | null) {
+                  return (
+                    w.model_efforts?.[model ?? w.default_model ?? ""] ??
+                    w.efforts
+                  );
+                }
                 function update(changes: Partial<WorkerOptions>) {
                   const next = { ...options, ...changes };
+                  if (
+                    next.effort &&
+                    !levels(next.model).includes(next.effort)
+                  ) {
+                    next.effort = null;
+                  }
                   setPool({ ...pool, [w.id]: next.effort ? next : next.model });
                 }
                 return (
@@ -134,7 +149,10 @@ export function ProjectWorkers({
                             update({ model: e.target.value || null })
                           }
                         >
-                          <option value="">Worker 默认模型</option>
+                          <option value="">
+                            Worker 默认模型
+                            {w.default_model && " · " + w.default_model}
+                          </option>
                           {w.models.map((m) => (
                             <option key={m}>{m}</option>
                           ))}
@@ -161,8 +179,11 @@ export function ProjectWorkers({
                           update({ effort: e.target.value || null })
                         }
                       >
-                        <option value="">Worker 默认强度</option>
-                        {w.efforts.map((level) => (
+                        <option value="">
+                          Worker 默认强度
+                          {w.default_effort && " · " + w.default_effort}
+                        </option>
+                        {levels(options.model).map((level) => (
                           <option key={level}>{level}</option>
                         ))}
                       </select>

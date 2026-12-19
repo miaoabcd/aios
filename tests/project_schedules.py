@@ -25,6 +25,7 @@ from core.editorial_choices import (
     work_next,
 )
 from core.emergency import epoch, mark_stopped
+from core.locks import ResourceBusy
 from core.pitch_research import Findings, Lead, research_result, verified_events
 from core.project_budget import ProjectLimits
 from core.project_management import Change, Changes, edit_project
@@ -48,6 +49,7 @@ from core.project_schedules import (
 )
 from core.project_skills import Package
 from core.project_workers import ProjectWorkers
+from core.resources import reserve_resources, use_resource
 from core.team_policy import TeamRequest
 from core.tool_receipts import record
 from tests.control_runtime import ManagementFixture
@@ -97,6 +99,9 @@ class ScheduleTests(ManagementFixture):
                      {"source": lead.signal_url}, {"signal_url": "https://example.com/missing"}):
             self.assertFalse(verified_events(Findings(events=[lead.model_copy(update=edit)]), audit, "browser:p", start, end))
         self.assertEqual(verified_events(Findings(events=[lead, lead]), audit, "browser:p", start, end), [lead])
+        declined: list[Document] = [{"event": " launch "}, {"source": lead.source + "?tracking=1"}]
+        for skipped in declined:
+            self.assertFalse(verified_events(Findings(events=[lead]), audit, "browser:p", start, end, skipped=[skipped]))
         event = lead.model_copy(update={"event_at": "2026-03-02 UTC"})
         data = Findings(events=[event]).model_dump_json()
         output = CommandOutput(0, self.root / "out", self.root / "err")
@@ -154,12 +159,28 @@ class ScheduleTests(ManagementFixture):
         board = self.db.editorial_ballots.find_one({"workspace": key}) or {}
         self.assertEqual(board["state"], "ready")
         self.assertNotIn("run_id", board)
+        ref = string_field(board, "reference")
+        self.assertIn("换一批", choose(owner, "p", "/pitches", "refresh " + ref))
+        self.assertNotIn("research", self.db.editorial_ballots.find_one({"workspace": key}) or {})
+        fresh = [e.model_copy(update={"event": f"New event {i}", "source": f"https://example.net/{i}"})
+                 for i, e in enumerate(events, 1)]
+        replacement = SourcedPitches(choices=[
+            SourcedPitch(series="news", title=f"Fresh {i}", subject="Current", angle="Cost", event_id=i) for i in (1, 2, 3)])
+        with (patch("core.editorial_choices.collect", return_value={"events": [e.model_dump() for e in fresh]}) as again,
+              patch("core.model_manager.ModelManager.decide", return_value=replacement)):
+            self.assertTrue(work_next(*args))
+            self.assertTrue(work_next(*args, research=True))
+            self.assertIn("News 4", str(again.call_args))
+            self.assertTrue(work_next(*args))
+        board = self.db.editorial_ballots.find_one({"workspace": key}) or {}
+        self.assertNotEqual(board["reference"], ref)
+        self.assertIn("失效", choose(owner, "p", "/pick", ref + " 1"))
         _ = choose(owner, "p", "/pick", string_field(board, "reference") + " 2")
         self.assertTrue(work_next(*args))
         sent = self.db.editorial_ballots.find_one({"workspace": key}) or {}
         intake = self.db.team_requests.find_one({"_id": sent["run_id"]}) or {}
         self.addCleanup(self.db.team_requests.delete_one, {"_id": sent["run_id"]})
-        self.assertEqual(document(intake["series_episode"])["research"], events[2].model_dump())
+        self.assertEqual(document(intake["series_episode"])["research"], fresh[1].model_dump())
         self.assertNotIn("News 4", str(intake))
 
     def test_catalog_freezes_products_and_excludes_questions(self):
@@ -481,6 +502,54 @@ class ScheduleTests(ManagementFixture):
             gateway.message(message(91, 12, "/schedule weekly books 2,5 12:00 Australia/Sydney 阅读新闻"))
             self.assertIn("周二、周五", replies[-1])
 
+    def test_busy_browser_defers_scheduled_probe_until_release(self):
+        ctl = self.control()
+        key = "browser:p"
+        browser = BrowserBinding(root=self.root / "browser", chrome=chrome_executable(),
+                                 origin="https://example.org", schedule_probe=BrowserProbe(origin="https://example.org", title="Example"))
+        cfg = ctl.cfg.model_copy(update={"project_tools": {"p": {key: browser}}})
+        ctl = Control(self.db, cfg, ctl.policy, ctl.actor)
+        access = Access(tokens={}, bot_id=803, telegram={"711": ctl.actor})
+        task = TeamRequest(objective="Read a public page", resources=(key,), assignments={"operator": "worker"})
+        spec = DailySchedule(local_time="07:00", timezone="Australia/Sydney", task=task)
+        _ = schedule(ctl, "p", "busy-browser", spec)
+        self.addCleanup(self.db.project_schedules.delete_one, {"name": "busy-browser"})
+        _ = self.db.project_schedules.update_one({"name": "busy-browser"}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(self.db, cfg, ctl.policy, access))
+        run = string_field(document(schedule(ctl, "p", "busy-browser")["last"]), "run_id")
+        self.addCleanup(self.db.team_requests.delete_one, {"_id": run})
+        other = "local-" + "a" * 64
+
+        def observe(*_args: object, **_kwargs: object) -> Document:
+            # A scheduler cannot take the browser between the check and child startup.
+            with self.assertRaises(ResourceBusy), reserve_resources(cfg.resource_root, [key], other):
+                self.fail("The probe lost its browser")
+            with use_resource(cfg.resource_root, key, None):
+                return {"health": "ready"}
+
+        with (patch.object(Registry, "verified", return_value=False),
+              patch.object(Registry, "probe", side_effect=observe) as probe,
+              patch.object(Control, "submit", return_value={"status": "queued"}) as submit):
+            with reserve_resources(cfg.resource_root, [key], other):
+                for _ in range(4):
+                    _ = self.db.team_requests.update_one({"_id": run}, {"$set": {"planning.next": 0}})
+                    self.assertTrue(plan_next(self.db, cfg, ctl.policy, access))
+                    probe.assert_not_called()
+                    self.assertFalse(plan_next(self.db, cfg, ctl.policy, access))
+                    row = self.db.team_requests.find_one({"_id": run}) or {}
+                    plan = document(row["planning"])
+                    self.assertEqual((plan["state"], plan["attempts"], plan["waiting_for"]), ("queued", 0, "browser"))
+                    self.assertEqual(row["status"], "received")
+                submit.assert_not_called()
+            _ = self.db.team_requests.update_one({"_id": run}, {"$set": {"planning.next": 0}})
+            self.assertTrue(plan_next(self.db, cfg, ctl.policy, access))
+            self.assertFalse(plan_next(self.db, cfg, ctl.policy, access))
+            submit.assert_called_once()
+            probe.assert_called_once()
+            plan = document((self.db.team_requests.find_one({"_id": run}) or {})["planning"])
+            self.assertNotIn("waiting_for", plan)
+            self.assertEqual((plan["state"], plan["attempts"]), ("finished", 1))
+
     def test_public_browser_refreshes_expired_scheduled_worker(self):
         ctl = self.control()
         key = "browser:p"
@@ -515,6 +584,111 @@ class ScheduleTests(ManagementFixture):
             self.db.project_schedules.delete_many, {"principal_id": actor.principal}
         )
         return Control(self.db, ctl.cfg, ctl.policy, actor), access, token
+
+    def test_refresh_weekly_candidates_is_shared_and_bound_to_one_batch(self):
+        member, _, _ = self.member()
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        access = Access(tokens={"x" * 64: owner.actor}, telegram={"90": owner.actor, "91": member.actor}, bot_id=82214)
+        args = (self.db, owner.cfg, owner.policy, access)
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        product = ProjectProduct(names=("brief",), instructions="Write a report", files=("report.md",))
+        _ = owner.products("p", ProjectProducts(products=(product,)))
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        plan = DailySchedule(weekdays=(3,), local_time="12:00", timezone="UTC", weekly_selection=True, topic="Science",
+                             product="brief", task=TeamRequest(objective="Write a report", deliverable_kind="files"))
+        _ = schedule(owner, "p", "science", plan)
+        _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(*args))
+
+        def board() -> Document:
+            return self.db.editorial_ballots.find_one({"workspace": key, "series": "science"}) or {}
+
+        def ideas(start: int) -> WeeklyPitches:
+            return WeeklyPitches(choices=[Pitch(series="science", title=f"Topic {i}", subject=f"Person {i}", angle=f"Test {i}")
+                                          for i in range(start, start + 3)])
+
+        with patch("core.model_manager.ModelManager.decide", return_value=ideas(1)):
+            self.assertTrue(work_next(*args))
+        original = board()
+        ref = string_field(original, "reference")
+        self.assertIn("/pitches refresh " + ref, choose(member, "p", "/pitches", "science"))
+        gateway = Gateway(*args, Bot("fixture", "http://127.0.0.1"))
+        callback: Document = {"id": "refresh", "from": {"id": 91, "is_bot": False},
+            "message": {"chat": {"type": "private", "id": 91}, "from": {"id": 82214}}, "data": f"pick/{ref}/refresh"}
+        with patch.object(gateway.bot, "call", return_value={"message_id": 5}) as send:
+            gateway.send_weekly_pitches()
+            self.assertEqual(send.call_count, 2)
+            payload = cast(Document, send.call_args.args[1])
+            buttons = cast(list[list[Document]], document(payload["reply_markup"])["inline_keyboard"])
+            self.assertEqual(buttons[1], [{"text": "都不满意，换一批", "callback_data": callback["data"]}])
+            gateway.message({"callback_query": callback})
+            self.assertIn("换一批", str(send.call_args))
+            gateway.message({"callback_query": callback})
+        self.assertEqual(board()["state"], "queued")
+        self.assertEqual(board()["expires"], original["expires"])
+        for field in ("choices", "reference", "choice", "notify_at", "selection_notify_at", "run_id"):
+            self.assertNotIn(field, board())
+        self.assertIn("失效", choose(owner, "p", "/pick", ref + " 2"))
+        with patch("core.model_manager.ModelManager.decide", side_effect=[ideas(3), ideas(4)]) as planner:
+            self.assertTrue(work_next(*args))
+            self.assertIn("Topic 3", str(cast(Document, planner.call_args.args[2])))
+            self.assertEqual(board()["state"], "queued")
+            _ = self.db.editorial_ballots.update_one({"_id": original["_id"]}, {"$set": {"next": 0}})
+            self.assertTrue(work_next(*args))
+        new = string_field(board(), "reference")
+        self.assertNotEqual(new, ref)
+        self.assertIn("失效", choose(member, "p", "/pitches", "refresh " + ref))
+        self.assertEqual(board()["refresh_count"], 1)
+        with patch.object(gateway.bot, "call", return_value={"message_id": 6}) as send:
+            gateway.send_weekly_pitches()
+            gateway.send_weekly_pitches()
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("Topic 6", str(send.call_args))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pick = pool.submit(choose, owner, "p", "/pick", new + " 1")
+            refresh = pool.submit(choose, member, "p", "/pitches", "refresh " + new)
+            _ = pick.result(), refresh.result()
+        result = board()
+        if result["state"] == "selected":
+            self.assertEqual(result["choice"], 1)
+            self.assertIn("已选", choose(member, "p", "/pitches", "refresh " + new))
+        else:
+            self.assertEqual(result["state"], "queued")
+            self.assertNotIn("choice", result)
+            self.assertNotIn("selection_notify_at", result)
+
+    def test_refresh_after_topic_change_does_not_forward_obsolete_evidence(self):
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        access = Access(tokens={"x" * 64: owner.actor})
+        product = ProjectProduct(names=("brief",), instructions="Write a report", files=("report.md",))
+        _ = owner.products("p", ProjectProducts(products=(product,)))
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        plan = DailySchedule(weekdays=(3,), local_time="12:00", timezone="UTC", weekly_selection=True, topic="Books",
+                             product="brief", task=TeamRequest(objective="Write a report", deliverable_kind="files"))
+        _ = schedule(owner, "p", "books", plan)
+        _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
+        args = (self.db, owner.cfg, owner.policy, access)
+        self.assertTrue(fire_due(*args))
+        old = Lead(event="Obsolete event", event_at="2026-01-01", signal="Traffic", signal_at="2026-01-02",
+                   source="https://example.org/story", signal_url="https://example.org/chart", dilemma="Read more")
+        _ = self.db.editorial_ballots.update_one({"workspace": key}, {"$set": {
+            "skipped": [{"title": "Book 1"}], "skipped_snapshot": "old", "research": {"snapshot": "old"},
+            "choice_evidence": [old.model_dump(), old.model_dump()]}})
+        choices = WeeklyPitches(choices=[Pitch(series="books", title=f"Book {i}", subject="Books", angle="Review")
+                                         for i in range(1, 4)])
+        with patch("core.model_manager.ModelManager.decide", return_value=choices) as decide:
+            self.assertTrue(work_next(*args))
+            self.assertNotIn("Obsolete event", str(decide.call_args))
+        board = self.db.editorial_ballots.find_one({"workspace": key}) or {}
+        self.assertEqual(board["state"], "ready")
+        self.assertIn("换一批", choose(owner, "p", "/pitches", "refresh " + string_field(board, "reference")))
+        fresh = self.db.editorial_ballots.find_one({"workspace": key}) or {}
+        self.assertNotIn("Obsolete event", str(fresh))
 
     def test_each_weekly_series_waits_for_its_own_choice_and_continues_its_delivered_issues(self):
         member, _, _ = self.member()

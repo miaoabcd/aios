@@ -9,7 +9,7 @@ from core.documents import Document, document, string_field
 from core.emergency import action_window, epoch
 from core.identifiers import Name
 from core.project_schedules import DailySchedule, ScheduleConflict, schedule
-from core.project_workers import WORKER_EFFORTS, ProjectWorkers
+from core.project_workers import ProjectWorkers, worker_choices
 from core.team_policy import ROUTES, DataClass, Mode, PolicyModel, Role
 
 _USAGE = "用法：/manage worker <Worker> <调整要求> 或 /manage schedule <共享计划名> <调整要求>。"
@@ -51,7 +51,7 @@ def edit_project(ctl: Control, project: str, args: str, request: str, *, workspa
         if not agent or not agent.enabled:
             raise ValueError("Unknown project worker")
         snapshot = {"enabled": roster.includes(target), "model": roster.model_for(target), "effort": roster.effort_for(target),
-                    "models": sorted(agent.models), "efforts": WORKER_EFFORTS[agent.engine]}
+                    **worker_choices(agent)}
         allowed = "model, effort (inherit resets the field), enabled (true or false)"
     else:
         current = schedule(ctl, project, target, shared=True)

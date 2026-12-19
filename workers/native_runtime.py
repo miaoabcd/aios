@@ -15,8 +15,9 @@ from urllib.parse import urlsplit
 
 from typing_extensions import override
 
+from core import antigravity
 from core.emergency import state_dir
-from core.native_login import login_path, private_login
+from core.native_login import WorkerLoginRequired, login_path, private_login
 from core.project_skills import MOUNT, active_skills
 from core.team_policy import Agent
 from core.vault_keys import vault_directory
@@ -30,19 +31,31 @@ ROOT = Path(__file__).resolve().parents[1]
 SUBSCRIPTION_ORIGINS = {
     "codex": "https://chatgpt.com",
     "claude": "https://api.anthropic.com",
+    "gemini": antigravity.ORIGIN,
 }
 
 
 def subscription_worker(agent: Agent) -> bool:
-    return (
+    return agent.engine == "gemini" or (
         agent.engine in SUBSCRIPTION_ORIGINS
         and agent.model_origin == SUBSCRIPTION_ORIGINS[agent.engine]
     )
 
 
+def agy_login(executable: Path) -> list[Path]:
+    installed = shutil.which("agy", path=os.environ.get("AIOS_WORKER_PATH", os.environ.get("PATH")))
+    if not installed or Path(installed).resolve() != executable:
+        raise ValueError("Expected the deployment's trusted agy executable")
+    paths = [antigravity.login_home() / name for name in antigravity.LOGIN_FILES]
+    # The native CLI requires the session marker even when it has zero bytes.
+    if not all(private_login(f) and (f.name.endswith("-session") or f.stat().st_size) for f in paths):
+        raise WorkerLoginRequired("gemini")
+    return paths
+
+
 def host_login(agent: Agent, executable: Path) -> Path | None:
     """Only the deployment user's trusted native launcher may use the matching login."""
-    if not subscription_worker(agent):
+    if agent.engine == "gemini" or not subscription_worker(agent):
         return None
     installed = shutil.which(
         agent.engine, path=os.environ.get("AIOS_WORKER_PATH", os.environ.get("PATH"))
@@ -58,10 +71,12 @@ def host_login(agent: Agent, executable: Path) -> Path | None:
 
 
 def subscription_available(agent: Agent, path: str) -> bool:
-    native = shutil.which(agent.engine, path=path)
+    native = shutil.which(agent.executable, path=path)
     if not native or not agent.home.is_dir():
         return False
     try:
+        if agent.engine == "gemini":
+            return bool(agy_login(Path(native).resolve()))
         login = host_login(agent, Path(native).resolve())
         if login is None:
             relative = (
@@ -87,6 +102,85 @@ def codex_permissions(writable: bool) -> list[str]:
     ]
 
 
+def _bind_origin(stack: ExitStack, sockets: Path, args: list[str], index: int,
+                 host: str, port: int, local: bool, timeout: float) -> None:
+    class Origin(socketserver.StreamRequestHandler):
+        @override
+        def handle(self) -> None:
+            targets = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = [ipaddress.ip_address(str(row[4][0])) for row in targets]
+            if not ips or any(
+                (
+                    not ip.is_loopback
+                    if local
+                    else not ip.is_global or ip.is_multicast
+                )
+                for ip in ips
+            ):
+                return
+            with (
+                socket.create_connection(
+                    (str(ips[0]), port), timeout=8
+                ) as upstream,
+                selectors.DefaultSelector() as sel,
+            ):
+                client = cast(socket.socket, self.connection)
+                _ = sel.register(client, selectors.EVENT_READ, upstream)
+                _ = sel.register(upstream, selectors.EVENT_READ, client)
+                while events := sel.select(timeout=timeout):
+                    for key, _mask in events:
+                        body = cast(socket.socket, key.fileobj).recv(65536)
+                        if not body:
+                            return
+                        cast(socket.socket, key.data).sendall(body)
+
+    sock = sockets / f"model-{index}"
+    relay = socketserver.ThreadingUnixStreamServer(str(sock), Origin)
+    relay.daemon_threads = True
+    _ = stack.enter_context(serve_local(relay))
+    args += ["--ro-bind", str(sock), "/run/origin.sock" if local else origin_socket(index)]
+
+
+def _proxy_env(args: list[str]) -> None:
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        args += ["--setenv", var, PROXY_URL]
+
+
+def _transport(args: list[str]) -> list[str]:
+    args += ["--ro-bind", str(ROOT / "tools/browser/inside.py"), "/opt/transport.py"]
+    return ["/usr/bin/python3", "-I", "/opt/transport.py"]
+
+
+@contextmanager
+def _agy_runtime(exe: Path, timeout: float) -> Generator[Callable[[list[str]], list[str]], None, None]:
+    # Only the controller-supplied text enters this namespace. Neither a persistent
+    # CLI profile nor repository-local rules, MCP servers or hooks are loaded.
+    logins = agy_login(exe)
+    with tempfile.TemporaryDirectory(prefix="agy-turn-") as directory, ExitStack() as stack:
+        root = Path(directory)
+        home = root / "home"
+        home.mkdir(mode=0o700)
+        args = isolated_command(home, cwd="/job")
+        args += ["--dir", "/job", "--ro-bind", str(exe), "/opt/agy"]
+        for login, name in zip(logins, antigravity.LOGIN_FILES, strict=True):
+            args += ["--ro-bind", str(login), "/home/desktop/" + name]
+        _proxy_env(args)
+        for index, host in enumerate(antigravity.HOSTS):
+            _bind_origin(stack, root, args, index, host, 443, False, timeout)
+        runner = [*_transport(args), "sites", *(h + ":443" for h in antigravity.HOSTS), "--", "/opt/agy"]
+
+        def wrap(command: list[str]) -> list[str]:
+            if command[0] != "agy":
+                raise ValueError("Unexpected native engine")
+            return [*args, "--", *runner, *command[1:]]
+
+        token = active_login.set(None)
+        try:
+            yield wrap
+        finally:
+            active_login.reset(token)
+
+
 @contextmanager
 def native_runtime(
     agent: Agent,
@@ -97,14 +191,19 @@ def native_runtime(
     *,
     preserve_paths: bool = False,
     writable: bool = False,
-    effort: str | None = None,
 ) -> Generator[
     tuple[Callable[[list[str]], list[str]], dict[str, StdioTool]], None, None
 ]:
-    native = shutil.which(agent.engine, path=path)
+    native = shutil.which(agent.executable, path=path)
     if not native:
         raise ValueError("Native executable missing: " + agent.engine)
     exe = Path(native).resolve(strict=True)
+    if agent.engine == "gemini":
+        if tools or writable or preserve_paths or not agent.home.is_dir():
+            raise ValueError("Expected a configured text-only Gemini worker")
+        with _agy_runtime(exe, timeout) as launch:
+            yield launch, {}
+        return
     inside = str(workspace.resolve()) if preserve_paths else "/job/" + workspace.name
     args = isolated_command(agent.home, cwd=inside)
     if preserve_paths:
@@ -186,18 +285,6 @@ def native_runtime(
         if interpreter_path.is_absolute() and (environment / "pyvenv.cfg").is_file():
             args += ["--ro-bind", str(environment), "/opt/worker-venv"]
             runner = ["/opt/worker-venv/bin/python", entry]
-    if agent.engine == "gemini":
-        args += ["--ro-bind", str(ROOT / "tools/native_env.py"), "/opt/native-env.py"]
-        runner = [
-            "/usr/bin/python3",
-            "-I",
-            "/opt/native-env.py",
-            agent.model_origin or "",
-            effort or "",
-            *runner,
-        ]
-    policy = ROOT / "config/gemini-readonly.toml"
-    args += ["--ro-bind", str(policy), "/opt/gemini-policy.toml"]
     with (
         tempfile.TemporaryDirectory(prefix="team-io-") as directory,
         ExitStack() as stack,
@@ -241,67 +328,17 @@ def native_runtime(
             port = url.port or 443
             local = url.scheme == "http"
 
-            class Origin(socketserver.StreamRequestHandler):
-                @override
-                def handle(self) -> None:
-                    targets = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-                    ips = [ipaddress.ip_address(str(row[4][0])) for row in targets]
-                    if not ips or any(
-                        (
-                            not ip.is_loopback
-                            if local
-                            else not ip.is_global or ip.is_multicast
-                        )
-                        for ip in ips
-                    ):
-                        return
-                    with (
-                        socket.create_connection(
-                            (str(ips[0]), port), timeout=8
-                        ) as upstream,
-                        selectors.DefaultSelector() as sel,
-                    ):
-                        client = cast(socket.socket, self.connection)
-                        _ = sel.register(client, selectors.EVENT_READ, upstream)
-                        _ = sel.register(upstream, selectors.EVENT_READ, client)
-                        while events := sel.select(timeout=timeout):
-                            for key, _mask in events:
-                                body = cast(socket.socket, key.fileobj).recv(65536)
-                                if not body:
-                                    return
-                                cast(socket.socket, key.data).sendall(body)
-
-            sock = sockets / "model"
-            relay = socketserver.ThreadingUnixStreamServer(str(sock), Origin)
-            relay.daemon_threads = True
-            _ = stack.enter_context(serve_local(relay))
+            _bind_origin(stack, sockets, args, 0, host, port, local, timeout)
             if local:
-                mount = "/run/origin.sock"
                 transport = [f"local:{port}"]
             else:
-                mount = origin_socket(0)
                 authority = (
                     f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
                 )
                 transport = ["sites", f"{authority}:{port}", "--"]
-                for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                    args += ["--setenv", var, PROXY_URL]
+                _proxy_env(args)
                 args += ["--setenv", "NODE_USE_ENV_PROXY", "1"]
-            args += [
-                "--ro-bind",
-                str(sock),
-                mount,
-                "--ro-bind",
-                str(ROOT / "tools/browser/inside.py"),
-                "/opt/transport.py",
-            ]
-            runner = [
-                "/usr/bin/python3",
-                "-I",
-                "/opt/transport.py",
-                *transport,
-                *runner,
-            ]
+            runner = [*_transport(args), *transport, *runner]
 
         protected = [
             vault_directory().resolve(),
@@ -326,6 +363,7 @@ def native_runtime(
                 for secret in (
                     login_path("codex"),
                     login_path("claude"),
+                    *(antigravity.login_home() / name for name in antigravity.LOGIN_FILES),
                 ):
                     if secret.is_relative_to(mount) and not (
                         login == secret == mount
@@ -370,15 +408,7 @@ def native_runtime(
                     "--restricted" if part == "--safe-mode" else part
                     for part in command
                 ]
-            return [
-                *args,
-                "--",
-                *runner,
-                *[
-                    "/opt/gemini-policy.toml" if v == str(policy) else v
-                    for v in command[1:]
-                ],
-            ]
+            return [*args, "--", *runner, *command[1:]]
 
         audits = tuple(Path(tool.args[tool.args.index("--audit-file") + 1])
                        for tool in (tools or {}).values() if "--audit-file" in tool.args)

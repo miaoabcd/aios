@@ -77,7 +77,7 @@ class StudyTests(CollaborationFixture):
                 if "fail QA" in material["objective"]:
                     answer.update(verdict="revise",text="Missing approval for prepaid terms")
         """)
-        for name in ("codex", "claude", "gemini"):
+        for name in ("codex", "claude", "agy"):
             worker = self.root / "bin" / name
             _ = worker.write_text(
                 worker.read_text().replace(
@@ -236,7 +236,7 @@ class StudyTests(CollaborationFixture):
         _ = (self.root / "controller.json").write_text(json.dumps(raw))
         metrics = "def summarize(trace):\n    return {'sessions':len(trace),'max_inventory':max((abs(row['position']) for row in trace),default=0)}\n"
         _ = (project / "metrics.py").write_text("# Inventory statistics\n")
-        for engine in ("codex", "claude", "gemini"):
+        for engine in ("codex", "claude", "agy"):
             worker = self.root / "bin" / engine
             code = worker.read_text()
             hook = (

@@ -17,10 +17,12 @@ from fastapi import FastAPI
 from playwright.sync_api import Page, expect, sync_playwright
 
 from api.main import application
+from core.antigravity import ORIGIN
 from core.approvals import Approval
 from core.control import Access, Control, Identity
 from core.controller_config import Config
 from core.documents import document, string_field
+from core.team_policy import Agent
 from tests.gui import chrome_executable, private_desktop
 from tests.team_runtime import CollaborationFixture
 from tools.computer_use.xfce_browser import SOCKET_NAME
@@ -181,9 +183,14 @@ class DashboardTests(CollaborationFixture):
                 }
             }
         )
+        policy = self.policy("http://127.0.0.1")
+        policy.agents["gemini"] = Agent(
+            engine="gemini", home=self.root / "gemini", model_origin=ORIGIN,
+            roles=frozenset({"researcher"}), max_concurrent=1, max_calls=100,
+        )
         with (
             serve(
-                application(self.db, cfg, self.policy("http://127.0.0.1"), access)
+                application(self.db, cfg, policy, access)
             ) as url,
             sync_playwright() as pw,
         ):
@@ -206,6 +213,15 @@ class DashboardTests(CollaborationFixture):
                 effort = codex.get_by_label("推理强度（effort）")
                 model.fill("project-model")
                 _ = effort.select_option("low")
+                gemini = page.get_by_role("group", name="gemini · gemini", exact=True)
+                gemini_model = gemini.get_by_label("模型 ID")
+                gemini_effort = gemini.get_by_label("推理强度（effort）")
+                _ = gemini_model.select_option("gemini-4-neon")
+                _ = gemini_effort.select_option("xhigh")
+                _ = gemini_model.select_option("gemini-4-carbon")
+                expect(gemini_effort.locator("option[value=xhigh]")).to_have_count(0)
+                expect(gemini_effort).to_have_value("")
+                _ = gemini_effort.select_option("high")
                 page.get_by_role("button", name="保存项目 Worker").click()
                 expect(page.get_by_role("status")).to_have_text("已保存，新任务将使用此配置。")
                 _ = current.select_option("other")
@@ -214,6 +230,8 @@ class DashboardTests(CollaborationFixture):
                 _ = current.select_option("p")
                 expect(model).to_have_value("project-model")
                 expect(effort).to_have_value("low")
+                expect(gemini_model).to_have_value("gemini-4-carbon")
+                expect(gemini_effort).to_have_value("high")
                 page.get_by_role("button", name="模型与数据权限", exact=True).click()
                 data = page.get_by_role("group", name="允许发送给规划模型和 Worker 的资料", exact=True)
                 inheritance = data.get_by_label("继承部署策略")

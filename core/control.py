@@ -51,7 +51,8 @@ from core.project_models import ProjectModels
 from core.project_permissions import PermissionEdit, PermissionView, project_permissions
 from core.project_products import ProjectProducts
 from core.project_skills import Package, ProjectSkills
-from core.project_workers import WORKER_EFFORTS, ProjectWorkers
+from core.project_workers import ProjectWorkers, worker_choices
+from core.resources import use_resource
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 from tools.team import Arguments, execute
 from workflows.collaboration import Collaboration
@@ -172,6 +173,10 @@ def _withdraw_work(
 ) -> None:
     """Finish unstarted work; a running stage acknowledges cancellation itself."""
     scope: Document = {"principal_id": principal, "project_id": project}
+    _ = db.studio_jobs.update_many(
+        {**scope, "state": {"$nin": ["done", "cancelled", "failed", "inspect"]}},
+        {"$set": {"stop": True, "withdrawn": True}},
+    )
     _ = db.project_schedules.update_many(
         {**scope, "$or": [{"enabled": True}, {"paused_reason": "awaiting_topic"}]},
         {"$set": {"enabled": False, "next_at": None, "paused_reason": "access_revoked"}, "$unset": {"pending_at": ""}},
@@ -643,8 +648,7 @@ class Control:
                     "id": name,
                     "engine": agent.engine,
                     "roles": sorted(agent.roles),
-                    "models": sorted(agent.models),
-                    "efforts": list(WORKER_EFFORTS[agent.engine]),
+                    **worker_choices(agent),
                 }
                 for name, agent in self.policy.agents.items()
                 if agent.enabled
@@ -734,8 +738,11 @@ class Control:
                 continue
             if worker not in self.policy.agents or team.ctx.artifact_root is None:
                 raise WorkerBlocked("Scheduled browser worker unavailable")
-            result = team.registry.probe(worker, "operator", team.ctx.artifact_root / "probes", key, tool,
-                                         probe.title, url=probe.origin + "/", data_class="public", timeout=cfg.timeout)
+            # Hold the same shared locks as the browser child through startup and
+            # observation. A scheduled owner must not be mistaken for a failed probe.
+            with use_resource(cfg.resource_root, key, None):
+                result = team.registry.probe(worker, "operator", team.ctx.artifact_root / "probes", key, tool,
+                                             probe.title, url=probe.origin + "/", data_class="public", timeout=cfg.timeout)
             if result["health"] != "ready":
                 raise WorkerBlocked("Scheduled browser check did not pass")
 
@@ -787,7 +794,7 @@ class Control:
                 self.refresh_browser_workers(project, request, task)
             except WorkerLoginRequired as exc:
                 return team.waiting("waiting_worker", login=exc)
-            except WorkerBlocked:
+            except (ResourceBusy, WorkerBlocked):
                 return team.waiting("waiting_worker")
         if not planned and self.policy.primary:
             from tools.hermes_team import plan_with_hermes

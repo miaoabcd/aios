@@ -130,7 +130,7 @@ AIOS_DESKTOP_EVIDENCE="$PWD/artifacts/desktop44" AIOS_BROWSER_EVIDENCE="$PWD/art
 
 工作区成品可选择 `editorial` 模式。临时交办和定时触发都使用成品登记的撰稿人与独立审核员。要求配图的长文增加一名设计 Worker，审核通过后才生成封面及可选数据图。项目可设置 `editorial.illustrated_pdf=true`，在设计阶段合排正文、封面、带来源的图表及文末参考资料，并保留原稿和独立图片。也可独立设置 `editorial.publish_html=true`，按同一图表位置生成用于手动发布的离线富文本页面。[成品配置、工作分配与文件命名](User_Manual.md#delivery)
 
-`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后，将每个 Worker 的 `home` 改成已为该实例准备的绝对路径，再填写模型等本机参数。此阶段的兼容性复验使用 Gemini CLI 0.71.1。仅启用 Codex 和 Claude 的部署可以使用自己的两个引擎；复现 Gemini 用例时才需安装相应 CLI。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
+`tools.team` 是协作任务的本地入口，沿用上一节的项目、文件清单、数据库连接和资源登记。`config/team.example.json` 定义 Worker、可用角色、模型与预算。复制到 `secrets/team.json` 后，将每个 Worker 的 `home` 改成已为该实例准备的绝对路径，再填写模型等本机参数。需要 Gemini 时，安装并登录 Antigravity CLI（`agy`）。只使用 Codex 和 Claude 的部署不需要安装它。项目的八个技能位于 `skills/`，以下命令把适用的技能和 Hermes 身份写入专用持久目录。
 
 ```bash
 .venv/bin/python -B -m tools.team_skills --policy secrets/team.json \
@@ -142,7 +142,7 @@ team=(.venv/bin/python -B -m tools.team --config secrets/controller.json \
 "${team[@]}" model-status
 ```
 
-每个 Worker 使用独立 HOME。需要模型连接时，在 Worker 的 `model_origin` 登记一个 HTTPS 来源或明确的 IPv4 回环服务端口。原生账号材料由该 CLI 的私有 HOME 提供。Gemini API key 也可放在对应 HOME 的 `.gemini/api-key`，文件权限设为 `0600`。规划 profile 可配置本机 Claude CLI、Codex CLI，或兼容 Chat Completions 的端点。以下端点型 profile 的`auth` 可选 `local`、`api_key` 或 `oauth`。后两种使用各自的 `credential_file`。管理员以 `approved_fallback` 指定允许的备用模型，并在启用前使用 `probe-model PROFILE` 分别验证主备。每个项目可在控制台「项目设置 → 模型与数据权限」收紧主备规划配置和任务资料等级。有效范围取项目与部署许可的交集。新协作任务的 `data_class` 默认为 `public`，提交内部或受限资料时显式指定 `internal` 或 `restricted`。[配置和恢复步骤](User_Manual.md#workers)
+每个 Worker 使用独立 HOME。需要模型连接时，在 Worker 的 `model_origin` 登记一个 HTTPS 来源或明确的 IPv4 回环服务端口。Gemini 个人订阅使用 [Antigravity CLI](User_Manual.md#gemini-subscription) 复用部署用户的文件式登录。Gemini 的服务地址固定，控制器拒绝自定义端点。规划 profile 可配置本机 Claude CLI、Codex CLI，或兼容 Chat Completions 的端点。以下端点型 profile 的`auth` 可选 `local`、`api_key` 或 `oauth`。后两种使用各自的 `credential_file`。管理员以 `approved_fallback` 指定允许的备用模型，并在启用前使用 `probe-model PROFILE` 分别验证主备。每个项目可在控制台「项目设置 → 模型与数据权限」收紧主备规划配置和任务资料等级。有效范围取项目与部署许可的交集。新协作任务的 `data_class` 默认为 `public`，提交内部或受限资料时显式指定 `internal` 或 `restricted`。[配置和恢复步骤](User_Manual.md#workers)
 
 `refresh-health` 检查到期的规划模型和使用独立模型端点的文本角色。本机订阅 CLI 的文本角色直接按项目配置接单，手动角色探测可用于诊断。检查结果的有效期由 `health_seconds` 决定。操作员须在指定资源上完成观察探针。使用本地测试站点时可运行 `probe claude operator --resource browser:demo --expect 页面上的校验文字`。使用公开 HTTPS 文档时可指定页面并核对标题，例如 `probe codex operator --resource browser:eth-btc --url https://doc.rust-lang.org/cargo/commands/cargo-test.html --expect "cargo test - The Cargo Book"`。GUI 探测默认按内部资料处理。仅当测试页面、会话及可能看到的内容均为公开资料时，可加 `--data-class public` 验证只允许公开资料的项目。探测和正式任务遵循同一份项目网站权限。桌面探针使用 `desktop:编号`，以实际截图上的文字作为期望值。资源探测记录 CLI 版本，操作员须持有该资源有效的验证记录。模型探针和实际决策共用额度，按 UTC 日期和 `quota_group` 记录调用次数。令牌数缺失记为 unknown；启用令牌预算时，未知用量会暂停该额度组后续调用。
 
@@ -178,7 +178,7 @@ team=(.venv/bin/python -B -m tools.team --config secrets/controller.json \
 
 `context` 读取项目记忆及版本，`context --version N` 可复查历史快照，`remember 版本 decisions 文本` 带版本写入。`send 收件角色 幂等键 消息类型 正文` 和 `messages 收件角色` 操作当前任务的持久消息。Worker 可在结构化结果中发出问题、回答或审核意见。控制器验证角色来源、收件岗位与成果，等并行分支全部结束后才投递该轮消息。下游阶段在结果验证后确认消费，重启可继续读取。并行工作各用独立 clone，控制器在自己的 Git worktree 检验原始测试。原项目是否已经初始化 Git 不影响使用。
 
-本地复验使用真实的 Hermes、Gemini CLI、Chromium、私有 MongoDB 和 Git。厂商推理响应用回环服务提供，协作任务使用可重复的 Worker 输出。实际厂商认证和视觉理解列入第 52 步。全仓回归通过 29 项单元测试和 48 项集成测试，Ruff 通过，BasedPyright 零错误、零告警。第 47–48 步的专项复验命令如下。
+本地复验使用真实的 Hermes、Chromium、私有 MongoDB 和 Git。常规回归使用回环服务和可重复的 Worker 输出，Gemini 订阅通过独立环境中的 Antigravity CLI 单独实测。实际厂商认证和视觉理解列入第 52 步。全仓回归通过 29 项单元测试和 48 项集成测试，Ruff 通过，BasedPyright 零错误、零告警。第 47–48 步的专项复验命令如下。
 
 ```bash
 .venv/bin/python -B -m unittest -v tests.native_model_runtime tests.team_runtime

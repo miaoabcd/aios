@@ -18,6 +18,7 @@ from urllib.parse import quote
 from mcp.shared.memory import create_connected_server_and_client_session
 from typing_extensions import override
 
+from core.antigravity import LOGIN_FILES
 from core.control import Control, Identity
 from core.documents import Document, document, load_document, string_field
 from core.model_manager import ModelManager, WaitingMaster
@@ -133,6 +134,9 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
                 level="high" if args[args.index("--model")+1]=="pin-first" else "low"
                 assert f'model_reasoning_effort="{level}"' in args
             task=sys.stdin.read()
+            if engine=="agy":
+                assert "--no-server" in sys.argv
+                task=json.loads(task)["message"]["content"]
             if task.startswith("Capability probe"):
                 probe=json.loads(task.removeprefix("Capability probe "))
                 answer=json.dumps({"nonce":probe["nonce"],"answer":{"pm":"100ms","architect":"B","engineer":"3","qa":"fail","reviewer":"revise","researcher":"A"}[probe["role"]]})
@@ -161,17 +165,35 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
                 print(json.dumps(dict(type="result",subtype="success",is_error=False,
                                       result="See structured response" if structured else answer,**structured)))
             else:
-                assert "--admin-policy" in sys.argv
-                print(json.dumps(dict(response=answer)))
+                assert engine=="agy"
+                print(json.dumps({"event":"init","init":{"model":sys.argv[sys.argv.index("--model")+1]}}))
+                print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":answer}}))
         """)
         sentinel = self.root / "master-private"
         _ = sentinel.write_text("fixture")
         body = body.replace("CONTROLLER_HERMES_HOME", repr(str(Path.home() / ".hermes")))
         body = body.replace("CONTROLLER_SENTINEL", repr(str(sentinel)))
-        for exe in ("codex", "claude", "gemini"):
+        for exe in ("codex", "claude", "agy"):
             file = self.root / "bin" / exe
-            _ = file.write_text("#!" + sys.executable + "\n" + body)
+            interpreter = "/usr/bin/python3" if exe == "agy" else sys.executable
+            _ = file.write_text("#!" + interpreter + "\n" + body)
             file.chmod(0o700)
+        trusted = self.root / "trusted"
+        trusted.mkdir()
+        (trusted / "agy").symlink_to(self.bin_dir / "agy")
+        owner = self.root / "test-login"
+        for relative in LOGIN_FILES:
+            entry = owner / relative
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.touch(mode=0o600)
+            _ = entry.write_text("synthetic")
+        for key, path in (("AIOS_WORKER_PATH", trusted), ("AIOS_AGY_LOGIN_HOME", owner)):
+            previous = os.environ.get(key)
+            if previous is None:
+                self.addCleanup(os.environ.pop, key, None)
+            else:
+                self.addCleanup(os.environ.__setitem__, key, previous)
+            os.environ[key] = str(path)
         _ = (self.root / "controller.json").write_text(
             json.dumps(
                 {
@@ -212,7 +234,8 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
             {
                 "version": self._testMethodName,
                 "agents": {
-                    e: {"engine": e, "home": self.root / e, "roles": self.roles}
+                    e: {"engine": e, "home": self.root / e,
+                        "roles": [r for r in self.roles if e != "gemini" or r != "operator"]}
                     for e in ("codex", "claude", "gemini")
                 },
                 "profiles": profiles,

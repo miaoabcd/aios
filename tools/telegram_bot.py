@@ -8,9 +8,11 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -48,6 +50,7 @@ from core.project_products import ProductConflict
 from core.project_schedules import ScheduleConflict, human_control
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
+from core.studio import MAX_UPLOAD, WAIT_INTERVAL, WAITING, Desk, StudioError, receipt
 from core.team_policy import (
     DEFAULT_TASK_DATA_CLASS,
     DataClass,
@@ -238,6 +241,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         "已登记的项目交付品可直接说「写一篇短帖」。其他项目成品用 /deliver files <要求> 或 /deliver report <独立报告要求>。日常问答直接回复。",
         "",
         "选择团队和工具",
+        "/studio 查看当前项目制作台的操作说明、分镜和制作队列。",
         "/skills 查看全局技能，有当前项目时也列出项目技能。/skill_install <GitHub 地址> 安装，或发送 SKILL.md、ZIP 附件并填写说明 /skill_install。/skill_remove <名称> 卸载。",
         "/agents 查看 Worker 和角色，/agent <Worker> [角色] 指定执行者。",
         "/mode <模式> 选择 single、pipeline、parallel、debate、review_repair 或 study。偏好仅在当前项目生效，/mode auto 恢复按任务决定。",
@@ -247,6 +251,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划；/schedule weekly 名称 2,5 HH:MM 时区 任务说明 创建每周计划。",
         "/schedule show|pause|resume|delete 名称 查看、暂停、恢复或删除。",
         "/pitches 查看各系列本周选题。/pitches <计划名> 查看该系列的候选，复制 /pick <本期标识> <编号> 选一篇开写。",
+        "都不满意时点「都不满意，换一批」或发 /pitches refresh <本期标识>，为该系列所有成员重选。",
         "/topics 查看当前项目的共享长文主题。项目成员可发 /topic <计划名> 后直接描述主题，或用 /topic clear <计划名> 清空。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
@@ -314,6 +319,12 @@ class Bot:
         size = attachment.get("file_size")
         if isinstance(size, int) and size > MAX_PACKAGE:
             raise SkillError("上传文件最大为 8 MiB。")
+        return Package.read(self.file_bytes(attachment, MAX_PACKAGE), archive=name.endswith(".zip"))
+
+    def file_bytes(self, attachment: Document, limit: int) -> bytes:
+        size = attachment.get("file_size")
+        if isinstance(size, int) and size > limit:
+            raise StudioError("附件超过大小上限。")
         meta = document(
             self.call("getFile", {"file_id": string_field(attachment, "file_id")})
         )
@@ -323,9 +334,7 @@ class Bot:
             for segment in path.split("/")
         ):
             raise SkillError("Telegram 返回了无法使用的文件地址。")
-        return Package.read(
-            download(self.file_base + path, MAX_PACKAGE), archive=name.endswith(".zip")
-        )
+        return download(self.file_base + path, limit)
 
     def call(self, method: str, fields: Document) -> object:
         params = dict(fields)
@@ -387,6 +396,13 @@ class Bot:
             raise ValueError("Bot transport unavailable") from None
 
 
+def studio_attachment(msg: Document) -> object:
+    photos = msg.get("photo")
+    if msg.get("caption") == "/studio asset" and isinstance(photos, list) and photos:
+        return next(reversed(cast(list[object], photos)))
+    return msg.get("document", msg.get("video"))
+
+
 class Gateway:
     def __init__(
         self,
@@ -403,6 +419,10 @@ class Gateway:
         self.bot: Bot = bot
         for records in (db.team_requests, db.workflow_runs):
             _ = records.create_index("login_alert.next", sparse=True)
+        _ = db.studio_jobs.create_index(
+            [("bot", 1), ("state", 1), ("created", 1)],
+            partialFilterExpression={"action": "render"}, name="studio_progress",
+        )
         _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
         _ = db.bot_jobs.create_index([("bot_id", 1), ("chat", 1), ("project", 1), ("run_id", 1)],
                                      partialFilterExpression={"schedule_key": {"$exists": True}}, name="scheduled_final_recipient")
@@ -532,10 +552,10 @@ class Gateway:
         except PermissionError:
             return
         text = msg.get("text")
-        attachment = msg.get("document")
+        attachment = studio_attachment(msg)
         if is_document(attachment):
             caption = msg.get("caption")
-            if not isinstance(caption, str) or caption.strip() != "/skill_install":
+            if not isinstance(caption, str) or caption.strip() not in ("/skill_install", "/studio analyze", "/studio asset"):
                 return
             text = caption
         if not isinstance(text, str) or not text.strip():
@@ -675,7 +695,7 @@ class Gateway:
             reply = _command_reply(address, cmd, result, raw=raw, page=page, run=args)
             if cmd == "/result" and is_document(result) and (reply["method"] == "sendDocument" or page > 1 or "\n\n继续阅读：" in str(reply.get("text", ""))):
                 result_ref = {"run": args, "evidence_sha256": _result_evidence(result), "raw": raw, "page": page}
-        except (SkillError, ProjectDataDenied, ProductConflict, ScheduleConflict, SiteCapacity, SitePermissionsBusy) as exc:
+        except (StudioError, SkillError, ProjectDataDenied, ProductConflict, ScheduleConflict, SiteCapacity, SitePermissionsBusy) as exc:
             reply = {**address, "method": "sendMessage", "text": str(exc)}
         except ProjectLimitReached as exc:
             reply = {**address, "method": "sendMessage", "text": "已达项目限额 " + exc.resource + "，请在额度恢复后重试。"}
@@ -948,6 +968,14 @@ class Gateway:
             if ctl.actor.admin:
                 return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
             return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
+        if cmd == "/studio":
+            msg = document(update.get("message", {}))
+            attachment = studio_attachment(msg)
+            def fetch() -> bytes:
+                return self.bot.file_bytes(document(attachment), MAX_UPLOAD)
+            if not self.access.bot_id:
+                raise PermissionError("Missing bot")
+            return Desk(ctl, project).telegram(args, chat, self.access.bot_id, number, fetch if is_document(attachment) else None)
         if cmd == "/manage":
             ctl.admin()
             return "用法：/manage worker <实例> <调整要求> 或 /manage schedule <共享计划名> <调整要求>。"
@@ -1335,7 +1363,7 @@ class Gateway:
             return
         chat, origin = msg.get("chat"), msg.get("from")
         user = sender.get("id")
-        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([1-9])", str(callback.get("data", "")))
+        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([1-9]|refresh)", str(callback.get("data", "")))
         if (not match or type(user) is not int or not is_document(chat) or chat.get("type") != "private" or chat.get("id") != user
                 or not is_document(origin) or origin.get("id") != self.access.bot_id or not isinstance(callback.get("id"), str)):
             return
@@ -1343,7 +1371,8 @@ class Gateway:
         board = self.db.editorial_ballots.find_one({"reference": reference}, {"project": 1})
         try:
             ctl = self.control(user)
-            result = choose(ctl, string_field(board, "project"), "/pick", reference + " " + index) if board else "本期选题已失效。"
+            cmd, args = ("/pitches", "refresh " + reference) if index == "refresh" else ("/pick", reference + " " + index)
+            result = choose(ctl, string_field(board, "project"), cmd, args) if board else "本批选题已失效，请查看最新候选。"
         except (PermissionError, ValueError):
             result = "当前无法选择，请核对项目权限和本期状态。"
         try:
@@ -1389,8 +1418,11 @@ class Gateway:
                                    "text": format_pick_receipt(current) if selection_receipt else format_board(current, notification=True)}
                 if current["state"] == "ready":
                     document_choices = TypeAdapter(list[Document]).validate_python(current["choices"])
-                    reply["reply_markup"] = {"inline_keyboard": [[{"text": f"选 {i}", "callback_data": f"pick/{reference}/{i}"}
-                                                                   for i in range(1, len(document_choices) + 1)]]}
+                    buttons = [[{"text": f"选 {i}", "callback_data": f"pick/{reference}/{i}"}
+                                for i in range(1, len(document_choices) + 1)]]
+                    if "series" in current:
+                        buttons.append([{"text": "都不满意，换一批", "callback_data": f"pick/{reference}/refresh"}])
+                    reply["reply_markup"] = {"inline_keyboard": buttons}
                 outcome = self.deliver(f"{event}/{reference}/{chat}", reply)
                 retry = retry or outcome in ("RETRY", "SENDING")
         _ = self.db.editorial_ballots.update_one(guard, {"$set": {field: now + 15}} if retry else {"$unset": {field: ""}})
@@ -1424,7 +1456,7 @@ class Gateway:
                     continue
                 if not records.find_one({**guard, **waiting}, {"_id": 1}):
                     break
-                command = "claude auth login" if engine == "claude" else "codex login"
+                command = {"claude": "claude auth login", "gemini": "agy login --no-browser"}.get(engine, "codex login")
                 text = (f"项目 {project} 的 {engine} 登录未能自动恢复，任务已暂停。"
                         + f"请在部署账号下检查登录，必要时执行 {command}，然后在控制台恢复原任务。\n任务 {run}")
                 status = self.deliver(f"worker-login/{run}/{alert['id']}/{chat}",
@@ -1433,8 +1465,90 @@ class Gateway:
             _ = records.update_one(guard, {"$set": {"login_alert.next": time.time() + 10}}
                                    if retry else {"$unset": {"login_alert": ""}})
 
+    @contextmanager
+    def studio_recipient(self, row: Document) -> Generator[tuple[int, Desk], None, None]:
+        # MongoDB decodes larger Telegram IDs as an int subclass.
+        chat = row.get("chat")
+        if not isinstance(chat, int) or isinstance(chat, bool) or not 0 < chat < 2**52:
+            raise PermissionError("Missing recipient")
+        chat = int(chat)
+        project = string_field(row, "project_id")
+        ctl = self.control(chat)
+        with membership_access(ctl.actor.principal, project, shared=True):
+            desk = Desk(ctl, project)
+            if ctl.actor.principal != row["principal_id"] or not desk.enabled or desk.key != row["workspace"]:
+                raise PermissionError("Project access changed")
+            yield chat, desk
+
+    def send_studio_progress(self, now: float) -> None:
+        if not self.access.bot_id:
+            return
+        due: Document = {
+            "bot": self.access.bot_id, "action": "render", "epoch": epoch(),
+            "stop": {"$ne": True}, "withdrawn": {"$ne": True},
+            "start_notice": {"$ne": True},
+            "$or": [
+                {"state": "rendering"},
+                {"state": {"$in": WAITING}, "created": {"$lte": now - WAIT_INTERVAL},
+                 "wait_notice_at": {"$not": {"$gt": now - WAIT_INTERVAL}}},
+            ],
+        }
+        jobs = self.db.studio_jobs
+        for row in jobs.find(due):
+            try:
+                check_running()
+                with self.studio_recipient(row) as (chat, desk):
+                    notice = desk.render_notice(row, now)
+                    if not notice:
+                        continue
+                    event, text = notice
+                    guard: Document = {**due, "_id": row["_id"], "workspace": desk.key,
+                                       "principal_id": row["principal_id"], "chat": chat, "state": row["state"]}
+                    if not jobs.find_one(guard, {"_id": 1}):
+                        continue
+                    result = self.deliver(f"studio/{row['_id']}/{event}",
+                                          {"method": "sendMessage", "chat_id": chat, "text": text})
+                    if result != "RETRY":
+                        fields = {"start_notice": True} if event == "started" else {"wait_notice_at": now}
+                        _ = jobs.update_one({"_id": row["_id"], "workspace": desk.key}, {"$set": fields})
+            except EmergencyStop:
+                return
+            except (OSError, ValueError, KeyError, OverflowError, RecursionError):
+                # Missing or partially written metering data can be read on the next poll.
+                continue
+
+    def send_studio_results(self) -> None:
+        for row in self.db.studio_jobs.find({"bot": self.access.bot_id, "notify": True}).limit(20):
+            try:
+                with self.studio_recipient(row) as (chat, _desk):
+                    reply = _command_reply({"chat_id": chat}, "/studio", receipt(row))
+                    if self.deliver(f"studio/{row['_id']}", reply) == "RETRY":
+                        continue
+            except (ValueError, PermissionError):
+                pass
+            _ = self.db.studio_jobs.update_one({"_id": row["_id"]}, {"$unset": {"notify": ""}})
+
+    def scheduled_blocker(self, run: str, status: Document) -> str | None:
+        """A final-only watcher may break silence when automatic progress has stopped."""
+        reason = {
+            "waiting_worker": "Worker 不可用，请检查实例、角色和浏览器预检",
+            "waiting_master": "主控规划未完成，请检查规划模型",
+            "waiting_budget": "项目额度不足，请检查限额",
+            "waiting_policy": "资料策略限制了执行，请核对项目策略",
+        }.get(str(status.get("status")))
+        if not reason or "login_engine" in status:
+            return None
+        if "scheduler" not in status and not self.db.team_requests.find_one({
+            "_id": run, "admitted": {"$ne": True}, "status": status["status"],
+            "planning.state": {"$in": ["finished", "failed"]}, "login_engine": {"$exists": False},
+        }, {"_id": 1}):
+            return None
+        return reason
+
     def refresh(self) -> None:
         self.send_replies()
+        self.send_studio_results()
+        self.send_studio_progress(time.time())
         self.send_login_alerts()
         self.send_weekly_pitches()
         self.send_weekly_pitches(selection_receipt=True)
@@ -1483,9 +1597,13 @@ class Gateway:
                 ) is not None
                 final_result = False
                 if row.get("kind") == "team":
+                    blocker = None
+                    pending: Document = {}
                     if quiet and not terminal:
                         pending = owner.team(project, watched).status()
-                        if pending.get("status") not in ("waiting_site", "cancelled", "needs_reconciliation"):
+                        if "schedule_key" in row:
+                            blocker = self.scheduled_blocker(ctx.run_id, pending)
+                        if not blocker and pending.get("status") not in ("waiting_site", "cancelled", "needs_reconciliation"):
                             _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
                             continue
                     if quiet and terminal and self.db.workflow_runs.find_one({
@@ -1493,11 +1611,14 @@ class Gateway:
                     }, {"_id": 1}):
                         _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
                         continue
-                    report = owner.team(project, watched).result()
+                    report = pending if blocker else owner.team(project, watched).result()
                     if quiet and is_document(transfer := report.get("google_drive")) and report.get("status") == "completed" and transfer.get("state") in ("pending", "retry"):
                         continue
                     terminal = terminal or report.get("status") == "cancelled"
-                    if report.get("status") == "completed":
+                    if blocker:
+                        reply = {**address, "method": "sendMessage",
+                                 "text": f"项目 {project} 的定时任务未交付。{blocker}，处理后在控制台恢复原任务。\n任务 {ctx.run_id}"}
+                    elif report.get("status") == "completed":
                         final_result = True
                         terminal = True
                         reply = _command_reply(address, "/result", report, raw=row.get("raw_reply") is True,

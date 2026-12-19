@@ -248,6 +248,8 @@ Web 超级用户随后收回测试账号对 `web-policy-acceptance` 的分配，
 
 逐篇短帖的定时通知按计划单独启用。部署者在该计划的 `project_schedules` 记录设置整数 `final_chat`，取值为已加入本项目的 Telegram 超管私聊 ID。用计划所有者、项目、工作区、计划名及实例定位记录。计划须已有 `shared_caption`，资料等级为 `public`，并且没有账号读取授权。下次受理后，调度器为该次运行创建一份最终通知。Bot 在发送前复核项目权限、计划实例及受理记录。移除 `final_chat` 可停止该计划的最终通知。
 
+同一通知会在自动处理停止且需要人工处理 Worker、主控、预算或资料策略问题时提醒指定超管。登录失效由独立的登录提醒处理。检查 `team_requests.planning` 时，`state=queued` 且 `waiting_for=browser` 表示等待已被占用的浏览器。该状态不消耗预检次数，不触发未交付提醒。释放后复用原请求和交付日。确认已受理的运行是否完成，应查看 `workflow_runs.queue` 和 `drive_delivery`，旧的受理状态不能代表已入队任务的执行进度。
+
 2026-12-09 的隔离实测使用独立认证 MongoDB、真实调度与 Worker 服务入口，以及本地测试 Worker。通过普通成员的 API 把公开任务定在 00:11 UTC。到点只登记了一次运行，00:11:03 UTC 已通过普通成果接口取回带 Worker 证据的已完成结果。
 
 可用已分配项目的普通成员建一份几分钟后到期的公开资料计划，核对下次时间、上次记录中的运行 ID 与该主体的任务列表；结束后暂停或删除测试计划。恢复备份时所有原先启用的计划会暂停，激活恢复并重开服务后，由创建者逐项恢复，项目超管也可恢复共享计划。[用户操作](User_Manual.md#daily-schedules) · [自动化验收](../tests/project_schedules.py)
@@ -347,9 +349,11 @@ Web 管理员已登记项目 `eth-btc`，绑定 `~/work/eth-btc`。两个 Codex 
 
 服务环境中的 `AIOS_WORKER_PATH` 指向可信的 Worker 程序安装目录。控制台新建项目时继承该路径。任务中的 Worker 以只读方式复用宿主原生 CLI 登录。宿主使用自定义配置目录时，服务可设置 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`。
 
-若 Worker 在执行任何工作前明确报告令牌过期，控制器在独立的空目录中调用相应 CLI。Codex 使用账号刷新接口。Claude 使用一次禁用工具的简短请求触发原生续期，可能消耗少量订阅额度。续期进程不接收任务内容或项目文件。只有登录文件有更新且宿主原件未被其他进程改动时，才将新登录写回。正常任务无额外续期调用。
+若 Claude 或 Codex Worker 在执行任何工作前明确报告令牌过期，控制器在独立的空目录中调用相应 CLI。Codex 使用账号刷新接口。Claude 使用一次禁用工具的简短请求触发原生续期，可能消耗少量订阅额度。续期进程不接收任务内容或项目文件。只有登录文件有更新且宿主原件未被其他进程改动时，才将新登录写回。正常任务无额外续期调用。
 
 同一部署按引擎加锁，等待者复用已经更新的登录，同一版登录续期失败后 30 秒内抑制重复尝试。续期最多使用原调用剩余时间中的 45 秒。失败时检查 Telegram 超管告警与任务的 `waiting_worker` 状态，恢复方法见[用户手册](User_Manual.md)。验收可运行 `tests.native_model_runtime.WorkerLoginTests`，不需要使真实登录过期。
+
+**Gemini 订阅接入。** 按[用户手册](User_Manual.md#gemini-subscription)登记。部署账号复用 `agy` 的文件式登录，登录根目录默认为该账号的 HOME。Hermes 的控制进程使用 `AIOS_AGY_LOGIN_HOME` 将原登录根目录传给受信任的任务入口。隔离进程仅只读挂载用户范围文件、OAuth 登录文件和会话标记，后者允许为空。网络只放行 `daily-cloudcode-pa.googleapis.com`、`www.googleapis.com` 和 `oauth2.googleapis.com` 的 HTTPS 端口。请求采用单条 JSON 行传入，核对启动模型及唯一最终成功回执。常规回归用[独立测试库与合成登录](../tests/antigravity_runtime.py)，无需实际订阅。真实验收另用已登录的 CLI 和独立验收数据。
 
 2026-12-06 在本机核对了四个实例的原生登录。两个实例完成公开问答，另外两个在一次性工作副本中修改了指定文件。随后用独立数据库和空项目验证了完整调度流程，Hermes 受理公开问题，调度器按项目配置调用 `claude-2`，回执记录了 `claude-opus-5-5`，答案核对通过。
 

@@ -37,6 +37,8 @@
     },
     "gemini": {
       "engine": "gemini",
+      "model_origin": "https://daily-cloudcode-pa.googleapis.com",
+      "models": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
       "home": "/path/to/multiagents/workspaces/team-profiles/gemini",
       "roles": [
         "researcher",

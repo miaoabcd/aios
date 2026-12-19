@@ -129,6 +129,7 @@ def dispatch_plan(
         _ = db.team_requests.update_one(guard, {"$set": {"status": "cancelled", "planning.state": "withdrawn"}})
         return
     active: Document = {**planning, "attempts": attempts + 1, "state": "running"}
+    _ = active.pop("waiting_for", None)
     if not db.team_requests.update_one(
         guard, {"$set": {"planning": active}, "$unset": {"login_alert": "", "login_engine": ""}}
     ).matched_count:
@@ -142,9 +143,15 @@ def dispatch_plan(
         if attempts >= 3:
             raise TimeoutError("Planning attempts exhausted after interruption")
         task = TeamRequest.from_record(row["input"])
-        if "schedule_workspace" in planning or task.mode == "editorial":
-            ctl.refresh_browser_workers(project, request, task)
-        _ = ctl.submit(project, request, task, dispatching=True)
+        try:
+            if "schedule_workspace" in planning or task.mode == "editorial":
+                ctl.refresh_browser_workers(project, request, task)
+        except ResourceBusy:
+            # Yield the planning slot without spending a worker or planning attempt.
+            fields.update({"status": "received", "planning.state": "queued", "planning.waiting_for": "browser",
+                           "planning.next": time.time() + 5, "planning.attempts": attempts})
+        else:
+            _ = ctl.submit(project, request, task, dispatching=True)
     except WorkerLoginRequired as exc:
         fields.update(status="waiting_worker", login_alert=exc.alert(), login_engine=exc.engine)
     except WorkerBlocked:

@@ -19,6 +19,8 @@ htmlcov/
 /.ssh/
 /.codex/
 /.claude/
+.gemini/
+**/.config/antigravity/
 /.hermes/
 /.agents/
 /.config/aios/

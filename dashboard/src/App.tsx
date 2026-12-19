@@ -20,6 +20,7 @@ import { Desktops } from "./pages/Desktops";
 import { Events, Publications, Sessions, Usage } from "./pages/Records";
 import { Models } from "./pages/Models";
 import { ProjectLimits } from "./pages/ProjectLimits";
+import { Studio } from "./pages/Studio";
 import { ProjectSkills } from "./pages/ProjectSkills";
 import { ProjectMembers } from "./pages/ProjectMembers";
 import { ProjectPermissions } from "./pages/ProjectPermissions";
@@ -55,6 +56,7 @@ const NAV: { title: string; admin?: boolean; items: [string, string][] }[] = [
     title: "工作",
     items: [
       ["tasks", "任务"],
+      ["studio", "制作台"],
       ["schedules", "定时任务"],
       ["approvals", "审批"],
       ["desktops", "桌面"],
@@ -372,6 +374,7 @@ function Console({
     "model-policy": () => <ProjectModelPolicy />,
     workers: () => <ProjectWorkers project={project} api={api} />,
     members: () => <ProjectMembers />,
+    studio: () => <Studio />,
     skills: () => <ProjectSkills />,
     permissions: () => <ProjectPermissions project={project} api={api} />,
     limits: () => <ProjectLimits project={project} api={api} />,

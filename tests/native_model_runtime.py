@@ -13,16 +13,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import (
-    BaseHTTPRequestHandler,
     SimpleHTTPRequestHandler,
     ThreadingHTTPServer,
 )
 from pathlib import Path
 from unittest.mock import patch
 
-from typing_extensions import override
-
-from core.documents import document, load_document
 from core.native_login import WorkerLoginRequired
 from core.team_policy import Agent
 from tools.stdio_binding import serve_local
@@ -198,7 +194,7 @@ class NativeModelTests(unittest.TestCase):
             root = Path(directory)
             work = root / "work"
             work.mkdir()
-            for engine in ("codex", "claude", "gemini"):
+            for engine in ("codex", "claude"):
                 with self.subTest(engine=engine):
                     home = root / engine
                     home.mkdir(mode=0o700)
@@ -220,105 +216,6 @@ class NativeModelTests(unittest.TestCase):
                         )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertRegex(result.stdout, r"\d+\.\d+")
-
-    def test_installed_gemini_uses_only_bound_provider(self):
-        paths: list[str] = []
-        levels: list[object] = []
-
-        class Endpoint(BaseHTTPRequestHandler):
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-            def do_POST(self) -> None:
-                paths.append(self.path)
-                body_in = load_document(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                if ":streamGenerateContent" in self.path:
-                    generation = document(body_in.get("generationConfig", {}))
-                    levels.append(document(generation.get("thinkingConfig", {})).get("thinkingLevel"))
-                streaming = ":streamGenerateContent" in self.path
-                result = {
-                    "candidates": [
-                        {
-                            "index": 0,
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": "Gemini verified"}],
-                            },
-                            "finishReason": "STOP",
-                        }
-                    ],
-                    "usageMetadata": {
-                        "promptTokenCount": 2,
-                        "candidatesTokenCount": 2,
-                        "totalTokenCount": 4,
-                    },
-                }
-                body = json.dumps(result)
-                raw = ("data: " + body + "\n\n" if streaming else body).encode()
-                self.send_response(200)
-                self.send_header(
-                    "Content-Type",
-                    "text/event-stream" if streaming else "application/json",
-                )
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                _ = self.wfile.write(raw)
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as host,
-        ):
-            thread = threading.Thread(target=host.serve_forever, daemon=True)
-            thread.start()
-            try:
-                root = Path(directory)
-                home = root / "home"
-                work = root / "workspace"
-                work.mkdir()
-                settings = home / ".gemini"
-                settings.mkdir(parents=True)
-                origin = f"http://127.0.0.1:{host.server_port}"
-                _ = (settings / "settings.json").write_text(
-                    json.dumps(
-                        {"security": {"auth": {"selectedType": "gemini-api-key"}}}
-                    )
-                )
-                token = settings / "api-key"
-                token.touch(mode=0o600)
-                _ = token.write_text("fixture-only")
-                agent = Agent(
-                    engine="gemini",
-                    home=home,
-                    roles=frozenset({"researcher"}),
-                    max_calls=10,
-                    max_concurrent=1,
-                    model_origin=origin,
-                    models=frozenset({"gemini-3-flash-preview"}),
-                )
-                reply = run_turn(
-                    agent,
-                    "Answer in one line.",
-                    work,
-                    root / "logs",
-                    os.environ["PATH"],
-                    50,
-                    model="gemini-3-flash-preview",
-                    effort="low",
-                )
-                self.assertIn("LOW", levels, str(paths))
-                self.assertEqual(
-                    reply.text,
-                    "Gemini verified",
-                    reply.output.stderr_path.read_text()[-3000:]
-                    + reply.output.stdout_path.read_text()[-900:],
-                )
-                self.assertTrue(
-                    any("GenerateContent" in p or "generateContent" in p for p in paths)
-                )
-            finally:
-                host.shutdown()
-                thread.join()
 
 
 class WorkerLoginTests(unittest.TestCase):

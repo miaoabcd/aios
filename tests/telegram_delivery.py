@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx
 from bson import BSON
 
+from core.agent_registry import WorkerBlocked
 from core.control import Access, Identity
 from core.documents import Document, document, load_document, string_field
 from core.emergency import stopped
@@ -127,6 +128,24 @@ class TelegramDeliveryTests(ManagementFixture):
         self.assertTrue(fire_due(self.db, owner.cfg, owner.policy, access))
         job = self.db.bot_jobs.find_one({"bot_id": 907, "workspace_key": workspace}) or {}
         ctx = owner.context("p", string_field(job, "watched_request"))
+        with (patch("core.control.Control.refresh_browser_workers", side_effect=WorkerBlocked("probe failed")),
+              patch.object(gateway.bot, "call", return_value={"message_id": 3}) as alert):
+            for attempt in range(3):
+                _ = self.db.team_requests.update_one({"_id": ctx.run_id}, {"$set": {"planning.next": 0}})
+                self.assertTrue(plan_next(self.db, owner.cfg, owner.policy, access))
+                _ = self.db.bot_jobs.update_one({"_id": job["_id"]}, {"$unset": {"next_check": ""}})
+                gateway.refresh()
+                if attempt < 2:
+                    alert.assert_not_called()
+            gateway.refresh()
+            alert.assert_called_once()
+            notice = document(cast(object, alert.call_args.args[1]))
+            self.assertEqual(notice["chat_id"], chat)
+            self.assertIn("未交付", string_field(notice, "text"))
+            self.assertIn(ctx.run_id, string_field(notice, "text"))
+            self.assertNotIn("login", string_field(notice, "text"))
+            self.assertFalse((self.db.bot_jobs.find_one({"_id": job["_id"]}) or {}).get("done"))
+        _ = self.db.bot_jobs.update_one({"_id": job["_id"]}, {"$unset": {"next_check": ""}})
         _ = self.db.workflow_runs.insert_one({"_id": ctx.run_id, "queue": {"state": "done", "outcome": "completed"}})
         target = gateway.control(chat)
         self.assertEqual(gateway.final_job_owner(job, target, chat).actor.principal, owner.actor.principal)

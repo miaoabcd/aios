@@ -1,0 +1,341 @@
+"""Authenticated production desk API, project membership and bot outbox."""
+
+import hashlib
+import os
+from typing import cast
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from playwright.sync_api import expect, sync_playwright
+
+from api.main import application
+from core.control import Access, Control, Identity
+from core.documents import Document, document, load_document, string_field
+from core.emergency import epoch, mark_stopped
+from core.studio import MAX_UPLOAD, Desk, StudioError
+from tests.control_runtime import ManagementFixture
+from tests.dashboard_runtime import serve
+from tests.gui import chrome_executable
+from tools.telegram_bot import Bot, BotRateLimited, Gateway
+
+
+class DeskTests(ManagementFixture):
+    def desk(self) -> Desk:
+        ctl = self.control()
+        desk = Desk(ctl, "p")
+        _ = self.db.studio_profiles.insert_one({"_id": desk.key})
+        return Desk(ctl, "p")
+
+    def test_admission(self):
+        desk = self.desk()
+        a = desk.submit("plan bird dance", "1")
+        self.assertEqual(a["_id"], desk.submit("plan bird dance", "1")["_id"])
+        with self.assertRaises(StudioError):
+            _ = desk.submit("plan changed", "1")
+        with self.assertRaises(StudioError):
+            _ = desk.submit("render " + str(a["_id"]) + " CONFIRM", "2")
+        _ = self.db.drive_projects.insert_one(
+            {"_id": desk.key, "folder": "fixed", "connection": "test"}
+        )
+        _ = self.db.studio_jobs.update_one(
+            {"_id": a["_id"]}, {"$set": {"state": "done", "plan_hash": "hash"}}
+        )
+        with self.assertRaises(StudioError):
+            _ = desk.submit("render " + str(a["_id"]), "3")
+        command = "render " + str(a["_id"]) + " CONFIRM"
+        r = desk.submit(command, "4")
+        self.assertEqual(r["_id"], desk.submit(command, "5")["_id"])
+        self.assertEqual(self.db.studio_jobs.count_documents(desk.scope), 2)
+        self.assertTrue(desk.submit("stop " + str(r["_id"]), "6")["stop"])
+        mark_stopped()
+        with self.assertRaises(ValueError):
+            _ = desk.submit("plan bird", "7")
+
+    def test_scoped_and_private(self):
+        desk = self.desk()
+        ctl = desk.ctl
+        self.assertTrue(desk.enabled)
+        _ = desk.submit("plan private", "1")
+        actor = Identity(principal="member", projects=frozenset({"p"}))
+        member = Desk(Control(self.db, ctl.cfg, ctl.policy, actor), "p")
+        self.assertFalse(member.can_render)
+        self.assertEqual(member.board()["items"], [])
+        with self.assertRaises(PermissionError):
+            _ = member.submit("render aaaaaaaaaaaaaaaa CONFIRM", "1")
+        with self.assertRaises(StudioError):
+            _ = member.submit("remix ../../etc 2", "2")
+        _ = self.db.studio_profiles.delete_many({})
+        self.assertFalse(Desk(ctl, "p").enabled)
+        with self.assertRaises(StudioError):
+            _ = Desk(ctl, "p").submit("plan bird", "2")
+
+    def test_materials(self):
+        desk = self.desk()
+        image = str(desk.submit("asset", "photo", payload=b"photo")["_id"])
+        video = str(desk.submit("asset", "clip", payload=b"clip")["_id"])
+        with self.assertRaises(StudioError):
+            _ = desk.submit(f"first {image} jump", "early")
+        for key, kind in [(image, "image"), (video, "video")]:
+            _ = self.db.studio_jobs.update_one(
+                {"_id": key}, {"$set": {"state": "done", "kind": kind}}
+            )
+        _ = desk.submit(f"first {image} jump", "first")
+        _ = desk.submit(f"reference {image},{video} jump", "reference")
+        for bad in (
+            f"first {video} hop",
+            f"first {image},{video} hop",
+            f"reference {image},{image} hop",
+            f"reference {image}",
+        ):
+            with self.assertRaises(StudioError):
+                _ = desk.submit(bad, "bad")
+        member = Identity(principal="member", projects=frozenset({"p"}))
+        scoped = Desk(Control(self.db, desk.ctl.cfg, desk.ctl.policy, member), "p")
+        with self.assertRaises(StudioError):
+            _ = scoped.submit(f"first {image} jump", "leak")
+
+    def test_api(self):
+        desk = self.desk()
+        ctl = desk.ctl
+        token = "studio-test-token-" + "x" * 32
+        access = Access(tokens={hashlib.sha256(token.encode()).hexdigest(): ctl.actor})
+        with TestClient(application(self.db, ctl.cfg, ctl.policy, access)) as web:
+            url = "/projects/p/studio"
+            self.assertEqual(web.get(url).status_code, 401)
+            web.headers["Authorization"] = "Bearer " + token
+            self.assertEqual(web.get(url).status_code, 200)
+            r = web.post(url + "/example?upload=true", content=b"fixture")
+            self.assertEqual(r.status_code, 200, r.text)
+            key = str(load_document(r.content)["id"])
+            photo = web.post(
+                url + "/photo?upload=true&upload_kind=asset", content=b"jpeg"
+            )
+            self.assertEqual(load_document(photo.content)["action"], "asset")
+            self.assertEqual((desk.inbox / key).read_bytes(), b"fixture")
+            self.assertEqual(
+                web.post(url + "/example2", content="plan hello").status_code, 200
+            )
+            self.assertEqual(
+                web.post(url + "/example3", content="shell date").status_code, 409
+            )
+            with self.assertRaises(StudioError):
+                _ = desk.submit("analyze", "3", payload=b"x" * (MAX_UPLOAD + 1))
+
+    def test_private_telegram_video(self):
+        desk = self.desk()
+        ctl = desk.ctl
+        bot = Bot("fixture", "http://127.0.0.1")
+        # Exercise BSON int64 when Telegram IDs exceed the signed 32-bit range.
+        user = 5_000_000_017
+        auth = Access(tokens={}, telegram={str(user): ctl.actor}, bot_id=10)
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, auth, bot)
+        msg: Document = {
+            "chat": {"id": user, "type": "private"},
+            "from": {"id": user, "is_bot": False},
+            "message_id": 1,
+            "video": {"file_id": "vid"},
+            "caption": "/studio analyze",
+        }
+        with (
+            patch.object(bot, "file_bytes", return_value=b"abc"),
+            patch.object(bot, "call", return_value={"message_id": 99}) as send,
+        ):
+            gateway.message({"message": {**msg, "chat": {"id": user, "type": "group"}}})
+            self.assertEqual(send.call_count, 0)
+            gateway.message({"message": msg})
+            gateway.message({"message": msg})
+            self.assertEqual(self.db.studio_jobs.count_documents(desk.scope), 1)
+            _ = self.db.studio_jobs.update_one(
+                desk.scope,
+                {"$set": {"notify": True, "state": "done", "text": "result" * 800}},
+            )
+            gateway.send_studio_results()
+            gateway.send_studio_results()
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.args[0], "sendDocument")
+            self.assertEqual(send.call_args.args[1]["chat_id"], user)
+
+            _ = msg.pop("video")
+            msg.update(
+                message_id=2,
+                photo=[{"file_id": "small"}, {"file_id": "big"}],
+                caption="/studio asset",
+            )
+            with patch.object(bot, "file_bytes", return_value=b"jpg") as fetch:
+                gateway.message({"message": msg})
+                fetch.assert_called_once_with({"file_id": "big"}, MAX_UPLOAD)
+
+    def test_browser(self):
+        desk = self.desk()
+        ctl = desk.ctl
+        member = Identity(principal="member", projects=frozenset({"p"}))
+        token = "test-studio-member-" + "m" * 32
+        auth = Access(tokens={hashlib.sha256(token.encode()).hexdigest(): member})
+        _ = self.db.studio_profiles.update_one(
+            {"_id": desk.key}, {"$set": {"member_render": True}}
+        )
+        _ = self.db.drive_projects.insert_one(
+            {"_id": desk.key, "folder": "fixed", "connection": "test"}
+        )
+        with (
+            serve(application(self.db, ctl.cfg, ctl.policy, auth)) as url,
+            sync_playwright() as pw,
+        ):
+            browser = pw.chromium.launch(executable_path=str(chrome_executable()))
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(12000)
+                _ = page.goto(url)
+                page.get_by_label("访问令牌").fill(token)
+                page.get_by_role("button", name="登录", exact=True).click()
+                page.get_by_role("button", name="制作台", exact=True).click()
+                page.get_by_label("创意简报").fill("bird dance")
+                page.get_by_role("button", name="生成分镜和提示词").click()
+                expect(page.get_by_text("原创分镜", exact=True)).to_be_visible()
+                _ = self.db.studio_jobs.update_one(
+                    desk.scope, {"$set": {"state": "done", "plan_hash": "verified"}}
+                )
+                page.get_by_role("button", name="确认开拍（计费）").click()
+                self.assertEqual(self.db.studio_jobs.count_documents(desk.scope), 1)
+                page.get_by_role("button", name="确认开拍", exact=True).click()
+                page.get_by_role("button", name="停止制作").click()
+                expect(page.get_by_text("正在停止", exact=True)).to_be_visible()
+            finally:
+                browser.close()
+
+    def test_progress_wait_start_final(self) -> None:
+        desk = self.desk()
+        user = 5_000_000_021
+        ctl = desk.ctl
+        bot = Bot("fixture", "http://127.0.0.1")
+        auth = Access(tokens={}, telegram={str(user): ctl.actor}, bot_id=72)
+
+        def gateway() -> Gateway:
+            return Gateway(self.db, ctl.cfg, ctl.policy, auth, bot)
+
+        job = "abc1234567890123"
+        created = 10000.0
+        jobs = self.db.studio_jobs
+        query = {"_id": job}
+        _ = jobs.insert_one(
+            {
+                **query,
+                **desk.scope,
+                "principal_id": ctl.actor.principal,
+                "action": "render",
+                "created": created,
+                "state": "queued",
+                "epoch": epoch(),
+                "chat": user,
+                "bot": 72,
+            }
+        )
+        folder = desk.inbox.parent / "production" / job / job
+        folder.mkdir(parents=True)
+        state = folder / "state.json"
+        billing = folder / "billing.json"
+        client = gateway()
+        with patch.object(bot, "call", return_value={"message_id": 19}) as send:
+            client.send_studio_progress(created + 1799)
+            send.assert_not_called()
+            client.send_studio_progress(created + 1800)
+            self.assertEqual(send.call_count, 1)
+            self.assertIn(
+                "30 分钟",
+                string_field(document(cast(object, send.call_args.args[1])), "text"),
+            )
+            _ = jobs.update_one(query, {"$set": {"state": "waiting_gpu"}})
+            _ = state.write_text('{"state":"waiting_gpu","attempts":4}')
+            client = gateway()
+            client.send_studio_progress(created + 3599)
+            self.assertEqual(send.call_count, 1)
+            client.send_studio_progress(created + 3600)
+            self.assertEqual(send.call_count, 2)
+            self.assertIn(
+                "4 次",
+                string_field(document(cast(object, send.call_args.args[1])), "text"),
+            )
+            _ = state.write_text('{"state":"rendering","gpu":"A100"}')
+            os.utime(state, (created + 5300, created + 5300))
+            client.send_studio_progress(created + 5400)
+            self.assertEqual(send.call_count, 2)
+            _ = jobs.update_one(query, {"$set": {"state": "rendering"}})
+            for invalid in ("{", '{"rate":0}', '{"rate":NaN}'):
+                _ = billing.write_text(invalid)
+                client.send_studio_progress(created + 5401)
+            self.assertEqual(send.call_count, 2)
+            _ = billing.write_text('{"rate":12.75,"seconds":740}')
+            client.send_studio_progress(created + 5402)
+            client = gateway()
+            client.send_studio_progress(created + 7200)
+            self.assertEqual(send.call_count, 3)
+            msg = document(cast(object, send.call_args.args[1]))
+            self.assertEqual(msg["chat_id"], user)
+            for phrase in ("开始制作", "A100", "12.75 CU/小时", "88 分钟 20 秒", job):
+                self.assertIn(phrase, string_field(msg, "text"))
+            _ = jobs.update_one(
+                query, {"$set": {"state": "done", "notify": True, "text": "delivered"}}
+            )
+            client.send_studio_results()
+            client.send_studio_progress(created + 9000)
+            client.send_studio_results()
+            self.assertEqual(send.call_count, 4)
+            self.assertIn(
+                "delivered",
+                string_field(document(cast(object, send.call_args.args[1])), "text"),
+            )
+
+    def test_progress_guards_and_backoff(self) -> None:
+        desk = self.desk()
+        user = 5_000_000_024
+        ctl = desk.ctl
+        bot = Bot("fixture", "http://127.0.0.1")
+        auth = Access(tokens={}, telegram={str(user): ctl.actor}, bot_id=73)
+        client = Gateway(self.db, ctl.cfg, ctl.policy, auth, bot)
+        jobs = self.db.studio_jobs
+        query = {"_id": "1234567890abcdef"}
+        row: Document = {
+            **query,
+            **desk.scope,
+            "principal_id": ctl.actor.principal,
+            "action": "render",
+            "created": 1000.0,
+            "state": "queued",
+            "epoch": epoch(),
+            "chat": user,
+            "bot": 73,
+        }
+        with patch.object(
+            bot, "call", side_effect=[BotRateLimited(10), {"message_id": 1}]
+        ) as send:
+            for change in (
+                {"stop": True},
+                {"withdrawn": True},
+                {"epoch": -1},
+                {"principal_id": "other"},
+                {"workspace": "old"},
+                {"bot": None, "chat": None},
+                {"action": "plan"},
+                {"state": "releasing"},
+                {"state": "done"},
+                {"state": "reviewing"},
+            ):
+                _ = jobs.replace_one(query, {**row, **change}, upsert=True)
+                client.send_studio_progress(4000)
+            send.assert_not_called()
+            _ = jobs.replace_one(query, row)
+            with patch("tools.telegram_bot.time.time", return_value=10000.0):
+                client.send_studio_progress(10000.0)
+                client.send_studio_progress(10000.0)
+                self.assertEqual(send.call_count, 1)
+            with patch("tools.telegram_bot.time.time", return_value=10011.0):
+                client.send_studio_progress(10011.0)
+                client.send_studio_progress(10012.0)
+            self.assertEqual(send.call_count, 2)
+            self.assertIn(
+                "150 分钟",
+                string_field(document(cast(object, send.call_args.args[1])), "text"),
+            )
+            mark_stopped()
+            client.send_studio_progress(14000.0)
+            self.assertEqual(send.call_count, 2)
