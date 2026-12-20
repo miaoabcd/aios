@@ -1486,10 +1486,11 @@ class Gateway:
         due: Document = {
             "bot": self.access.bot_id, "action": "render", "epoch": epoch(),
             "stop": {"$ne": True}, "withdrawn": {"$ne": True},
-            "start_notice": {"$ne": True},
             "$or": [
-                {"state": "rendering"},
+                {"state": "rendering", "start_notice": {"$ne": True}},
+                {"state": "rendering", "usage_alert": True, "usage_notice": {"$ne": True}},
                 {"state": {"$in": WAITING}, "created": {"$lte": now - WAIT_INTERVAL},
+                 "start_notice": {"$ne": True},
                  "wait_notice_at": {"$not": {"$gt": now - WAIT_INTERVAL}}},
             ],
         }
@@ -1509,7 +1510,8 @@ class Gateway:
                     result = self.deliver(f"studio/{row['_id']}/{event}",
                                           {"method": "sendMessage", "chat_id": chat, "text": text})
                     if result != "RETRY":
-                        fields = {"start_notice": True} if event == "started" else {"wait_notice_at": now}
+                        fields = ({"start_notice": True} if event == "started" else
+                                  {"usage_notice": True} if event == "usage" else {"wait_notice_at": now})
                         _ = jobs.update_one({"_id": row["_id"], "workspace": desk.key}, {"$set": fields})
             except EmergencyStop:
                 return

@@ -291,13 +291,18 @@ class DeskTests(ManagementFixture):
             self.assertEqual(msg["chat_id"], user)
             for phrase in ("开始制作", "A100", "12.75 CU/小时", "88 分钟 20 秒", job):
                 self.assertIn(phrase, string_field(msg, "text"))
+            _ = jobs.update_one(query, {"$set": {"usage_alert": True, "detail": "预计用量已达 80%，继续制作。"}})
+            client.send_studio_progress(created + 7210)
+            gateway().send_studio_progress(created + 7220)
+            self.assertEqual(send.call_count, 4)
+            self.assertIn("80%", string_field(document(cast(object, send.call_args.args[1])), "text"))
             _ = jobs.update_one(
                 query, {"$set": {"state": "done", "notify": True, "text": "delivered"}}
             )
             client.send_studio_results()
             client.send_studio_progress(created + 9000)
             client.send_studio_results()
-            self.assertEqual(send.call_count, 4)
+            self.assertEqual(send.call_count, 5)
             self.assertIn(
                 "delivered",
                 string_field(document(cast(object, send.call_args.args[1])), "text"),

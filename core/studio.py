@@ -370,6 +370,16 @@ class Desk:
         if row["state"] == "rendering":
             if state.get("state") != "rendering" or changed < created:
                 return None
+            if row.get("start_notice"):
+                if row.get("usage_alert") is not True or row.get("usage_notice"):
+                    return None
+                detail = string_field(row, "detail").strip()
+                if not detail or len(detail) > 512:
+                    return None
+                return "usage", (
+                    f"制作用量提醒 · {title}\n{detail}\n"
+                    f"查看进度 /studio show {key}\n停止制作 /studio stop {key}"
+                )
             # Rendering is recorded before the metering check. Wait for the measured rate.
             billing = load_document(
                 attachment_bytes(root, prefix + "billing.json", 4096)
