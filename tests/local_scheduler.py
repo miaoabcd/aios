@@ -492,6 +492,22 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             self.fail("Released resources should be available")
         scheduler.release(final)
 
+    def test_uncertain_shared_state_stays_exclusive_until_closed(self):
+        scheduler = Scheduler(self.db, capacity=2, ttl=15, resource_root=self.root / "locks")
+        for kind, args in (("session", ("--reuse-sessions",)), ("desktop", ("--resource", "desktop:17"))):
+            first = self.submit(kind, *args)
+            ctx, _ = self.config.lookup(self.db, self.project, first)
+            with patch("workflows.scheduling.MongoFixWorkflow.resume", side_effect=RecoveryError("uncertain")):
+                self.assertEqual(scheduler.run(ctx, self.config.registry(), timeout=10), "needs_reconciliation")
+            second = self.submit(kind + "-next", *args)
+            other, _ = self.config.lookup(self.db, self.project, second)
+            self.assertIsNone(scheduler.claim(other))
+            self.assertEqual(scheduler.close_uncertain(ctx), "cancelled")
+            lease = scheduler.claim(other)
+            if lease is None:
+                self.fail("Closing a confirmed stop must release the resource")
+            scheduler.release(lease)
+
     def test_concurrent_claim_and_expired_writer(self):
         first = self.submit("lease", "--resource", "browser:fixture")
         ctx, _ = self.config.lookup(self.db, self.project, first)
@@ -543,6 +559,23 @@ class LocalSchedulerTests(AuthenticatedMongoTestCase):
             document((row or {})["queue"])["state"], "needs_reconciliation"
         )
         self.assertIsNone(scheduler.claim(ctx))
+        # A lost controller still excludes its resources, but it must not
+        # subtract from the two execution slots on unrelated projects.
+        raw = load_document(self.config_file.read_bytes())
+        projects = document(raw["projects"])
+        for other in ("free-a", "free-b"):
+            projects[other] = {**document(projects[self.project]), "project_id": other}
+        _ = self.config_file.write_text(json.dumps(raw))
+        scheduler.recover()
+        for other, resource in (("free-a", "fixture"), ("free-a", "one"), ("free-b", "two")):
+            run = self.cli("--project", other, "submit", "--request", resource,
+                           "--task", "Fix value", "--resource", "browser:" + resource)
+            context, _ = self.config.lookup(self.db, other, string_field(run, "run_id"))
+            attempt = scheduler.claim(context)
+            if resource == "fixture":
+                self.assertIsNone(attempt)
+            else:
+                self.assertIsNotNone(attempt)
         # This private test created a synthetic claim and launched no process.
         self.assertEqual(
             self.cli("close-uncertain", first, "--confirmed-stopped")["status"],

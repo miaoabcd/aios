@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -20,6 +20,7 @@ from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectBudget, ProjectLimitReached
 from core.project_models import ProjectDataDenied
 from core.project_workers import ProjectWorkers
+from core.resources import use_resource
 from core.team_policy import Agent, DataClass, Management, Role, digest
 from core.tool_receipts import audited, observations
 from workers.mcp import StdioTool
@@ -227,7 +228,7 @@ class Registry:
             f"probes.{role}": attestation,
         }
         if tool and resource:
-            update["resources." + digest([resource, tool.config()])] = {
+            update["resources." + digest([resource, (tool.binding or tool).config()])] = {
                 **attestation,
                 "capability": "browser_use"
                 if resource.startswith("browser:")
@@ -269,7 +270,7 @@ class Registry:
         )
 
     def resource_verified(self, name: str, resource: str, tool: StdioTool) -> bool:
-        key = "resources." + digest([resource, tool.config()])
+        key = "resources." + digest([resource, (tool.binding or tool).config()])
         return (
             self.db.agents.find_one(
                 {
@@ -281,6 +282,27 @@ class Registry:
             )
             is not None
         )
+
+    def ensure_browser(
+        self, name: str, key: str, tool: StdioTool, artifacts: Path | None,
+        timeout: float, *, resource_root: Path | None = None,
+    ) -> None:
+        probe = (tool.binding or tool).schedule_probe
+        if probe is None or (self.verified(name, "operator") and self.resource_verified(name, key, tool)):
+            return
+        if name not in self.policy.agents or artifacts is None:
+            raise WorkerBlocked("Scheduled browser worker unavailable")
+        # Admission needs the shared lock. During dispatch the controller
+        # already holds the exclusive lock and the child must use its grant.
+        if tool.binding is None and resource_root is None:
+            raise WorkerBlocked("Missing browser allocation")
+        with use_resource(resource_root, key, None) if resource_root is not None else nullcontext():
+            result = self.probe(
+                name, "operator", artifacts / "probes", key, tool, probe.title,
+                url=probe.origin + "/", data_class="public", timeout=timeout,
+            )
+        if result["health"] != "ready":
+            raise WorkerBlocked("Scheduled browser check did not pass")
 
     def available(self, agent: Agent) -> tuple[int, int]:
         key = digest([agent.engine, str(agent.home.resolve())])

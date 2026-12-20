@@ -1490,6 +1490,13 @@ class Collaboration:
                 ),
                 "output_folders": visible,
             }
+        if (uses_browser or polish) and req.data_class == "public" and len(req.resources) == 1:
+            key = req.resources[0]
+            tool = servers.get(key.replace(":", "-"))
+            if tool is not None and tool.binding and tool.binding.schedule_probe:
+                self._check(lease, True)
+                self.budget.model_policy().check_data(req.data_class)
+                self.registry.ensure_browser(name, key, tool, self.ctx.artifact_root, self.timeout)
         with self.registry.allocate(
             name,
             role,

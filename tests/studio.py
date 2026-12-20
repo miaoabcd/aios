@@ -26,6 +26,24 @@ class DeskTests(ManagementFixture):
         _ = self.db.studio_profiles.insert_one({"_id": desk.key})
         return Desk(ctl, "p")
 
+    def test_producer_generated_references_are_bound_at_confirmation(self):
+        desk = self.desk()
+        _ = self.db.drive_projects.insert_one(
+            {"_id": desk.key, "folder": "fixed", "connection": "test"}
+        )
+        row = desk.submit("plan original motion", "plan")
+        command = f"render {row['_id']} CONFIRM"
+        for seal in ("invalid", "a" * 64):
+            _ = self.db.studio_jobs.update_one(
+                {"_id": row["_id"]},
+                {"$set": {"state": "done", "plan_hash": "hash", "inputs_hash": seal}},
+            )
+            if seal == "invalid":
+                with self.assertRaises(StudioError):
+                    _ = desk.submit(command, "bad")
+            else:
+                self.assertEqual(desk.submit(command, "confirmed")["inputs_hash"], seal)
+
     def test_admission(self):
         desk = self.desk()
         a = desk.submit("plan bird dance", "1")

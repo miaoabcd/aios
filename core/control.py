@@ -52,7 +52,6 @@ from core.project_permissions import PermissionEdit, PermissionView, project_per
 from core.project_products import ProjectProducts
 from core.project_skills import Package, ProjectSkills
 from core.project_workers import ProjectWorkers, worker_choices
-from core.resources import use_resource
 from core.team_policy import Management, PolicyModel, TeamRequest, digest, safe_name
 from tools.team import Arguments, execute
 from workflows.collaboration import Collaboration
@@ -729,22 +728,13 @@ class Control:
         team = self.team(project, request)
         team.budget.model_policy().check_data(task.data_class)
         tool = cfg.tool_servers()[project][key]
-        probe = browser.schedule_probe
         operators = [worker]
         if task.mode == "editorial" and (checker := task.assignments.get("researcher")):
             operators.append(checker)
         for worker in operators:
-            if team.registry.verified(worker, "operator") and team.registry.resource_verified(worker, key, tool):
-                continue
-            if worker not in self.policy.agents or team.ctx.artifact_root is None:
-                raise WorkerBlocked("Scheduled browser worker unavailable")
-            # Hold the same shared locks as the browser child through startup and
-            # observation. A scheduled owner must not be mistaken for a failed probe.
-            with use_resource(cfg.resource_root, key, None):
-                result = team.registry.probe(worker, "operator", team.ctx.artifact_root / "probes", key, tool,
-                                             probe.title, url=probe.origin + "/", data_class="public", timeout=cfg.timeout)
-            if result["health"] != "ready":
-                raise WorkerBlocked("Scheduled browser check did not pass")
+            team.registry.ensure_browser(
+                worker, key, tool, team.ctx.artifact_root, cfg.timeout, resource_root=cfg.resource_root,
+            )
 
     def submit(
         self, project: str, request: str, task: TeamRequest, *, planned: bool = False,

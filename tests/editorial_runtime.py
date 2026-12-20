@@ -173,6 +173,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         publish_html: bool = False,
         linked: bool = False,
         polish: str = "",
+        expire_checks: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -181,6 +182,7 @@ class EditorialRuntimeTests(CollaborationFixture):
                     "root": str(self.root / "profiles"),
                     "chrome": "/usr/bin/chromium",
                     "origin": "https://example.org",
+                    "schedule_probe": {"origin": "https://example.org", "title": "Example"},
                 }
             }
         }
@@ -297,6 +299,11 @@ class EditorialRuntimeTests(CollaborationFixture):
             material = load_document(prompt)
             stage = string_field(material, "stage")
             stages.append(stage)
+            if expire_checks and stage in ("draft-1", "draft-polished-1"):
+                # Simulate each worker's resource check expiring mid-workflow.
+                fresh.return_value = False
+            elif expire_checks:
+                fresh.return_value = True
             if stage.startswith("draft-polished-"):
                 self.assertFalse(tools)
                 self.assertEqual(agent.home, policy.agents["claude"].home)
@@ -472,7 +479,8 @@ class EditorialRuntimeTests(CollaborationFixture):
 
         with (
             patch.object(Registry, "verified", return_value=True),
-            patch.object(Registry, "resource_verified", return_value=True),
+            patch.object(Registry, "resource_verified", return_value=True) as fresh,
+            patch.object(Registry, "probe", return_value={"health": "ready"}) as refresh,
             patch("workflows.collaboration.run_turn", side_effect=turn),
         ):
             _ = team.submit(req, self.cfg.tool_servers()["p"])
@@ -485,6 +493,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertEqual(document(team.status()["google_drive"])["state"], "not_delivered")
                 return team
             self.assertEqual(self.dispatch(team), "completed" if passes or per_post else "changes_required")
+            if expire_checks:
+                self.assertEqual([call.args[:2] for call in refresh.call_args_list],
+                                 [("claude", "operator"), ("codex", "operator")])
+            else:
+                refresh.assert_not_called()
             if per_post:
                 first = team.result()
                 self.assertIn("4/5 篇通过", readable("/result", first))
@@ -534,6 +547,9 @@ class EditorialRuntimeTests(CollaborationFixture):
         expected = [name for i in range(1, last + 1) for name in dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-{i}"])]
         self.assertEqual(stages, expected + ([f"artwork-{last}"] if long and passes else []))
         return team
+
+    def test_browser_refresh_between_draft_polish_and_independent_review(self):
+        _ = self.run_edition(long=True, polish="required", expire_checks=True)
 
     def test_required_polish_precedes_every_review_and_binds_final_copy(self):
         team = self.run_edition(long=True, polish="required", scoped_skills=True, publish_html=True)

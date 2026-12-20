@@ -312,7 +312,7 @@ class CollaborationFixture(AuthenticatedMongoTestCase):
         )
         body = body.replace(
             'if task.startswith("Capability probe"):',
-            """if task.startswith("Open the configured"):
+            """if task.startswith(("Open the configured", "Navigate to https://example.org/,")):
     answer=inspect_page()
 elif task.startswith("Capability probe"):""",
         )
@@ -629,6 +629,37 @@ class CollaborationTests(CollaborationFixture):
                     _ = manager.decide("no", "restricted", {}, Proposal)
                 self.assertEqual(len(passed), 1)
 
+    def test_browser_check_expires_in_queue(self):
+        site = self.root / "site"
+        site.mkdir()
+        _ = (site / "index.html").write_text("<h1>Observation-7261</h1>")
+        self.bind_browser(site, "Observation-7261")
+        raw = self.cfg.model_dump(mode="json")
+        raw["project_tools"]["p"]["browser:alpha"]["schedule_probe"] = {
+            "origin": "https://example.org", "title": "Observation-7261",
+        }
+        _ = (self.root / "controller.json").write_text(json.dumps(raw))
+        tools = self.cfg.tool_servers()["p"]
+        for request, title, expected in (
+            ("refresh", "Observation-7261", "completed"),
+            ("mismatch", "Observation-1234", "waiting_worker"),
+        ):
+            team = Collaboration(self.db, self.cfg.context("p", request), self.policy())
+            _ = team.submit(TeamRequest(
+                objective="Read the configured page", data_class="public",
+                resources=("browser:alpha",), assignments={"operator": "claude"},
+            ), tools)
+            _ = self.db.agents.update_one(
+                {"_id": team.registry.key("claude")}, {"$set": {"probes.operator.expires": 0}}
+            )
+            _ = (site / "index.html").write_text(f"<h1>{title}</h1>")
+            self.assertEqual(self.dispatch(team), expected)
+            if expected == "completed":
+                self.assertTrue(team.registry.verified("claude", "operator"))
+                self.assertTrue(team.registry.resource_verified("claude", "browser:alpha", tools["browser:alpha"]))
+            else:
+                self.assertEqual(self.db.executions.count_documents({"run_id": team.ctx.run_id}), 0)
+
     def test_operator_requires_real_observation(self):
         site = self.root / "site"
         site.mkdir()
@@ -658,6 +689,14 @@ class CollaborationTests(CollaborationFixture):
                 scheduler = Scheduler(
                     self.db, ttl=10, resource_root=self.root / "locks"
                 )
+                scheduler.recover()
+                self.assertIsNone(scheduler.claim(team.ctx))
+                follow = Collaboration(self.db, self.cfg.context("p", "follow"), policy)
+                _ = follow.submit(TeamRequest(
+                    objective="Inspect the browser again", resources=("browser:alpha",),
+                    assignments={"operator": "claude"},
+                ), tools)
+                self.assertEqual(self.dispatch(follow), "completed")
                 self.assertEqual(scheduler.close_uncertain(team.ctx), "cancelled")
 
     def test_automatic_modes_and_offline_master(self):

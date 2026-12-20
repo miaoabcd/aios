@@ -298,7 +298,8 @@ class Desk:
                     raise StudioError("请先绑定项目 Drive 交付目录。")
                 row["binding"] = binding.model_dump()
                 row["plan_hash"] = source["plan_hash"]
-                if source["action"] in ("first", "reference"):
+                # A producer may also generate its own references while planning.
+                if source["action"] in ("first", "reference") or "inputs_hash" in source:
                     seal = source.get("inputs_hash")
                     if not isinstance(seal, str) or not re.fullmatch(
                         "[a-f0-9]{64}", seal

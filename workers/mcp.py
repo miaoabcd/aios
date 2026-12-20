@@ -3,6 +3,12 @@
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Protocol
+
+
+class BrowserCheck(Protocol):
+    origin: str
+    title: str
 
 
 @dataclass(frozen=True)
@@ -10,6 +16,10 @@ class StdioTool:
     command: str
     args: tuple[str, ...]
     env: dict[str, str]
+    # Controller metadata only. A temporary scheduler grant must not change
+    # the identity of the configured tool whose capability we verify.
+    schedule_probe: BrowserCheck | None = None
+    binding: "StdioTool | None" = None
 
     def config(self) -> dict[str, object]:
         return {"command": self.command, "args": list(self.args), "env": self.env}

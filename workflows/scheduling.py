@@ -54,6 +54,7 @@ class Reservation(BaseModel):
     fence: int
     until: float
     resources: list[str]
+    quarantined: bool = False
 
 
 class Gate(BaseModel):
@@ -245,9 +246,18 @@ class Scheduler:
             "queue.retired": {"$max": ["$queue.retired", fence]},
         }}])
 
+    def _quarantine(self, run_id: str, permit: Reservation) -> None:
+        # A lost controller may still have a live child. Keep conflicting
+        # resources fenced until reconciliation, without consuming capacity.
+        prefix = "active." + run_id
+        _ = self.gates.update_one(
+            {"_id": "local", prefix + ".fence": permit.fence},
+            {"$set": {prefix + ".quarantined": True, prefix + ".until": 0.0}, "$inc": {"rev": 1}},
+        )
+
     def recover(self) -> None:
         for run_id, permit in self._gate().active.items():
-            if permit.until > time.time():
+            if permit.quarantined or permit.until > time.time():
                 continue
             prefix = "active." + run_id
             # Only the winner of this CAS can fence the old controller. Keep uncertain resources reserved.
@@ -279,8 +289,8 @@ class Scheduler:
                 _ = self.jobs.update_one(
                     scope, {"$set": {"queue.state": "needs_reconciliation"}}
                 )
-                continue
-            self._return_unstarted(scope, permit.fence)
+            else:
+                self._return_unstarted(scope, permit.fence)
             # Preserve an explicit reconciliation hold across future recovery scans.
             if self.jobs.find_one(
                 {
@@ -290,6 +300,7 @@ class Scheduler:
                 },
                 {"_id": 1},
             ):
+                self._quarantine(run_id, permit)
                 continue
             self.release(Lease(self.db, run_id, permit, self.ttl))
 
@@ -401,7 +412,7 @@ class Scheduler:
             gate = self._gate()
             if (
                 run_id in gate.active
-                or len(gate.active) >= gate.capacity
+                or sum(not item.quarantined for item in gate.active.values()) >= gate.capacity
                 or any(
                     set(resources).intersection(other.resources)
                     for other in gate.active.values()
@@ -452,7 +463,7 @@ class Scheduler:
     ) -> str:
         if context.artifact_root is None:
             raise ValueError("Scheduled runs require an artifact root")
-        row = self.jobs.find_one({"_id": context.run_id}, {"kind": 1})
+        row = self.jobs.find_one({"_id": context.run_id}, {"kind": 1, "queue_spec.reuse_sessions": 1})
         if row and (row.get("kind") == "team") != (team_execute is not None):
             raise ValueError("Task requires its admitted workflow handler")
         if recover:
@@ -476,8 +487,8 @@ class Scheduler:
                             "--scheduler-run",
                             context.run_id,
                         )
-                        servers[name] = StdioTool(tool.command, cli_args, tool.env)
-                return self._dispatch(
+                        servers[name] = StdioTool(tool.command, cli_args, tool.env, binding=tool)
+                result = self._dispatch(
                     lease,
                     context.artifact_root,
                     context.worker_path,
@@ -486,6 +497,17 @@ class Scheduler:
                     servers,
                     team_execute,
                 )
+            if result == "needs_reconciliation":
+                # The handler returned and its grants were revoked. Uncertain
+                # evidence is retained independently of the execution slot.
+                shared = row and document(row["queue_spec"]).get("reuse_sessions")
+                if shared or any(key.startswith("desktop:") for key in resources) or any(
+                    "--persistent" in tool.args for tool in servers.values()
+                ):
+                    self._quarantine(lease.run_id, lease.reservation)
+                else:
+                    self.release(lease)
+            return result
         except ResourceBusy:
             self._return_unstarted(lease.run_filter(), lease.reservation.fence)
             self.release(lease)

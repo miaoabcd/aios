@@ -181,6 +181,7 @@ class Config(BaseModel):
                         *self.permission_args(project),
                     ),
                     env,
+                    schedule_probe=binding.schedule_probe if browser and not binding.persistent else None,
                 )
             registry[project] = servers
         return registry
