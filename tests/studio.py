@@ -26,6 +26,32 @@ class DeskTests(ManagementFixture):
         _ = self.db.studio_profiles.insert_one({"_id": desk.key})
         return Desk(ctl, "p")
 
+    def test_library_requires_enrollment_and_a_visible_material(self) -> None:
+        desk = self.desk()
+        with self.assertRaises(StudioError):
+            _ = desk.submit("library", "disabled")
+        _ = self.db.studio_profiles.update_one({"_id": desk.key}, {"$set": {"library": True}})
+        ctl = desk.ctl
+        actor = Identity(principal="member", projects=frozenset({"p"}))
+        scoped = Desk(Control(self.db, ctl.cfg, ctl.policy, actor), "p")
+        self.assertTrue(scoped.board()["library"])
+        self.assertIn("/studio library", scoped.help())
+        row = scoped.submit("library use example", "asset")
+        key = string_field(row, "_id")
+        with self.assertRaises(StudioError):
+            _ = scoped.submit("analyze " + key, "queued")
+        _ = self.db.studio_jobs.update_one({"_id": key}, {"$set": {"state": "done", "kind": "video", "sha": "a"*64}})
+        self.assertEqual(scoped.submit("library use example", "asset")["_id"], key)
+        self.assertEqual(scoped.submit("analyze " + key, "analysis")["asset_id"], key)
+        self.assertEqual(scoped.materials("reference", key + " dance"), {key: "video"})
+        other = Identity(principal="other", projects=frozenset({"p"}))
+        with self.assertRaises(StudioError):
+            _ = Desk(Control(self.db, ctl.cfg, ctl.policy, other), "p").submit("analyze " + key, "private")
+        with self.assertRaises(StudioError):
+            _ = scoped.submit("library", "payload", payload=b"bad")
+        with self.assertRaises(StudioError):
+            _ = scoped.submit("first " + key + " dance", "video")
+
     def test_producer_generated_references_are_bound_at_confirmation(self):
         desk = self.desk()
         _ = self.db.drive_projects.insert_one(
@@ -190,7 +216,7 @@ class DeskTests(ManagementFixture):
         token = "test-studio-member-" + "m" * 32
         auth = Access(tokens={hashlib.sha256(token.encode()).hexdigest(): member})
         _ = self.db.studio_profiles.update_one(
-            {"_id": desk.key}, {"$set": {"member_render": True}}
+            {"_id": desk.key}, {"$set": {"member_render": True, "library": True}}
         )
         _ = self.db.drive_projects.insert_one(
             {"_id": desk.key, "folder": "fixed", "connection": "test"}
@@ -218,6 +244,19 @@ class DeskTests(ManagementFixture):
                 page.get_by_role("button", name="确认开拍", exact=True).click()
                 page.get_by_role("button", name="停止制作").click()
                 expect(page.get_by_text("正在停止", exact=True)).to_be_visible()
+                page.get_by_label("素材库查询").fill("clips cat")
+                page.get_by_role("button", name="浏览素材库").click()
+                expect(page.get_by_text("素材库", exact=True)).to_be_visible()
+                hit = self.db.studio_jobs.update_one(
+                    {**desk.scope, "action": "library", "args": "clips cat"},
+                    {"$set": {"state": "done", "choices": [{"id": "1234567890abcdef", "title": "Cat"}]}},
+                )
+                self.assertEqual(hit.matched_count, 1)
+                with page.expect_response(lambda r: r.request.method == "POST" and "/studio/" in r.url):
+                    page.get_by_role("button", name="选用 Cat").click()
+                self.assertEqual(self.db.studio_jobs.count_documents(
+                    {**desk.scope, "action": "library", "args": "use 1234567890abcdef"}
+                ), 1)
             finally:
                 browser.close()
 

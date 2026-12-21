@@ -71,6 +71,7 @@ def summary(row: Document) -> Document:
         "text": row.get("text", ""),
         "production": row.get("production"),
         "kind": row.get("kind"),
+        "choices": row.get("choices", []) if row["action"] == "library" else [],
     }
 
 
@@ -104,6 +105,7 @@ class Desk:
             ctl.db.studio_profiles.find_one({"_id": self.key}) or {}
         )
         self.enabled: bool = bool(self.profile and ctx.artifact_root)
+        self.library: bool = self.enabled and self.profile.get("library") is True
         self.can_render: bool = self.enabled and (
             ctl.actor.admin or self.profile.get("member_render") is True
         )
@@ -117,6 +119,7 @@ class Desk:
             return "此项目尚未启用制作台。"
         return (
             HELP
+            + ("\n/studio library 浏览素材库，查看可选来源\n/studio library use <条目编号> 登记素材\n/studio analyze <视频素材编号> 分析已登记视频" if self.library else "")
             + "\n"
             + (CONFIRM if self.can_render else "开拍需由项目超管确认。")
             + "\n"
@@ -147,6 +150,7 @@ class Desk:
         return {
             "enabled": self.enabled,
             "can_render": self.can_render,
+            "library": self.library,
             "help": self.help(),
             "items": items,
         }
@@ -163,7 +167,7 @@ class Desk:
             item = self.find(key)
             kind = item.get("kind")
             if (
-                item["action"] != "asset"
+                (item["action"] != "asset" and not (self.library and item["action"] == "library"))
                 or item["state"] != "done"
                 or not isinstance(kind, str)
                 or kind not in ("image", "video")
@@ -212,7 +216,11 @@ class Desk:
                     {"$set": {"stop": True}},
                 )
             return self.find(args)
-        if (cmd in ("analyze", "asset")) != (payload is not None) or cmd not in (
+        saved_video = self.library and cmd == "analyze" and bool(args) and payload is None
+        if cmd == "library" and not self.library:
+            raise StudioError("此项目尚未启用素材库。")
+        if (cmd in ("analyze", "asset") and not saved_video) != (payload is not None) or cmd not in (
+            "library",
             "plan",
             "analyze",
             "asset",
@@ -225,7 +233,7 @@ class Desk:
         if (
             len(args) > 4000
             or (cmd == "plan" and not args)
-            or (cmd in ("analyze", "asset") and args)
+            or (cmd in ("analyze", "asset") and args and not saved_video)
         ):
             raise StudioError(
                 "请提供 1–4000 字的创意，上传附件时请填写 /studio analyze 或 /studio asset。"
@@ -280,6 +288,10 @@ class Desk:
                 return self.replay(previous, row)
             if cmd in ("first", "reference"):
                 _ = self.materials(cmd, args)
+            if saved_video:
+                if self.materials("reference", args + " analyze") != {args: "video"}:
+                    raise StudioError("请选择一个已登记的视频素材编号。")
+                row["asset_id"] = args
             if parent:
                 source = self.find(parent)
                 if source["state"] != "done" or source["action"] not in (
@@ -316,9 +328,9 @@ class Desk:
             return row
 
     def replay(self, previous: Document, row: Document) -> Document:
-        if any(
-            previous.get(k) != row[k]
-            for k in ("workspace", "project_id", "action", "args", "sha")
+        # Library checksums are produced asynchronously, not part of the request.
+        if any(previous.get(k) != row[k] for k in ("workspace", "project_id", "action", "args")) or (
+            row["action"] != "library" and previous.get("sha") != row["sha"]
         ):
             raise StudioError("请求编号已被使用。")
         if (

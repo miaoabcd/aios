@@ -12,16 +12,19 @@ type Job = {
   text: string;
   production?: string;
   kind?: string;
+  choices?: { id: string; title: string }[];
 };
 type Board = {
   enabled: boolean;
   can_render: boolean;
+  library?: boolean;
   help: string;
   items: Job[];
 };
 const names: Record<string, string> = {
   plan: "原创分镜",
   asset: "制作素材",
+  library: "素材库",
   first: "首帧分镜",
   reference: "参考分镜",
   analyze: "参考分析",
@@ -36,6 +39,7 @@ export function Studio() {
     api<Board>(path, "GET", undefined, signal),
   );
   const [brief, setBrief] = useState("");
+  const [search, setSearch] = useState("");
   const [mode, setMode] = useState("plan");
   const [ids, setIds] = useState<string[]>([]);
   const [file, setFile] = useState<File>();
@@ -76,7 +80,8 @@ export function Studio() {
   const assets =
     data?.items.filter(
       (j) =>
-        j.action === "asset" &&
+        (j.action === "asset" ||
+          (data.library && j.action === "library" && !!j.kind)) &&
         j.state === "done" &&
         (mode !== "first" || j.kind === "image"),
     ) ?? [];
@@ -137,6 +142,32 @@ export function Studio() {
                 </div>
                 {file && file.size > 20971520 && (
                   <p role="alert">请将素材缩小到 20 MiB 以内。</p>
+                )}
+                {data.library && (
+                  <fieldset className="grid gap-2">
+                    <legend>项目素材库</legend>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        className="input flex-1"
+                        aria-label="素材库查询"
+                        placeholder="留空查看馆藏和来源，或输入来源及关键词"
+                        maxLength={160}
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                      />
+                      <Button
+                        disabled={blocked}
+                        onClick={() =>
+                          void send(("library " + search.trim()).trim())
+                        }
+                      >
+                        浏览素材库
+                      </Button>
+                    </div>
+                    <p className="hint">
+                      在近期记录里选取素材，登记完成后可用于分镜。只使用允许交给模型和制作服务的素材。
+                    </p>
+                  </fieldset>
                 )}
                 <label className="grid gap-1">
                   分镜方式
@@ -231,13 +262,44 @@ export function Studio() {
                     </p>
                   )}
                   {job.text && (
-                    <details>
+                    <details open={job.action === "library" || undefined}>
                       <summary>查看完整结果</summary>
                       <p className="whitespace-pre-wrap break-words">
                         {job.text}
                       </p>
                     </details>
                   )}
+                  {data.library &&
+                    job.state === "done" &&
+                    job.action === "library" &&
+                    !!job.choices?.length && (
+                      <div className="flex flex-wrap gap-2">
+                        {job.choices.map((choice) => (
+                          <Button
+                            key={choice.id}
+                            disabled={blocked}
+                            onClick={() =>
+                              void send("library use " + choice.id)
+                            }
+                          >
+                            选用 {choice.title}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+                  {data.library &&
+                    job.state === "done" &&
+                    ["library", "asset"].includes(job.action) &&
+                    job.kind === "video" && (
+                      <div>
+                        <Button
+                          disabled={blocked}
+                          onClick={() => void send("analyze " + job.id)}
+                        >
+                          分析这段素材
+                        </Button>
+                      </div>
+                    )}
                   {job.state === "done" && job.action === "analyze" && (
                     <div className="flex flex-wrap gap-2">
                       {[1, 2, 3].map((n) => (
