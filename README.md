@@ -12,6 +12,8 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 ### 用 Telegram 管理任务
 
+绑定全局 Supervisor 后，指定超级用户可在 Bot 私聊中发 `/sv`，直接续接本机的 Codex 对话。用 `/sv <内容>` 单次提问，或用 `/sv_exit` 退出持续对话。它独立于项目 Worker 池，沿用该 Codex 会话的权限。详见[使用与审批](doc/User_Manual.md#supervisor)。
+
 例如，你可以在手机上发送 `/task internal 在项目报表网站选择上月，读取合计数并整理三项主要变化`，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
 
 在已登记源码、原始测试并绑定修复身份的项目中，可在授权私聊发送 `/fix 修复减法函数处理负数时的错误`。网关核对 Telegram 用户和项目，将消息绑定到一个请求。Telegram 重投同一条消息时，控制器沿用原请求。你先收到受理状态，随后可以查询执行情况，或用 `/stop <run_id>` 停止这次运行。补丁、原始测试结果和审核意见通过校验后，以文字发回原私聊。用 `/json /result <run_id>` 可取原始回执。如果 Worker 不可用或校验失败，回复会说明任务停在哪里。
@@ -73,6 +75,8 @@ Source packs can have their own skill list. Projects can assign separate workers
 **Your first task.** In a private chat, send `/help`, then `/projects` and `/use PROJECT`. Describe your goal and what you want delivered. In the web dashboard, select that project and open Tasks to follow the run. Both interfaces show your tasks when registered to the same principal. [First task walkthrough (Chinese)](doc/User_Manual.md#first-task) · [Dashboard guide (Chinese)](doc/User_Manual.md#access)
 
 ### Managing work from Telegram
+
+The optional global Supervisor lets one designated administrator continue a pinned local Codex conversation in a private bot chat. Send `/sv` to enter that conversation, `/sv <message>` for a single request, or `/sv_exit` to leave. The Supervisor uses the session’s existing permissions and runs independently of project worker pools. See the [operator guide](doc/User_Manual.md#supervisor).
 
 From your phone, for example, send `/task internal Read last month’s figures on the project website and summarize the three largest changes.` Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
 

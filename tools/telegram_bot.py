@@ -51,6 +51,7 @@ from core.project_schedules import ScheduleConflict, human_control
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
 from core.studio import MAX_UPLOAD, WAIT_INTERVAL, WAITING, Desk, StudioError, receipt
+from core.supervisor import binding_for
 from core.team_policy import (
     DEFAULT_TASK_DATA_CLASS,
     DataClass,
@@ -66,6 +67,8 @@ from tools.telegram_ingress import TelegramRoutes, receive_update
 from tools.telegram_permissions import manage_permissions
 from tools.telegram_reply import build_reply
 from tools.telegram_schedules import schedule_command, topic_command
+from tools.telegram_supervisor import HELP as SUPERVISOR_HELP
+from tools.telegram_supervisor import Supervisor
 from tools.telegram_text import (
     page_text,
     project_question,
@@ -411,12 +414,14 @@ class Gateway:
         policy: Management,
         access: Access,
         bot: Bot,
+        supervisor: Supervisor | None = None,
     ):
         self.db: Database[Document] = db
         self.cfg: Config = cfg
         self.policy: Management = policy
         self.access: Access = access
         self.bot: Bot = bot
+        self.supervisor: Supervisor | None = supervisor
         for records in (db.team_requests, db.workflow_runs):
             _ = records.create_index("login_alert.next", sparse=True)
         _ = db.studio_jobs.create_index(
@@ -503,6 +508,12 @@ class Gateway:
             raise PermissionError("Private chat unavailable")
         return Control(self.db, self.cfg, self.policy, actor)
 
+    def help_text(self, ctl: Control, chat: int) -> str:
+        text = _command_help(ctl, chat)
+        if self.supervisor and self.supervisor.binding.permits(self.access, chat) and self.supervisor.enabled():
+            text += "\n\n" + SUPERVISOR_HELP
+        return text
+
     def chat_preferences(self, ctl: Control, chat: int, projects: list[str]) -> tuple[str, Document]:
         key = f"{self.access.bot_id}/{chat}"
         prefs = self.db.bot_preferences.find_one({"_id": key}) or {}
@@ -559,6 +570,9 @@ class Gateway:
                 return
             text = caption
         if not isinstance(text, str) or not text.strip():
+            return
+        if (self.supervisor and msg.get("text") and not is_document(attachment)
+                and self.supervisor.route(msg, chat, number, self.access)):
             return
         source = f"{self.access.bot_id}/{chat}/{number}"
         signed = text + "\0" + str(attachment.get("file_unique_id", attachment.get("file_id"))) if is_document(attachment) else text
@@ -781,7 +795,7 @@ class Gateway:
                 reply = document(row["reply"])
                 address: Document = {"chat_id": chat, "reply_parameters": reply.get("reply_parameters", {})}
                 if cmd in ("/help", "/start"):
-                    reply = _command_reply(address, cmd, _command_help(control, chat))
+                    reply = _command_reply(address, cmd, self.help_text(control, chat))
                 elif cmd == "/projects":
                     reply = _command_reply(address, cmd, _project_list(control, control.projects()), raw=row.get("raw_reply") is True)
                 elif cmd == "/skills":
@@ -918,7 +932,7 @@ class Gateway:
         pref_id = f"{self.access.bot_id}/{chat}"
         pref = {"_id": pref_id}
         if cmd in ("/help", "/start"):
-            return _command_help(ctl, chat)
+            return self.help_text(ctl, chat)
         if cmd == "/permissions":
             return manage_permissions(
                 ctl,
@@ -1548,6 +1562,8 @@ class Gateway:
         return reason
 
     def refresh(self) -> None:
+        if self.supervisor:
+            self.supervisor.flush(self.deliver)
         self.send_replies()
         self.send_studio_results()
         self.send_studio_progress(time.time())
@@ -1845,7 +1861,11 @@ def main() -> None:
         locked(root / "bot.lock", wait=False),
         MongoClient[Document](os.environ["AIOS_MONGO_URI"], w=1, journal=True) as mongo,
     ):
-        gateway = Gateway(mongo.get_default_database(), cfg, policy, access, bot)
+        db = mongo.get_default_database()
+        access_file = Path(os.environ["AIOS_ACCESS_FILE"])
+        binding = binding_for(access_file)
+        supervisor = Supervisor(db, access_file, binding) if binding else None
+        gateway = Gateway(db, cfg, policy, access, bot, supervisor)
         gateway.recover_sends()
         finished = threading.Event()
 
@@ -1865,8 +1885,10 @@ def main() -> None:
                 if not gateway.manage_next():
                     _ = finished.wait(1)
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            background = (pool.submit(notify), pool.submit(install), pool.submit(manage))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            background = [pool.submit(notify), pool.submit(install), pool.submit(manage)]
+            if supervisor:
+                background.append(pool.submit(supervisor.run, finished))
             try:
                 while not any(job.done() for job in background):
                     try:

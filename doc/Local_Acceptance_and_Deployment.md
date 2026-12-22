@@ -65,6 +65,14 @@ systemctl --user list-timers 'aios-*'
 
 Telegram 使用 `AIOS_BOT_TOKEN_FILE` 指向私有令牌文件，`access.json` 中的 `bot_id` 和 `telegram` 将实际 Bot 和私聊用户绑定到可信主体。固定 `/fix` 流程要求主体为 `telegram-<私聊用户ID>`。协作模式按用户和项目保存，`/mode auto` 恢复自动选择。普通任务支持 `/task <等级> <说明>`、`/mode`、`/agent WorkerID [角色]` 和 `/resource`。先用 `/approval <引用>` 核对详情，再用同一引用批准或拒绝。网站首访、普通任务动作和发布动作的引用分别以 `site:`、`task:` 和 `platform:` 开头。实际 Bot 身份及收发验收使用专用测试账号。[命令与权限](Personal_AI_OS_Technical_Reference.md#ref-8-3)
 
+### 可选的全局 Supervisor
+
+在与 Telegram 服务相同的 Linux 用户下使用已登录的 Codex 共享服务。用 `codex app-server daemon version` 检查服务。部署验证使用 0.179.0 的本地 Unix socket，未开放网络端口。仅支持已持久化的根线程。请在可信主机核对目标线程的 `CODEX_THREAD_ID` 和仓库绝对路径，避免使用最近会话推断。若不启用，省略绑定文件。
+
+在 `AIOS_ACCESS_FILE` 同目录配置仅宿主用户可读写的 `supervisor.json`（权限 0600），字段为 `bot`（Bot 数字 ID）、`owner`（指定超管数字 ID）、`principal`（该超管在访问配置中的主体字符串）、`thread`（目标线程 UUID 字符串）、`cwd`（本仓库绝对路径字符串）。配置不进 Git。保留 Codex 原有权限和审批策略。更换或撤销绑定前先用 `/sv_stop` 停止待办，核对本机没有未结束操作，再修改或移走绑定文件并重启 `aios-telegram.service`。还原数据库会隔离旧 Supervisor 消息并清除持续对话模式。
+
+验收时用指定超管私聊发送 `/sv_status`，然后用 `/sv` 加一条只读问题，核对本机线程与 Telegram 的回复。普通成员的帮助里不会出现 Supervisor。参见[命令与审批](User_Manual.md#supervisor)。
+
 ### 历史索引和规划配额对账
 
 在仓库根目录载入部署的私有服务环境，运行 `.venv/bin/python -m tools.maintenance migrate`。此命令安装项目、任务、事件与用量的查询索引，逐批更新历史记录，支持中断后重跑。升级到 `history-indexes-v3` 会为有效审批分页、项目记忆和 Worker 收件箱补建索引。部署已有 v2 记录也能升级。全部索引建立后才会登记 v3。`migrate --batches 1` 只推进一轮。首次建立索引的耗时取决于数据库规模。健康维护也会推进批次。旧版探针的扣费归属尚未确定时，`/usage` 和 `/usage/summary` 返回 `503 usage_upgrade_pending`。

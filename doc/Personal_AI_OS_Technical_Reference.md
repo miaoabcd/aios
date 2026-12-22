@@ -1691,6 +1691,8 @@ Bot 按选题单标识与私聊 ID 去重，对每位接收人复核工作区和
 
 #### Telegram 控制命令
 
+可选的[全局 Supervisor](User_Manual.md#supervisor) 在项目选择、自然语言分类和模型规划之前由控制层确定性路由。此入口只接受绑定超管的本人私聊。绑定不进入项目配置，普通 Worker、计划和模型不能选择该入口。规划模型不会改写输入。控制层使用本机 Codex App Server 的 Unix socket，通过 `thread/read` 检查身份和状态，空闲时用 `thread/resume` 续接。提交前还要检查本机排队消息。仅向已绑定线程调用 `turn/start`。服务使用唯一的 Telegram 消息键去重，先落库再调用。断线后在最近八轮中按首条用户消息的客户端标识与已知轮次 ID 恢复，无法确认时提示人工核对。异步问题的回答绑定到 `expectedTurnId`。不会重放未知提交或将普通项目任务切换到该线程。实现见[会话通信](../core/supervisor.py)和[私聊入口](../tools/telegram_supervisor.py)。
+
 完整的参数、使用顺序和身份限制见[Telegram 私聊命令表](User_Manual.md#telegram)，实现见 [Bot 命令分派](../tools/telegram_bot.py)。
 
 | 用途 | 入口 |
