@@ -20,12 +20,13 @@ from pymongo import MongoClient
 from core.attachments import file_sha256
 from core.control import Access, finish_withdrawal, private_file
 from core.controller_config import Config
-from core.documents import Document, load_document, string_field
+from core.documents import Document, is_string_list, load_document
 from core.editorial_choices import work_next as weekly_editorial_work
 from core.emergency import private_state_dir, stopped
 from core.locks import ResourceBusy, locked
 from core.project_schedules import fire_due_batches
 from core.team_policy import Management
+from tools.backup_files import NO_EXCLUSIONS, backup_plan
 from tools.dispatch import (
     authorized_config,
     dispatch_indexes,
@@ -221,11 +222,11 @@ def run(name: str) -> None:
             cmd += ["--password-file", os.environ["AIOS_VNC_PASSWORD_FILE"]]
         _ = subprocess.run(cmd, check=True)
     elif name == "backup":
-        files = load_document(Path(os.environ["AIOS_BACKUP_FILES"]).read_bytes())
+        files, exclude = backup_plan(Path(os.environ["AIOS_BACKUP_FILES"]))
         dest = Path(os.environ["AIOS_BACKUP_ROOT"]) / datetime.now(
             timezone.utc
         ).strftime("%Y%m%dT%H%M%SZ")
-        scheduled_backup(dest, {k: Path(string_field(files, k)) for k in files})
+        scheduled_backup(dest, files, exclude=exclude)
     else:
         with MongoClient[Document](
             os.environ["AIOS_MONGO_URI"],
@@ -273,7 +274,7 @@ def run(name: str) -> None:
                 _work(mongo, name)
 
 
-def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
+def scheduled_backup(dest: Path, files: dict[str, Path], *, exclude: frozenset[str] = NO_EXCLUSIONS) -> None:
     root = private_state_dir()
     keep = int(os.environ.get("AIOS_BACKUP_KEEP", "7"))
     if keep < 1:
@@ -294,7 +295,7 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
             raise ValueError("Unexpected maintenance record")
         if not flag.exists():
             with MongoClient[Document](os.environ["AIOS_MONGO_URI"], serverSelectionTimeoutMS=5000) as mongo:
-                preflight_backup(mongo.get_default_database(), dest, files)
+                preflight_backup(mongo.get_default_database(), dest, files, exclude=exclude)
         maintenance_start = time.monotonic()
         flag.touch(mode=0o600)
         active: list[str] = list(prior)
@@ -331,7 +332,7 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
                 _ = journal.write_text("\n".join(active))
                 _ = journal.replace(flag)
                 _ = subprocess.run(["systemctl", "--user", "stop", *active], check=True)
-            backup(os.environ["AIOS_MONGO_URI"], dest, files, scheduled=True)
+            backup(os.environ["AIOS_MONGO_URI"], dest, files, scheduled=True, exclude=exclude)
         finally:
             if active:
                 _ = subprocess.run(
@@ -344,7 +345,9 @@ def scheduled_backup(dest: Path, files: dict[str, Path]) -> None:
         verify_tree(dest / "data", record)
         _ = (dest / "verified.sha256").write_text(file_sha256(dest / "manifest.json"))
         retired = prune_scheduled(dest, keep)
+        skipped = record.get("excluded_directories")
         print(json.dumps({"backup": str(dest), "maintenance_seconds": round(downtime, 2),
+                          "excluded_directories": len(skipped) if is_string_list(skipped) else 0,
                           "bytes": sum(p.stat().st_size for p in dest.rglob("*") if not p.is_symlink() and p.is_file()),
                           "free_bytes": shutil.disk_usage(dest).free, "retired": retired}))
 

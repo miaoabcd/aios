@@ -750,6 +750,8 @@ set +a
 
 **定时备份。** 部署者通过 `journalctl --user -u aios-backup.service` 检查最近成功快照的时间、归档体积、维护时长与可用空间。定时器收录配置清单和已登记的受管项目。旧项目有独立目录时，在备份清单中用 `additional_<名称>` 显式加入。备份保留指向同一归档源内部的相对链接；绝对链接、越界链接和特殊文件会被拒绝。服务暂停期间复制、转储，服务恢复后复读校验。同一源路径仅登记一次。定时备份会等待已启动的健康维护结束。备份或恢复已经占用维护锁时，新启动的健康维护会记录 `skipped=backup_or_restore` 并退出。默认保留最近 7 份带验证回执的定时快照，`AIOS_BACKUP_KEEP` 可调整份数（至少 1）。部署者负责手工备份、旧格式快照、失败目录、外部副本与凭证库密钥。
 
+部署者可在 `backup-files.json` 的 `exclude_directories` 中逐项指定可重建的虚拟环境、依赖及缓存目录。备份会跳过这些目录，原文件仍保留在本机。请按[备份与恢复说明](Local_Acceptance_and_Deployment.md#急停备份与恢复)将版本清单和重建说明保存在备份范围内。恢复时查看快照 `manifest.json` 的 `excluded_directories`，激活后按需重建依赖再启动服务。旧快照没有该字段。
+
 **灾难恢复的三项核验。**
 
 1. 用独立 standalone 的异名空库和全新的文件暂存目录执行 `tools.operations restore`，确认数据库归档、完整文件树及复制落地后的摘要都通过。保持恢复环境急停。旧版备份的原实例已损毁时，使用 `tools.operations extract-files BACKUP_DIR NEW_FILES_DIR` 离线提取经校验的文档与项目文件。该命令不恢复任务调度。

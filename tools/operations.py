@@ -32,7 +32,7 @@ from core.emergency import (
 )
 from core.google_drive import LEGACY_DRIVE_401, REJECTED_ARCHIVE, UNFINISHED_DELIVERIES
 from core.locks import locked
-from tools.backup_files import ModeObserver, inventory
+from tools.backup_files import NO_EXCLUSIONS, ModeObserver, backup_plan, inventory
 from workflows.plans import ProjectBinding
 
 ARCHIVE = "database.mongoarchive.gz"
@@ -161,11 +161,15 @@ def supported_group(name: str) -> bool:
     )
 
 
-def verify_project_bindings(db: Database[Document], groups: dict[str, Path]) -> None:
+def verify_project_bindings(db: Database[Document], groups: dict[str, Path], *,
+                            exclude: frozenset[str] = NO_EXCLUSIONS) -> None:
+    omitted = [managed_projects_root() / key.removeprefix("agentWorks/") for key in exclude]
+
     def covered(name: str, binding: ProjectBinding) -> None:
         for path in (binding.project, binding.artifact_root):
             if path is not None and (
                 not path.is_dir()
+                or any(path.resolve().is_relative_to(d) for d in omitted)
                 or not any(
                     path.resolve().is_relative_to(root) for root in groups.values()
                 )
@@ -186,7 +190,7 @@ def verify_project_bindings(db: Database[Document], groups: dict[str, Path]) -> 
 
 
 def backup_sources(
-    db: Database[Document], dest: Path, files: dict[str, Path]
+    db: Database[Document], dest: Path, files: dict[str, Path], *, exclude: frozenset[str] = NO_EXCLUSIONS
 ) -> dict[str, Path]:
     sources = dict(files)
     if not all(supported_group(name) for name in sources):
@@ -209,22 +213,23 @@ def backup_sources(
         if source in locations:
             raise ValueError(f"Backup groups {locations[source]} and {name} share the same source: {source}")
         locations[source] = name
-    verify_project_bindings(db, sources)
+    verify_project_bindings(db, sources, exclude=exclude)
     return sources
 
 
 def preflight_backup(
-    db: Database[Document], dest: Path, files: dict[str, Path]
+    db: Database[Document], dest: Path, files: dict[str, Path], *, exclude: frozenset[str] = NO_EXCLUSIONS
 ) -> None:
     if dest.exists() or not dest.is_absolute() or dest.resolve() != dest:
         raise ValueError("Choose a new absolute backup directory")
     _ = instance(db)
-    for name, source in backup_sources(db, dest, files).items():
-        _ = inventory(source, name, check_only=True)
+    for name, source in backup_sources(db, dest, files, exclude=exclude).items():
+        _ = inventory(source, name, check_only=True, exclude=exclude)
 
 
 def backup(
-    uri: str, dest: Path, files: dict[str, Path], *, scheduled: bool = False
+    uri: str, dest: Path, files: dict[str, Path], *, scheduled: bool = False,
+    exclude: frozenset[str] = NO_EXCLUSIONS,
 ) -> None:
     if dest.exists() or not dest.is_absolute() or dest.resolve() != dest:
         raise ValueError("Choose a new absolute backup directory")
@@ -243,13 +248,15 @@ def backup(
             stage.mkdir(mode=0o700)
             data = stage / "data"
             data.mkdir(mode=0o700)
-            sources = backup_sources(db, dest, files)
+            sources = backup_sources(db, dest, files, exclude=exclude)
+            skipped: set[str] = set()
             hashes: dict[str, str] = {}
             modes: dict[str, str] = {}
             for name, source in sources.items():
                 target = data / name
                 target.parent.mkdir(mode=0o700, exist_ok=True)
-                hashes.update(inventory(source, name, destination=target, on_mode=modes.__setitem__))
+                hashes.update(inventory(source, name, destination=target, on_mode=modes.__setitem__,
+                                        exclude=exclude, skipped=skipped))
             archive = data / ARCHIVE
             _database_tool(
                 uri,
@@ -260,6 +267,7 @@ def backup(
             record = {
                 "format": 3,
                 "scheduled": scheduled,
+                "excluded_directories": sorted(skipped),
                 "database": db.name,
                 "instance": instance(db),
                 "sources": {name: str(path) for name, path in sources.items()},
@@ -883,12 +891,8 @@ def main() -> None:
             _ = db.command("ping")
             print(json.dumps({"stopped": stopped(), "database": db.name}))
         elif cmd == "backup":
-            entries = load_document(cast(Path, args.files).read_bytes())
-            backup(
-                uri,
-                cast(Path, args.destination),
-                {k: Path(string_field(entries, k)) for k in entries},
-            )
+            files, exclude = backup_plan(cast(Path, args.files))
+            backup(uri, cast(Path, args.destination), files, exclude=exclude)
         else:
             legacy = cast(Path | None, args.legacy_files)
             source_variable = cast(str | None, args.legacy_source_uri_env)

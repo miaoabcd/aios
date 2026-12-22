@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 from typing import ClassVar
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from core.emergency import (
 from core.locks import ResourceBusy, locked
 from tests.control_runtime import ManagementFixture
 from tests.management_acceptance import RestoreTarget, uri
+from tools.backup_files import backup_plan, inventory
 from tools.operations import (
     activate_restore,
     backup,
@@ -28,6 +30,8 @@ from tools.operations import (
     quarantine_restored_work,
     reconcile_drive,
     restore,
+    staged_files,
+    verify_tree,
 )
 from tools.operations import main as operations_main
 from tools.services import main as service_main
@@ -35,6 +39,62 @@ from workflows.scheduling import Scheduler
 
 
 class RecoveryEdgeTests(ManagementFixture):
+    def test_exclusions_only_apply_to_declared_project_directories(self):
+        plan = self.root / "backup-files.json"
+        _ = plan.write_text('{"skills":"/skills"}')
+        self.assertEqual(backup_plan(plan), ({"skills": Path("/skills")}, frozenset()))
+        for invalid in ("/absolute", "agentWorks/p", "agentWorks/p/settings", "agentWorks/p/settings/../workspace",
+                        "agentWorks/p/settings/*", "agentWorks/p/artifacts/cache", "agentWorks/p/workspace/交付",
+                        "agentWorks/p/workspace/.git/objects", "agentWorks/p/browsers//Cache"):
+            _ = plan.write_text(json.dumps({"exclude_directories": [invalid]}))
+            with self.assertRaises(ValueError):
+                _ = backup_plan(plan)
+        cache = self.root / "settings/cache"
+        cache.parent.mkdir()
+        name = "agentWorks/p"
+        excluded = frozenset({name + "/settings/cache"})
+        for link in (False, True):
+            if link:
+                cache.symlink_to("../home")
+            else:
+                _ = cache.write_text("not a directory")
+            with self.assertRaisesRegex(ValueError, "real directory"):
+                _ = inventory(self.root, name, check_only=True, exclude=excluded)
+            cache.unlink()
+        cache.mkdir()
+        (self.root / "retained").symlink_to("settings/cache/file")
+        with self.assertRaisesRegex(ValueError, "points into an excluded"):
+            _ = inventory(self.root, name, check_only=True, exclude=excluded)
+
+    def test_filtered_snapshot_retains_business_files_and_verifies_without_filters(self):
+        project = Path(str(self.control().create("snapshot-test")["directory"]))
+        self.addCleanup(self.db.control_projects.delete_many, {"name": "snapshot-test"})
+        env = project / "settings/runtime"
+        env.mkdir(parents=True)
+        (env / "python").symlink_to("/usr/bin/python3")
+        note = project / "workspace/交付/runtime/report.md"
+        note.parent.mkdir(parents=True)
+        _ = note.write_text("verified")
+        _ = (project / "settings/versions.lock").write_text("pinned")
+        key = "agentWorks/" + project.name
+        plan = self.root / "backup-files.json"
+        _ = plan.write_text(json.dumps({"exclude_directories": [key + "/settings/runtime", key + "/settings/missing"]}))
+        files, exclude = backup_plan(plan)
+        dest = self.root / "snapshot"
+        with self.assertRaisesRegex(ValueError, "relative link"):
+            preflight_backup(self.db, dest, files)
+        preflight_backup(self.db, dest, files, exclude=exclude)
+        mark_stopped()
+        backup(uri(self), dest, files, scheduled=True, exclude=exclude)
+        with staged_files(dest, self.root / "restore") as (stage, _, record):
+            self.assertEqual(record["excluded_directories"], [key + "/settings/runtime"])
+            self.assertFalse((stage / key / "settings/runtime").exists())
+            self.assertEqual((stage / key / note.relative_to(project)).read_text(), "verified")
+            self.assertEqual((stage / key / "settings/versions.lock").read_text(), "pinned")
+        (dest / "data" / key / "settings/runtime").mkdir()
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            verify_tree(dest / "data", record)
+
     def test_drive_permission_restore_and_legacy_401_recovery(self):
         rows = self.db.workflow_runs
         for name, state, error in (
