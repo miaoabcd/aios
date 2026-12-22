@@ -466,7 +466,7 @@ systemctl --user start aios-desktop.service
 
 需要为长文增加返修次数时，先在部署控制器配置的 `article_review_limits` 中为 `ProjectWorkers.key(project_id, workspace_path)` 设置上限（1–6），并让服务重新加载配置。然后由项目超管通过 `PUT /projects/{project}/products` 在现有长文成品上修改 `editorial.review_rounds`。读取现有目录并保留其他成品及其字段。省略工作区上限时使用管理策略的 `max_rounds`。
 
-连接按项目名和实际工作目录绑定。按项目成品目录和任务声明核验最终交付物，上传重试复用已登记的文件和目录 ID。成品可通过 `delivery_subfolder` 指定一级目录，归档路径、逐篇审核和退稿规则见[用户手册](User_Manual.md#delivery)。升级前已受理或已上传的任务保持原路径。
+连接按项目名和实际工作目录绑定。按项目成品目录和任务声明核验最终交付物，上传重试复用已登记的文件和目录 ID。成品可通过 `delivery_parent` 或 `delivery_subfolder` 把一级栏目放在日期之前或之后，归档路径、逐篇审核和退稿规则见[用户手册](User_Manual.md#delivery)。升级前已受理或已上传的任务保持原路径。
 
 1. 在自己的 Google Cloud 项目中启用 Google Drive API，配置 OAuth 同意屏幕，申请 `https://www.googleapis.com/auth/drive.file`。选 **Desktop app** 创建 OAuth 客户端。若应用处于 Testing，先把自己的 Google 账号加入测试用户。将下载的客户端 JSON 放到部署主机的 `secrets/local/drive-desktop.json`，并设置 `chmod 600 secrets/local/drive-desktop.json`。Google 对外部 Testing 应用的此类刷新令牌通常设置七天有效期；长期运行时应按 Google 的要求配置发布状态。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [刷新令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
 2. 如果浏览器和 AIOS 在不同机器上，在浏览器所在机器打开 SSH 转发，将 `USER@HOST` 替换为部署用户和 SSH 主机。保持连接，直到部署终端显示目录链接。

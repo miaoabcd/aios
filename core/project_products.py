@@ -43,6 +43,7 @@ class EditorialTeam(PolicyModel):
     designer: Name | None = None
     illustrated_pdf: bool = Field(default=False, strict=True, exclude_if=not_)
     publish_html: bool = Field(default=False, strict=True, exclude_if=not_)
+    article_title_filenames: bool = Field(default=False, strict=True, exclude_if=not_)
     review_rounds: ArticleReviewRounds | None = Field(default=None, exclude_if=_absent)
     required_polish: RequiredPolish | None = Field(default=None, exclude_if=_absent)
     # Read previously stored contracts; new products select delivery_subfolder at product level.
@@ -58,8 +59,8 @@ class EditorialTeam(PolicyModel):
     def independent(self):
         if self.required_polish and not (self.designer or self.review_each_post):
             raise ValueError("Independent polishing requires a designed article or individually reviewed posts")
-        if (self.illustrated_pdf or self.publish_html) and (not self.designer or self.review_each_post):
-            raise ValueError("Illustrated exports require a long article with a designer")
+        if (self.illustrated_pdf or self.publish_html or self.article_title_filenames) and (not self.designer or self.review_each_post):
+            raise ValueError("Article export settings require a long article with a designer")
         if self.review_rounds is not None and self.review_each_post:
             raise ValueError("Article review rounds require a long-form editorial product")
         if self.post_format and (not self.review_each_post or not self.post_character_limit or self.post_character_limit > 255):
@@ -81,6 +82,7 @@ def source_note(name: str) -> bool:
 class ProjectProduct(PolicyModel):
     pitch_skill: PinnedSkill | None = Field(default=None, exclude_if=_absent)
     workspace_copy: bool = Field(default=False, strict=True, exclude_if=not_)
+    delivery_parent: Label | None = Field(default=None, exclude_if=_absent)
     delivery_subfolder: Label | None = Field(default=None, exclude_if=_absent)
     editorial: EditorialTeam | None = Field(default=None, exclude_if=_absent)
     stage_skills: dict[Role, tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
@@ -92,7 +94,10 @@ class ProjectProduct(PolicyModel):
 
     @model_validator(mode="after")
     def editorial_browser(self):
-        if self.delivery_subfolder and (self.delivery_subfolder.strip() != self.delivery_subfolder or self.delivery_subfolder == "退稿"):
+        if self.delivery_parent and (self.delivery_subfolder or (self.editorial and self.editorial.separate_longform_folder)):
+            raise ValueError("Choose one product folder, before or after the date")
+        folder = self.delivery_parent or self.delivery_subfolder
+        if folder and (folder.strip() != folder or folder == "退稿" or len(folder.encode()) > 255):
             raise ValueError("Choose a distinct product folder without surrounding spaces")
         if self.editorial and self.stage_skills is not None:
             raise ValueError("Use editorial.stage_skills for an editorial product")

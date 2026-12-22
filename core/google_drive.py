@@ -138,10 +138,10 @@ class DriveProject:
             return None
         binding = FolderBinding(connection=string_field(row, "connection"), folder=string_field(row, "folder"))
         delivery: Document = {"binding": binding.model_dump(), "state": "pending", "next": 0}
-        intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1, "delivery_subfolder": 1, "source_index_name": 1, "workspace_copy": 1}) or {}
+        intake = self.db.team_requests.find_one(scope, {"schedule_day": 1, "received_at": 1, "separate_longform_folder": 1, "delivery_parent": 1, "delivery_subfolder": 1, "source_index_name": 1, "workspace_copy": 1}) or {}
         if intake.get("workspace_copy") is True:
             delivery["workspace_copy"] = True
-        for field in ("delivery_subfolder", "source_index_name"):
+        for field in ("delivery_parent", "delivery_subfolder", "source_index_name"):
             if field in intake:
                 delivery[field] = intake[field]
         if "date_timezone" in row:
@@ -171,6 +171,8 @@ class DriveProject:
         return self._ensure_folder(drive, key, name, parent, verify_name=True)
 
     def delivery_folder(self, drive: "Drive", root: str, delivery: Document) -> str:
+        if "delivery_parent" in delivery:
+            root = self.product_folder(drive, root, string_field(delivery, "delivery_parent"))
         parent = self.day_folder(drive, root, string_field(delivery, "day")) if "day" in delivery else root
         if "delivery_subfolder" in delivery:
             return self.product_folder(drive, parent, string_field(delivery, "delivery_subfolder"))

@@ -140,6 +140,26 @@ def article(texts: dict[str, str]) -> tuple[str, str]:
     return Path(names[0]).stem, title
 
 
+def article_filenames(texts: dict[str, str]) -> dict[str, str]:
+    """Name exports only. The original names remain part of the review evidence."""
+    stem, title = article(texts)
+    # Retain punctuation in readable form on desktop filesystems as well as Drive.
+    safe = title.translate(str.maketrans('/\\:*?"<>|', '／＼：＊？”＜＞｜'))
+    safe = "".join(c if c.isprintable() else " " for c in safe).strip(" .")
+    safe = " ".join(safe.split()).encode()[:210].decode(errors="ignore").rstrip(" .")
+    if not safe:
+        safe = "Article-" + hashlib.sha256(title.encode()).hexdigest()[:12]
+    names = {n: safe + (" - 来源.md" if source_note(n) else ".md") for n in texts}
+    if len(set(names.values())) != len(names):
+        raise RecoveryError("Expected one source note per article")
+    names[stem + "-publish.html"] = safe + ".html"
+    names[stem + ".pdf"] = safe + ".pdf"
+    names[stem + "-cover.png"] = safe + " - 封面.png"
+    for number in range(1, 4):
+        names[f"{stem}-chart-{number}.png"] = f"{safe} - 图表 {number}.png"
+    return names
+
+
 def verify_series(series: list[Series], texts: dict[str, str]) -> None:
     notes = "\n".join(body for name, body in texts.items() if source_note(name))
     for item in series:

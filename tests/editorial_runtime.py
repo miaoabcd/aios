@@ -32,7 +32,7 @@ from workers.reply import WorkerReply
 from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
 from workflows.drive_delivery import deliver_next
-from workflows.editorial import Series, verify_series
+from workflows.editorial import Series, article_filenames, verify_series
 from workflows.illustrated import layout
 from workflows.publish_html import render_publish_html
 from workflows.verification import RecoveryError
@@ -169,6 +169,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         scoped_skills: bool = False,
         gap_at_start: bool = False,
         separate_folder: bool = False,
+        by_title: bool = False,
         illustrated: bool = False,
         publish_html: bool = False,
         linked: bool = False,
@@ -204,6 +205,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             post_format="x_with_source" if linked else None,
             source_index_name="References.md" if per_post else None,
             separate_longform_folder=separate_folder,
+            article_title_filenames=by_title,
             illustrated_pdf=illustrated,
             publish_html=publish_html,
             required_polish=required,
@@ -214,7 +216,8 @@ class EditorialRuntimeTests(CollaborationFixture):
         )
         product = ProjectProduct(
             names=("article",),
-            workspace_copy=bool(polish and per_post),
+            workspace_copy=by_title or bool(polish and per_post),
+            delivery_parent="Features" if by_title else None,
             instructions="Write one post",
             files=(*posts, "sources.md") if per_post else ("article.md", "sources.md"),
             schedule_files=() if per_post else ("article.md", "sources.md"),
@@ -269,6 +272,8 @@ class EditorialRuntimeTests(CollaborationFixture):
             req = team.intent(original, article_review_limits=limits)
         if separate_folder:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.editorial.separate_longform_folder": ""}})
+        if by_title:
+            _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.delivery_parent": "", "products.0.editorial.article_title_filenames": ""}})
         if scoped_skills:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$set": {"products.0.editorial.stage_skills": {"architect": ["unassigned"]}}})
         if polish:
@@ -846,6 +851,57 @@ class EditorialRuntimeTests(CollaborationFixture):
                 [Series.model_validate(SERIES)],
                 {"sources.md": "https://example.org/other"},
             )
+
+    def test_scheduled_exports_use_reviewed_title_inside_product_then_date(self):
+        team = self.run_edition(long=True, scheduled=True, charts=True, publish_html=True, by_title=True)
+        with (
+            patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+            patch.object(OAuthGrant, "access", return_value="test"),
+            patch.object(DriveProject, "product_folder", return_value="parent") as parent,
+            patch.object(DriveProject, "day_folder", return_value="day") as day,
+            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e"]),
+            patch.object(Drive, "upload") as upload,
+        ):
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual(parent.call_args.args[1:], ("edition", "Features"))
+            self.assertEqual(day.call_args.args[1:], ("parent", "2026-12-10"))
+        files = {"Two surveys" + tail for tail in (".md", ".html", " - 来源.md", " - 封面.png", " - 图表 1.png")}
+        self.assertCountEqual([call.args[1:3] for call in upload.call_args_list], [("day", n) for n in files])
+        dest = team.ctx.project / "交付/Features/2026-12-10"
+        self.assertEqual({p.name for p in dest.iterdir()}, files)
+        page = (dest / "Two surveys.html").read_text()
+        self.assertIn('download="Two surveys - 图表 1.png"', page)
+        self.assertIn('download="Two surveys - 封面.png"', page)
+        self.assertEqual((dest / "Two surveys.md").read_text(), "# Two surveys\ndraft-2")
+        self.assertIn("article.md", final_documents(team.ws.root, team.result(), "files"))
+
+    def test_title_filenames_are_bounded_basenames(self):
+        names = article_filenames({"story.md": "# ../What: now? " + "界"*150, "sources.md": "# Private"})
+        for name in names.values():
+            self.assertNotIn("/", name)
+            self.assertFalse(name.startswith("."))
+            self.assertLessEqual(len(name.encode()), 230)
+        self.assertIn("What： now？", names["story.md"])
+
+    def test_archived_article_uses_final_title_and_separate_rejection_folder(self):
+        team = self.run_edition(long=True, passes=False, scheduled=True, archive_rejected=True, by_title=True)
+        with (
+            patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+            patch.object(OAuthGrant, "access", return_value="test"),
+            patch.object(DriveProject, "product_folder", return_value="parent"),
+            patch.object(DriveProject, "day_folder", return_value="day"),
+            patch.object(DriveProject, "rejected_folder", return_value="rejected"),
+            patch.object(Drive, "allocate", return_value=["a", "b"]),
+            patch.object(Drive, "upload") as upload,
+        ):
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+        self.assertCountEqual([call.args[1:3] for call in upload.call_args_list],
+                              [("day", "Two surveys - 来源.md"), ("rejected", "审核失败-Two surveys.md")])
+        dest = team.ctx.project / "交付/Features/2026-12-10"
+        self.assertIn("审核失败-Two surveys.md", (dest / "Two surveys - 来源.md").read_text())
+        self.assertIn("退稿原因", (dest / "退稿/审核失败-Two surveys.md").read_text())
 
     def test_long_article_with_no_comparable_data_gets_only_a_cover(self):
         team = self.run_edition(long=True, scoped_skills=True)

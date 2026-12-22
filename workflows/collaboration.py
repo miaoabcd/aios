@@ -365,6 +365,8 @@ class Collaboration:
             if product:
                 if product.workspace_copy:
                     initial["workspace_copy"] = True
+                if product.delivery_parent:
+                    initial["delivery_parent"] = product.delivery_parent
                 stage_skills = product.editorial.stage_skills if product.editorial else product.stage_skills
                 if stage_skills is not None:
                     initial["editorial_stage_skills"] = stage_skills
@@ -383,6 +385,8 @@ class Collaboration:
                                                  "post_character_limit": settings.post_character_limit}
                 if settings.required_polish:
                     document(initial["editorial_settings"])["required_polish"] = settings.required_polish.model_dump()
+                if settings.article_title_filenames:
+                    document(initial["editorial_settings"])["article_title_filenames"] = True
                 if settings.review_each_post:
                     if settings.post_format:
                         document(initial["editorial_settings"])["post_format"] = settings.post_format
@@ -633,6 +637,8 @@ class Collaboration:
         stage_skills = intake.pop("editorial_stage_skills", None)
         if drive is not None:
             drive.update(intake)
+            if settings and document(settings).get("article_title_filenames") is True:
+                drive["article_title_filenames"] = True
         row = {
             **({"editorial_settings": settings} if settings is not None else {}),
             **({"editorial_stage_skills": stage_skills} if stage_skills is not None else {}),
@@ -1766,7 +1772,7 @@ class Collaboration:
                 if settings.get("publish_html"):
                     from workflows.publish_html import render_publish_html
 
-                    proof_files.append(render_publish_html(texts, assets, charts))
+                    proof_files.append(render_publish_html(texts, assets, charts, title_names=settings.get("article_title_filenames") is True))
             text_only = (editorial and stage.startswith("draft-") and bool(inputs)
                          and bool(audits) and not any(path.exists() for path in audits.values()))
             if text_only:

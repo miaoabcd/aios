@@ -29,6 +29,8 @@ def _matches(directory: int, name: str, sha: str) -> bool | None:
 def save_copy(workspace: Path, delivery: Document, name: str, path: Path, sha: str, *, rejected: bool = False) -> str:
     """Never overwrite a local edit or follow a link into another project."""
     parts = ["交付"]
+    if "delivery_parent" in delivery:
+        parts.append(valid_name(string_field(delivery, "delivery_parent")))
     if "day" in delivery:
         parts.append(date.fromisoformat(string_field(delivery, "day")).isoformat())
     if "delivery_subfolder" in delivery:

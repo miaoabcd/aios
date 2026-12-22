@@ -32,6 +32,7 @@ from core.project_products import scheduled_filename, source_note
 from core.team_policy import Management, TeamRequest, digest
 from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
+from workflows.editorial import article_filenames
 from workflows.verification import RecoveryError
 from workflows.workspace_delivery import save_copy
 
@@ -116,11 +117,13 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
                         result = team.result()
                         bodies = final_documents(team.ws.root, result, requested)
                         # The designer receipt separately binds images to the reviewed article.
-                        validate_originals(
-                            set(bodies)
-                            - set(document(result.get("editorial_artwork", {}))),
-                            delivery,
-                        )
+                        originals = set(bodies) - set(document(result.get("editorial_artwork", {})))
+                        validate_originals(originals, delivery)
+                        if delivery.get("article_title_filenames") is True:
+                            texts = {n: attachment_bytes(team.ws.root, str(bodies[n][0].relative_to(team.ws.root)), 120_000).decode()
+                                     for n in originals}
+                            aliases = article_filenames(texts)
+                            bodies = {aliases[n]: item for n, item in bodies.items()}
                         files = (
                             transfer(team, project, binding, delivery, bodies)
                             if bodies
@@ -246,6 +249,7 @@ def archive_rejection(
         names = TypeAdapter(list[str]).validate_python(delivery["product_files"])
         contract = {**delivery, "product_files": [name for name in names if source_note(name)]}
     validate_originals(set(originals), contract)
+    aliases = article_filenames(originals) if not gap_only and delivery.get("article_title_filenames") is True else {}
     # A retry of an older, partially uploaded batch must reuse its original names and parents.
     split = "ids" not in delivery or delivery.get("split_rejection") is True
     rejected_names: set[str] = set()
@@ -262,7 +266,8 @@ def archive_rejection(
             path = Path(staging) / name
             _ = path.write_bytes(body)
             keep_at_date = split and source_note(name) and not gap_only
-            filename = name if keep_at_date else "审核失败-" + name
+            export = aliases.get(name, name)
+            filename = export if keep_at_date else "审核失败-" + export
             if split and not keep_at_date:
                 rejected_names.add(filename)
             marked[filename] = (

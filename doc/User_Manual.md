@@ -459,7 +459,11 @@ Telegram 的执行状态与附件投递分别记录。收到「核验暂缓」�
 
 正文上限按 [X 加权字符规则](https://docs.x.com/fundamentals/counting-characters) 计算。例如上限设为 250，两个换行与一个网址再占 25，全篇最多 275。控制器会检查审核员放行的稿件，若格式、长度或来源匹配有误，该篇进入原有返修流程。已受理的任务保留原有规则。
 
-**逐项审核与 Drive 归档。** 设置 `editorial.review_each_post=true`，在 `files` 中列出固定的 Markdown 稿件和一份来源说明，`schedule_files` 留空。可选的 `editorial.post_character_limit` 限制每篇字符数；省略表示采用任务制作要求。可用 `editorial.source_index_name` 自定义归档的来源索引文件名，省略沿用成品的来源文件名。无论是否需要编辑或设计 Worker，各类成品均可在顶层设置 `delivery_subfolder`，例如 `Reading Briefs`。如果 Drive 开启按日期交付，则路径为 `项目/YYYY-MM-DD/Reading Briefs/`，否则直接位于项目目录下。字段省略时沿用绑定目录及其日期规则。受理后修改配置只影响新任务。旧任务重试沿用原文件 ID 和位置。
+**逐项审核与 Drive 归档。** 设置 `editorial.review_each_post=true`，在 `files` 中列出固定的 Markdown 稿件和一份来源说明，`schedule_files` 留空。可选的 `editorial.post_character_limit` 限制每篇字符数；省略表示采用任务制作要求。可用 `editorial.source_index_name` 自定义归档的来源索引文件名，省略沿用成品的来源文件名。
+
+**成品目录和日期的顺序。** 每种成品可在顶层选用一个目录字段。以 `Reading Briefs` 为例，启用日期归档时，`delivery_parent` 对应 `项目/Reading Briefs/YYYY-MM-DD/`，`delivery_subfolder` 对应 `项目/YYYY-MM-DD/Reading Briefs/`。未启用日期归档时，两者都直接在项目下建立成品目录。省略两者时沿用绑定目录及其日期规则。受理后修改配置只影响新任务。旧任务重试沿用原文件 ID 和位置。
+
+**按标题交付长文。** 配有设计师的长文可开启 `editorial.article_title_filenames`。正文和离线发布稿使用最终审核版本的一级标题，例如 `Two surveys.md`、`Two surveys.html`。来源、封面与图表分别为 `Two surveys - 来源.md`、`Two surveys - 封面.png` 和 `Two surveys - 图表 1.png` 等。仅生成已开启且适用的文件。文件系统不支持的标点以全角形式保留，过长标题可截短。退稿正文仍有“审核失败-”前缀，没有正文时保留来源文件原名并加退稿前缀。此设置不改变给 Worker 的文件清单和审核记录。
 
 管理员可通过项目成品 API 设置 `editorial.stage_skills`，分别用 `operator`（撰稿）、`researcher`（审核）、`architect`（设计）列出项目技能名。普通成品在成品顶层用 `stage_skills` 按 Worker 角色配置。例如 `"stage_skills": {}` 表示各角色都不加载项目技能。省略整个字段时按原方式提供已安装的项目技能。配置了该字段后，缺省角色或空数组表示该角色不加载项目技能。角色名单在任务受理时固定。每次派工时，控制器只把名单里当前已安装的技能说明和文件交给该阶段。可以用 `/skills` 查看整个项目的安装清单。
 
@@ -500,7 +504,7 @@ Telegram 的执行状态与附件投递分别记录。收到「核验暂缓」�
 
 3. 在已绑定、没有预设成品目录的验收项目里发送 `/deliver report 写一份两三句话的天气观测方法报告`。成功完成后，Web 任务详情的「Google Drive 交付」或 Telegram 的 `/status RUN_ID` 显示 `uploaded` 和链接。打开并核对「AIOS 交付 / 项目名 / 运行ID.md」的内容。若交付的是 CSV、Word、PDF 等文件，核对原文件名及实际可打开的内容。
 4. 同一个 Google 账号已有可用授权时，部署者可在上述服务环境中运行 `.venv/bin/python -m tools.google_drive --project NEW_PROJECT connect --from-project EXISTING_PROJECT --date-timezone UTC`。程序验证原固定总目录可写，再绑定新项目自己的子目录。已有 Google 授权过期或撤销时，账号所有人才需重新授权。
-5. `--date-timezone` 可用于两种连接方式。开启后手动任务按受理时刻确定当地日期，定时任务按计划触发的当地日期归档；首次绑定时省略此参数则使用项目目录。成品的 `delivery_subfolder` 位于该日期或项目目录下。重试沿用本次任务的交付位置。
+5. `--date-timezone` 可用于两种连接方式。开启后手动任务按受理时刻确定当地日期，定时任务按计划触发的当地日期归档；首次绑定时省略此参数则使用项目目录。成品可用 `delivery_parent` 把栏目放在日期之前，或用 `delivery_subfolder` 把栏目放在日期之后。重试沿用本次任务的交付位置。
 6. 每个需要交付的项目分别连接。同名项目可在子命令前加 `--workspace /绝对路径/workspace` 明确绑定。停用时执行 `.venv/bin/python -m tools.google_drive --project PROJECT disconnect`，Drive 中已有的文件和目录会保留。连接步骤、远程转发和复验示例见[部署手册](Local_Acceptance_and_Deployment.md#google-drive)。
 
 | Drive 状态 | 解释和处理 |
