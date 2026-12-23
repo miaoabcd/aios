@@ -62,6 +62,7 @@ from core.team_policy import (
     TeamRequest,
     digest,
 )
+from tools.backup_alerts import pending_alerts
 from tools.local_tasks import Arguments, execute
 from tools.skill_sources import download, github_package
 from tools.telegram_ingress import TelegramRoutes, receive_update
@@ -1511,6 +1512,16 @@ class Gateway:
                 retry = retry or outcome in ("RETRY", "SENDING")
         _ = self.db.editorial_ballots.update_one(guard, {"$set": {field: now + 15}} if retry else {"$unset": {field: ""}})
 
+    def send_backup_alerts(self) -> None:
+        for path, text in pending_alerts():
+            statuses = [
+                self.deliver(f"backup/{path.stem}/{chat}", {"method": "sendMessage", "chat_id": int(chat), "text": text})
+                for chat, actor in self.access.telegram.items()
+                if actor.admin and not actor.service and chat.isdecimal() and int(chat) > 0
+            ]
+            if statuses and all(status not in ("RETRY", "SENDING") for status in statuses):
+                path.unlink(missing_ok=True)
+
     def send_login_alerts(self) -> None:
         """Use the existing delivery ledger even when a schedule has no Telegram owner."""
         for records, pending in ((self.db.team_requests, True), (self.db.workflow_runs, False)):
@@ -1637,6 +1648,7 @@ class Gateway:
         self.send_replies()
         self.send_studio_results()
         self.send_studio_progress(time.time())
+        self.send_backup_alerts()
         self.send_login_alerts()
         self.send_refresh_receipt()
         self.send_weekly_pitches()

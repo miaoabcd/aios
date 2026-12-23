@@ -1,5 +1,7 @@
 """Acceptance cases that cross backup, execution and external delivery state."""
 
+import base64
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +24,7 @@ from core.locks import ResourceBusy, locked
 from tests.control_runtime import ManagementFixture
 from tests.management_acceptance import RestoreTarget, uri
 from tools.backup_files import backup_plan, inventory
+from tools.backup_runtime import RuntimeFiles
 from tools.operations import (
     activate_restore,
     backup,
@@ -39,6 +42,109 @@ from workflows.scheduling import Scheduler
 
 
 class RecoveryEdgeTests(ManagementFixture):
+    def test_backup_discovers_runtime_without_dropping_sibling_data(self):
+        name = "runtime-test"
+        project = Path(str(self.control().create(name)["directory"]))
+        self.addCleanup(self.db.control_projects.delete_many, {"name": name})
+        key = "agentWorks/" + name
+        env = project / "settings/new-env"
+        site = env / "lib/python3.10/site-packages"
+        info = site / "demo-1.0.dist-info"
+        info.mkdir(parents=True)
+        (env / "bin").mkdir()
+        _ = (env / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = false\n")
+        (env / "bin/python").symlink_to("/usr/bin/python3")
+        (env / "bin/python3").symlink_to("python")
+        (env / "lib64").symlink_to("lib")
+        _ = (env / "bin/run-local").write_text("custom")
+        _ = (env / "weights.pb").write_bytes(b"model")
+        _ = (env / "LICENSE").write_text("keep me")
+        encoded = base64.urlsafe_b64encode(hashlib.sha256(b"installed").digest()).decode().rstrip("=")
+        _ = (info / "RECORD").write_text(f"demo-1.0.dist-info/RECORD,,\ndemo.py,sha256={encoded},9\n")
+        _ = (site / "demo.py").write_text("installed")
+        for rel in ("workspace/nested/.ruff_cache", "workspace/交付/.ruff_cache", "settings/ordinary"):
+            cache = project / rel
+            cache.mkdir(parents=True)
+            _ = (cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
+        pycache = project / "workspace/src/__pycache__"
+        pycache.mkdir(parents=True)
+        _ = (pycache / "cached.pyc").write_bytes(b"compiled")
+        _ = (project / "workspace/requirements.lock").write_text("demo==1.0")
+        dest = self.root / "snap"
+        preflight_backup(self.db, dest, {})
+        rogue = env / "bin/python3.9"
+        rogue.symlink_to("/etc/passwd")
+        with self.assertRaisesRegex(ValueError, "relative link"):
+            preflight_backup(self.db, dest, {})
+        rogue.unlink()
+        rogue = project / "workspace/alias"
+        rogue.symlink_to("../settings/new-env/lib/python3.10/site-packages/demo.py")
+        with self.assertRaisesRegex(ValueError, "points into an excluded"):
+            preflight_backup(self.db, dest, {})
+        rogue.unlink()
+        mark_stopped()
+        backup(uri(self), dest, {}, scheduled=True)
+        record = load_document((dest / "manifest.json").read_bytes())
+        verify_tree(dest / "data", record)
+        restored = dest / "data" / key
+        for entry in ("settings/new-env/pyvenv.cfg", "settings/new-env/LICENSE", "settings/new-env/weights.pb",
+                      "settings/new-env/bin/run-local", "workspace/requirements.lock",
+                      "workspace/交付/.ruff_cache/CACHEDIR.TAG", "settings/ordinary/CACHEDIR.TAG"):
+            self.assertTrue((restored / entry).is_file(), entry)
+        self.assertFalse((restored / site.relative_to(project)).exists())
+        self.assertFalse((restored / "settings/new-env/bin/python").is_symlink())
+        self.assertFalse((restored / "workspace/nested/.ruff_cache").exists())
+        self.assertFalse((restored / "workspace/src/__pycache__").exists())
+        self.assertIn("demo-1.0", str(record["python_distributions"]))
+        self.assertIn("bin/python3", str(record["excluded_interpreter_links"]))
+        _ = (site / "demo.py").write_text("hand edit")
+        detected = RuntimeFiles()
+        detected.discover(project, key, frozenset())
+        self.assertFalse(detected.distributions)
+        _ = (site / "demo.py").write_text("installed")
+        _ = (site / "private.txt").write_text("unmanaged")
+        other = self.root / "second-snap"
+        backup(uri(self), other, {})
+        self.assertEqual((other / "data" / key / site.relative_to(project) / "private.txt").read_text(), "unmanaged")
+        (restored / "workspace/nested/.ruff_cache").mkdir()
+        with self.assertRaises(ValueError):
+            verify_tree(dest / "data", record)
+
+    def test_backup_failures_reach_only_telegram_admin_and_retry(self):
+        from core.control import Access, Identity
+        from tools.services import run
+        from tools.telegram_bot import Bot, BotRateLimited, Gateway
+
+        ctl = self.control()
+        bot = Bot("fixture", "http://127.0.0.1")
+        access = Access(tokens={}, bot_id=517, telegram={"811": ctl.actor, "812": Identity(principal="ordinary")})
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, bot)
+        with patch.dict(os.environ, {"AIOS_BACKUP_FILES": str(self.root / "private-path")}), self.assertRaises(OSError):
+            run("backup")
+        with patch.object(bot, "call", side_effect=[BotRateLimited(0), {"message_id": 1}]) as call:
+            gateway.send_backup_alerts()
+            gateway.send_backup_alerts()
+            gateway.send_backup_alerts()
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args.args[1]["chat_id"], 811)
+            self.assertNotIn("private-path", str(call.call_args))
+            self.assertIn("aios-backup.service", str(call.call_args))
+
+    def test_health_preflight_reports_one_alert_per_incident(self):
+        from tools.services import check_backup_sources
+
+        root = private_state_dir()
+        plan = self.root / "files.json"
+        _ = plan.write_text("{}")
+        settings = {"AIOS_BACKUP_FILES": str(plan), "AIOS_BACKUP_ROOT": str(self.root / "backups")}
+        with patch.dict(os.environ, settings), patch("tools.services.preflight_backup",
+                side_effect=[ValueError("bad link"), ValueError("bad link"), None, ValueError("bad link")]) as check:
+            for _ in range(4):
+                check_backup_sources(self.db)
+            self.assertEqual(check.call_count, 4)
+        self.assertEqual(len(list(root.glob("backup-preflight-*.pending"))), 2)
+        self.assertFalse((root / "MAINTENANCE").exists())
+
     def test_exclusions_only_apply_to_declared_project_directories(self):
         plan = self.root / "backup-files.json"
         _ = plan.write_text('{"skills":"/skills"}')

@@ -33,6 +33,7 @@ from core.emergency import (
 from core.google_drive import LEGACY_DRIVE_401, REJECTED_ARCHIVE, UNFINISHED_DELIVERIES
 from core.locks import locked
 from tools.backup_files import NO_EXCLUSIONS, ModeObserver, backup_plan, inventory
+from tools.backup_runtime import RuntimeFiles
 from workflows.plans import ProjectBinding
 
 ARCHIVE = "database.mongoarchive.gz"
@@ -189,9 +190,9 @@ def verify_project_bindings(db: Database[Document], groups: dict[str, Path], *,
         )
 
 
-def backup_sources(
+def _backup_sources(
     db: Database[Document], dest: Path, files: dict[str, Path], *, exclude: frozenset[str] = NO_EXCLUSIONS
-) -> dict[str, Path]:
+) -> tuple[dict[str, Path], RuntimeFiles]:
     sources = dict(files)
     if not all(supported_group(name) for name in sources):
         raise ValueError("Invalid backup source group")
@@ -213,8 +214,12 @@ def backup_sources(
         if source in locations:
             raise ValueError(f"Backup groups {locations[source]} and {name} share the same source: {source}")
         locations[source] = name
-    verify_project_bindings(db, sources, exclude=exclude)
-    return sources
+    runtime = RuntimeFiles()
+    for name, source in sources.items():
+        if name.startswith("agentWorks/"):
+            runtime.discover(source, name, exclude)
+    verify_project_bindings(db, sources, exclude=exclude | runtime.directories)
+    return sources, runtime
 
 
 def preflight_backup(
@@ -223,8 +228,10 @@ def preflight_backup(
     if dest.exists() or not dest.is_absolute() or dest.resolve() != dest:
         raise ValueError("Choose a new absolute backup directory")
     _ = instance(db)
-    for name, source in backup_sources(db, dest, files, exclude=exclude).items():
-        _ = inventory(source, name, check_only=True, exclude=exclude)
+    sources, runtime = _backup_sources(db, dest, files, exclude=exclude)
+    for name, source in sources.items():
+        _ = inventory(source, name, check_only=True, exclude=exclude | runtime.directories,
+                      interpreters=runtime.interpreters)
 
 
 def backup(
@@ -248,7 +255,7 @@ def backup(
             stage.mkdir(mode=0o700)
             data = stage / "data"
             data.mkdir(mode=0o700)
-            sources = backup_sources(db, dest, files, exclude=exclude)
+            sources, runtime = _backup_sources(db, dest, files, exclude=exclude)
             skipped: set[str] = set()
             hashes: dict[str, str] = {}
             modes: dict[str, str] = {}
@@ -256,7 +263,8 @@ def backup(
                 target = data / name
                 target.parent.mkdir(mode=0o700, exist_ok=True)
                 hashes.update(inventory(source, name, destination=target, on_mode=modes.__setitem__,
-                                        exclude=exclude, skipped=skipped))
+                                        exclude=exclude | runtime.directories, skipped=skipped,
+                                        interpreters=runtime.interpreters))
             archive = data / ARCHIVE
             _database_tool(
                 uri,
@@ -268,6 +276,8 @@ def backup(
                 "format": 3,
                 "scheduled": scheduled,
                 "excluded_directories": sorted(skipped),
+                "excluded_interpreter_links": sorted(runtime.interpreters),
+                "python_distributions": runtime.distributions,
                 "database": db.name,
                 "instance": instance(db),
                 "sources": {name: str(path) for name, path in sources.items()},

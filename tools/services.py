@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import cast
 
 from pymongo import MongoClient
+from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
 from core.attachments import file_sha256
 from core.control import Access, finish_withdrawal, private_file
@@ -26,6 +28,7 @@ from core.emergency import private_state_dir, stopped
 from core.locks import ResourceBusy, locked
 from core.project_schedules import fire_due_batches
 from core.team_policy import Management
+from tools.backup_alerts import backup_attempt
 from tools.backup_files import NO_EXCLUSIONS, backup_plan
 from tools.dispatch import (
     authorized_config,
@@ -192,6 +195,21 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
             finishing.set()
 
 
+def check_backup_sources(db: Database[Document]) -> None:
+    """Check new environments on the existing health timer without entering maintenance."""
+    if "AIOS_BACKUP_FILES" not in os.environ:
+        return
+    try:
+        with backup_attempt("preflight"):
+            files, exclude = backup_plan(Path(os.environ["AIOS_BACKUP_FILES"]))
+            dest = Path(os.environ["AIOS_BACKUP_ROOT"]) / ".preflight-only"
+            preflight_backup(db, dest, files, exclude=exclude)
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError, PyMongoError) as exc:
+        print(json.dumps({"backup_preflight": "failed", "error": str(exc)}), file=sys.stderr)
+    else:
+        print(json.dumps({"backup_preflight": "ready"}))
+
+
 def run(name: str) -> None:
     if name == "api":
         import uvicorn
@@ -225,11 +243,12 @@ def run(name: str) -> None:
             cmd += ["--password-file", os.environ["AIOS_VNC_PASSWORD_FILE"]]
         _ = subprocess.run(cmd, check=True)
     elif name == "backup":
-        files, exclude = backup_plan(Path(os.environ["AIOS_BACKUP_FILES"]))
-        dest = Path(os.environ["AIOS_BACKUP_ROOT"]) / datetime.now(
-            timezone.utc
-        ).strftime("%Y%m%dT%H%M%SZ")
-        scheduled_backup(dest, files, exclude=exclude)
+        with backup_attempt("snapshot"):
+            files, exclude = backup_plan(Path(os.environ["AIOS_BACKUP_FILES"]))
+            dest = Path(os.environ["AIOS_BACKUP_ROOT"]) / datetime.now(
+                timezone.utc
+            ).strftime("%Y%m%dT%H%M%SZ")
+            scheduled_backup(dest, files, exclude=exclude)
     else:
         with MongoClient[Document](
             os.environ["AIOS_MONGO_URI"],
@@ -238,6 +257,7 @@ def run(name: str) -> None:
             serverSelectionTimeoutMS=5000,
         ) as mongo:
             if name == "health":
+                check_backup_sources(mongo.get_default_database())
                 _ = mongo.get_default_database().command("ping")
                 count = 0
                 if not stopped():

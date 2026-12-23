@@ -42,14 +42,23 @@ def inventory(
     path: Path, name: str, *, destination: Path | None = None, check_only: bool = False,
     on_mode: ModeObserver | None = None,
     exclude: frozenset[str] = NO_EXCLUSIONS, skipped: set[str] | None = None,
+    interpreters: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Copy and hash from the same read. Record relative links without following them."""
     result: dict[str, str] = {}
     boundary = path
     omitted = {path / k.removeprefix(name + "/") for k in exclude if k.startswith(name + "/")}
 
+    links = {path / k.removeprefix(name + "/"): target for k, target in (interpreters or {}).items()
+             if k.startswith(name + "/")}
+    omitted.update(links)
+
     def visit(source: Path, key: str, dst: Path | None) -> None:
         mode = source.lstat().st_mode
+        if source in links:
+            if not stat.S_ISLNK(mode) or os.readlink(source) != links[source]:
+                raise ValueError(f"Environment interpreter changed during backup: {source}")
+            return
         if source in omitted:
             if not stat.S_ISDIR(mode):
                 raise ValueError(f"Excluded path must be a real directory: {source}")
