@@ -14,11 +14,11 @@ from pydantic import Field
 
 from core.cancellation import monitor_cancellation
 from core.control import Control
-from core.controller_config import BrowserBinding
+from core.controller_config import BrowserBinding, Config
 from core.documents import Document
 from core.emergency import EmergencyStop, check_running, epoch
 from core.project_schedules import DailySchedule
-from core.resources import reserve_resources
+from core.resources import private_resource_dir, reserve_resources
 from core.team_policy import PolicyModel
 from core.tool_receipts import audited, observations
 from workers.mcp import StdioTool
@@ -98,6 +98,14 @@ def research_result(reply: WorkerReply, audit: Path, browser: str, start: dateti
     return [e.model_dump() for e in events[:target]]
 
 
+def research_config(cfg: Config, project: str) -> Config:
+    """Separate temporary browser grants, keeping the original site's permission scope."""
+    return cfg.model_copy(update={
+        "resource_root": private_resource_dir(cfg.resource_root, "pitch-research"),
+        "permission_roots": {**cfg.permission_roots, project: cfg.permission_root(project)},
+    })
+
+
 def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, skipped: Sequence[Document] = ()) -> Document:
     research = spec.pitch_research
     product = next((p for p in ctl.products(project).products if spec.product in p.names), None)
@@ -105,16 +113,21 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ski
         raise ValueError("Missing browser research contract")
     browser = product.browser
     task = spec.task
-    worker = task.assignments.get("operator")
+    worker = research.worker or task.assignments.get("operator")
+    requested = None if research.worker else task.models.get("operator")
     cfg = ctl.config(project)
     binding = cfg.project_tools.get(project, {}).get(browser)
     if (not worker or task.resources != (browser,) or not isinstance(binding, BrowserBinding)
             or binding.persistent or task.data_class != "public" or task.account_reads):
         raise ValueError("Pitch research needs an assigned operator and a disposable public browser")
+    if research.worker:
+        if worker in task.assignments.values() or binding.display is not None:
+            raise ValueError("Separate research needs an independent worker and headless browser")
+        cfg = research_config(cfg, project)
     request = "research-" + ballot
     team = ctl.team(project, request)
     registry = team.registry
-    model = registry.roster.model_for(worker) or task.models.get("operator")
+    model = registry.roster.model_for(worker) or requested
     effort = registry.roster.effort_for(worker)
     tool = cfg.tool_servers()[project][browser]
     started = epoch()
@@ -125,13 +138,18 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ski
             raise EmergencyStop("Research predates stop")
 
     with monitor_cancellation(running):
-        ctl.refresh_browser_workers(project, request, task.model_copy(update={"assignments": {"operator": worker}}))
+        if research.worker:
+            team.budget.model_policy().check_data("public")
+            registry.ensure_browser(worker, browser, tool, team.ctx.artifact_root, cfg.timeout,
+                                    resource_root=cfg.resource_root)
+        else:
+            ctl.refresh_browser_workers(project, request, task.model_copy(update={"assignments": {"operator": worker}}))
         if not registry.resource_verified(worker, browser, tool):
             raise ValueError("Unverified project browser")
         with (
             ctl.skill_library(project).require(research.skill, research.sha256) as skills,
             reserve_resources(cfg.resource_root, [browser], team.ctx.run_id),
-            registry.allocate(worker, "operator", "public", task.models.get("operator"),
+            registry.allocate(worker, "operator", "public", requested,
                               operation=request + "/" + uuid4().hex) as agent,
         ):
             root = team.ws.root
@@ -165,7 +183,7 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ski
                 ),
                 "response_schema": Findings.model_json_schema(),
             }
-            args = (*tool.args, "--research-only", "--resource-root", str(cfg.resource_root),
+            args = (*tool.args, "--research-only",
                     "--scheduler-run", team.ctx.run_id, "--output-dir", str(output))
             server = audited(StdioTool(tool.command, args, tool.env), audit)
             reply = run_turn(agent, json.dumps(prompt, ensure_ascii=False), work, job / "logs",

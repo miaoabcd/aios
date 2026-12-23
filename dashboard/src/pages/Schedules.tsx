@@ -4,7 +4,7 @@ import { usePoll } from "../lib/hooks";
 import { Button, Card, Empty, Loaded, useApp, useFeedback } from "../ui";
 
 type Task = { objective: string; data_class: string; deliverable_kind?: string; [key: string]: unknown };
-type Research = { skill: string; sha256: string; days: number; pool_size: number };
+type Research = { worker?: string; skill: string; sha256: string; days: number; pool_size: number };
 type Spec = { pitch_research?: Research | null; candidate_count?: number; candidate_language?: string | null; issue_label?: string | null; weekly_selection?: boolean; product?: string | null; local_time: string; timezone: string; weekdays?: number[] | null; topic?: string | null; task: Task };
 const days = [1, 2, 3, 4, 5, 6, 7];
 const dayLabel = (n: number) => "周" + "一二三四五六日"[n - 1];
@@ -233,7 +233,7 @@ export function Schedules() {
               <select value={researchKey} onChange={e => {
                 const skill = installed.find(s => s.name + "/" + s.sha256 === e.target.value);
                 setSpec({ ...spec, pitch_research: skill ? {
-                  skill: skill.name, sha256: skill.sha256, days: research?.days ?? 7, pool_size: research?.pool_size ?? 10
+                  skill: skill.name, sha256: skill.sha256, worker: research?.worker, days: research?.days ?? 7, pool_size: research?.pool_size ?? 10
                 } : null });
               }}>
                 <option value="">跳过调研，直接策划候选题</option>
@@ -244,7 +244,11 @@ export function Schedules() {
             </label>
             {skills.error && <p role="alert">{skills.error}</p>}
             {research && <>
-              <p>仅用于公开资料的编辑成品。撰稿人用项目临时浏览器查证，事件不足时重试。请选用适合调研的项目技能。</p>
+              <label className="field">独立调研 Worker（可选）
+                <input value={research.worker ?? ""} placeholder="留空由撰稿人调研" maxLength={128}
+                  onChange={e => setSpec({ ...spec, pitch_research: { ...research, worker: e.target.value.trim() || undefined } })} />
+              </label>
+              <p>填写写作团队以外的项目 Worker ID，须支持浏览器和公开资料。独立调研使用单独的临时浏览器，可以与写作同时进行。网站权限不变。</p>
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="field">回溯天数
                   <input type="number" min={1} max={31} required value={research.days}
@@ -332,7 +336,7 @@ export function Schedules() {
                   {frequency(row.spec?.weekdays)} {row.spec?.local_time} · {row.spec?.timezone} ·{" "}
                   {row.spec?.task?.data_class}
                 </p>
-                {row.spec?.pitch_research && <p>选题前由 {row.spec.pitch_research.skill} 辅助调研近 {row.spec.pitch_research.days} 天的事件，目标 {row.spec.pitch_research.pool_size} 件。</p>}
+                {row.spec?.pitch_research && <p>选题前由 {row.spec.pitch_research.worker ?? "撰稿人"} 使用 {row.spec.pitch_research.skill} 调研近 {row.spec.pitch_research.days} 天的事件，目标 {row.spec.pitch_research.pool_size} 件。</p>}
                 {row.spec?.weekly_selection && <p>每期 {row.spec.candidate_count ?? 3} 个候选，成员选定后执行。在 Telegram 用 /pitches 查看。</p>}
                 {row.spec?.topic && <p className="whitespace-pre-wrap break-words">主题：{row.spec.topic}</p>}
                 <p>

@@ -153,11 +153,13 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
 
     from workflows.drive_delivery import deliver_next
 
-    def consume(*, delivery: bool = False, planning: bool = False) -> None:
+    def consume(*, delivery: bool = False, planning: bool = False, research: bool = False) -> None:
         while not finishing.is_set():
             found = False
             if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
-                if planning:
+                if research:
+                    found = weekly_editorial_work(db, cfg, policy, access, research=True, dedicated=True)
+                elif planning:
                     found = plan_next(db, cfg, policy, access)
                     found = weekly_editorial_work(db, cfg, policy, access) or found
                 else:
@@ -178,10 +180,11 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
                         found = weekly_editorial_work(db, cfg, policy, access, research=True)
             _ = finishing.wait(0.2 if found else 1)
 
-    with ThreadPoolExecutor(max_workers=cfg.capacity + 2) as pool:
+    with ThreadPoolExecutor(max_workers=cfg.capacity + 3) as pool:
         jobs = [pool.submit(consume) for _ in range(cfg.capacity)]
         jobs.append(pool.submit(consume, delivery=True))
         jobs.append(pool.submit(consume, planning=True))
+        jobs.append(pool.submit(consume, research=True))
         try:
             for job in wait(jobs, return_when=FIRST_EXCEPTION).done:
                 job.result()

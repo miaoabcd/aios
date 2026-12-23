@@ -18,6 +18,7 @@ from core.control import Access, Control, membership_access
 from core.controller_config import Config
 from core.documents import Document, document, is_document, string_field
 from core.emergency import EmergencyStop, action_window, private_state_dir
+from core.identifiers import Name
 from core.locks import ResourceBusy, locked
 from core.project_budget import ProjectLimitReached
 from core.project_models import ProjectDataDenied, ProjectModels
@@ -50,6 +51,7 @@ def _is_false(value: object) -> bool:
 
 
 class PitchResearch(PinnedSkill):
+    worker: Name | None = Field(default=None, exclude_if=_is_none)
     days: int = Field(strict=True, ge=1, le=31)
     pool_size: int = Field(strict=True, ge=2, le=15)
 
@@ -148,6 +150,7 @@ def indexes(db: Database[Document]) -> None:
     _ = db.editorial_ballots.create_index("reference", sparse=True, unique=True)
     _ = db.editorial_ballots.create_index("run_id", sparse=True)
     _ = db.editorial_ballots.create_index("notify_at", sparse=True)
+    _ = db.editorial_ballots.create_index("refresh_notify_at", sparse=True)
     _ = db.editorial_ballots.create_index("selection_notify_at", sparse=True)
     _ = db.editorial_ballots.create_index([("series_key", 1), ("day", -1)], sparse=True)
     _ = db.workflow_runs.create_index([("series_episode.key", 1), ("series_episode.number", -1)], sparse=True)
@@ -391,6 +394,13 @@ def schedule(
                             if spec.task.mode not in (None, "editorial"):
                                 raise ScheduleConflict("此成品需要 editorial 独立审核工作流。")
                             spec = spec.model_copy(update={"task": product.workflow(spec.task)})
+                    if spec.pitch_research and (worker := spec.pitch_research.worker):
+                        agent = ctl.policy.agents.get(worker)
+                        roster = ProjectWorkers.load(ctl.db, project, ctl.context(project).project)
+                        if (worker in spec.task.assignments.values() or not agent or not agent.enabled
+                                or "operator" not in agent.roles or "public" not in agent.data_classes
+                                or not roster.includes(worker) or not roster.allows_model(worker, agent)):
+                            raise ScheduleConflict("请选择与写作团队不同、可处理公开资料的项目浏览器 Worker。")
                     if spec.topic is not None:
                         allowed = ProjectProducts.load(ctl.db, string_field(scope, "workspace")).topic_series
                         if allowed is not None and name not in allowed:

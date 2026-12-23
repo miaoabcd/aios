@@ -30,6 +30,7 @@ from core.editorial_choices import (
     format_board,
     format_pick_receipt,
     plans,
+    refresh_receipt,
     signature,
 )
 from core.emergency import (
@@ -1382,18 +1383,87 @@ class Gateway:
                 or not is_document(origin) or origin.get("id") != self.access.bot_id or not isinstance(callback.get("id"), str)):
             return
         reference, index = match.groups()
-        board = self.db.editorial_ballots.find_one({"reference": reference}, {"project": 1})
         try:
             ctl = self.control(user)
-            cmd, args = ("/pitches", "refresh " + reference) if index == "refresh" else ("/pick", reference + " " + index)
-            result = choose(ctl, string_field(board, "project"), cmd, args) if board else "本批选题已失效，请查看最新候选。"
+            if index == "refresh":
+                result = self.refresh_button(ctl, user, msg, reference, string_field(callback, "id"))
+            else:
+                board = self.db.editorial_ballots.find_one({"reference": reference}, {"project": 1})
+                result = choose(ctl, string_field(board, "project"), "/pick", reference + " " + index) if board else "本批选题已失效，请查看最新候选。"
         except (PermissionError, ValueError):
             result = "当前无法选择，请核对项目权限和本期状态。"
         try:
             _ = self.bot.call("answerCallbackQuery", {"callback_query_id": callback["id"], "text": result[:190], "show_alert": True})
         except ValueError:
-            # Button acknowledgements expire. The durable choice remains visible via /pitches.
+            # The private receipt is queued independently of the short-lived popup.
             return
+
+    def refresh_button(self, ctl: Control, chat: int, msg: Document, reference: str, callback: str) -> str:
+        """Keep one private reply per click, even when a new ballot is already ready."""
+        source = "refresh/" + digest([self.access.bot_id, chat, reference, callback])
+        if self.db.bot_commands.find_one({"_id": source}, {"_id": 1}):
+            return "已处理这次换题请求，请查看私聊回执。"
+        # If polling stopped after the ballot update, recover the accepted click on replay.
+        fields = {"project": 1, "workspace": 1, "series": 1, "refresh_callback": 1}
+        board = self.db.editorial_ballots.find_one({"reference": reference}, fields)
+        if not board:
+            board = self.db.editorial_ballots.find_one(
+                {"refresh_callback": source, "refresh_actor": ctl.actor.principal}, fields,
+            )
+        project = ""
+        record: Document = {}
+        if board:
+            project = string_field(board, "project")
+            workspace = ProjectWorkers.key(project, ctl.context(project).project)
+            if workspace != board["workspace"]:
+                raise PermissionError("Ballot workspace changed")
+            record["workspace_key"] = workspace
+            if board.get("refresh_callback") == source:
+                result = f"{project} · 换一批请求已受理。查看进度 /pitches {board['series']}"
+            else:
+                result = choose(ctl, project, "/pitches", "refresh " + reference, callback=source)
+        else:
+            result = "本批选题已失效，未换题。请发 /pitches 查看最新候选。"
+        number = msg.get("message_id")
+        record.update(
+            bot_id=self.access.bot_id, chat=chat, number=number if type(number) is int else 0,
+            principal=ctl.actor.principal, project=project, reply_project=project, command="/pitches",
+            status="PREPARED", send_after=time.time(),
+            reply={"method": "sendMessage", "chat_id": chat, "text": result},
+        )
+        _ = self.db.bot_commands.update_one({"_id": source}, {"$setOnInsert": record}, upsert=True)
+        return result
+
+    def send_refresh_receipt(self) -> None:
+        """The button popup is transient. Keep one private receipt for the requester."""
+        now = time.time()
+        due: Document = {"refresh_notify_at": {"$lte": now}, "expires": {"$gt": now},
+                         "state": {"$in": ["queued", "failed"]}}
+        board = self.db.editorial_ballots.find_one(due, sort=[("refresh_notify_at", 1)])
+        if not board:
+            return
+        project = string_field(board, "project")
+        reference = string_field(board, "refresh_reference")
+        guard = {**due, "_id": board["_id"], "refresh_reference": reference, "state": board["state"]}
+        retry = False
+        for chat, actor in self.access.telegram.items():
+            if actor.service or actor.principal != board["refresh_actor"]:
+                continue
+            with membership_access(actor.principal, project, shared=True):
+                try:
+                    workspace = ProjectWorkers.key(project, self.control(int(chat)).context(project).project)
+                except (PermissionError, ValueError):
+                    continue
+                current = self.db.editorial_ballots.find_one(guard)
+                if not current or current["workspace"] != workspace:
+                    break
+                text = (f"{project} · {current['day']}\n" + format_board(current)
+                        if current["state"] == "failed" else refresh_receipt(current))
+                outcome = self.deliver(f"refresh/{reference}/{current['state']}/{chat}",
+                                       {"method": "sendMessage", "chat_id": int(chat), "text": text})
+                retry = retry or outcome in ("RETRY", "SENDING")
+        _ = self.db.editorial_ballots.update_one(guard, {"$set": {"refresh_notify_at": now + 15}}
+                                                if retry else {"$unset": {"refresh_notify_at": ""}})
 
     def send_weekly_pitches(self, *, selection_receipt: bool = False) -> None:
         now = time.time()
@@ -1568,6 +1638,7 @@ class Gateway:
         self.send_studio_results()
         self.send_studio_progress(time.time())
         self.send_login_alerts()
+        self.send_refresh_receipt()
         self.send_weekly_pitches()
         self.send_weekly_pitches(selection_receipt=True)
         for row in self.db.bot_jobs.find(

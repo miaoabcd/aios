@@ -1,6 +1,7 @@
 """Project schedules across time changes, admission, access withdrawal and both user interfaces."""
 
 import hashlib
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import cast
@@ -26,7 +27,13 @@ from core.editorial_choices import (
 )
 from core.emergency import epoch, mark_stopped
 from core.locks import ResourceBusy
-from core.pitch_research import Findings, Lead, research_result, verified_events
+from core.pitch_research import (
+    Findings,
+    Lead,
+    research_config,
+    research_result,
+    verified_events,
+)
 from core.project_budget import ProjectLimits
 from core.project_management import Change, Changes, edit_project
 from core.project_models import ProjectModels
@@ -50,7 +57,7 @@ from core.project_schedules import (
 from core.project_skills import Package
 from core.project_workers import ProjectWorkers
 from core.resources import reserve_resources, use_resource
-from core.team_policy import TeamRequest
+from core.team_policy import TeamRequest, digest
 from core.tool_receipts import record
 from tests.control_runtime import ManagementFixture
 from tests.dashboard_runtime import serve
@@ -112,6 +119,52 @@ class ScheduleTests(ManagementFixture):
         with self.assertRaisesRegex(ValueError, "did not complete"):
             _ = research_result(WorkerReply(output, "incomplete", data), audit, "browser:p", start, end, 1, 5)
 
+    def test_default_research_keeps_normal_execution_pool(self):
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        product = ProjectProduct(names=("article",), instructions="Write an article", files=("article.md",),
+                                 browser="browser:p", editorial=EditorialTeam(writer="worker", fact_checker="checker"))
+        _ = self.db.project_briefs.insert_one({"_id": key, "products": [product.model_dump(mode="json")]})
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        spec = DailySchedule(weekdays=(3,), local_time="12:00", timezone="UTC", weekly_selection=True, product="article",
+                             topic="Industry", task=TeamRequest(objective="Investigate", deliverable_kind="files"),
+                             pitch_research=PitchResearch(days=7, pool_size=10, skill="events", sha256="a" * 64))
+        _ = schedule(owner, "p", "default", spec)
+        _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
+        args = (self.db, owner.cfg, owner.policy, Access(tokens={"x" * 64: owner.actor}))
+        self.assertTrue(fire_due(*args))
+        self.assertTrue(work_next(*args))
+        self.assertIn("常规执行名额", choose(owner, "p", "/pitches", "default"))
+        with patch("core.editorial_choices.collect", return_value={"events": []}) as collect:
+            self.assertFalse(work_next(*args, research=True, dedicated=True))
+            self.assertTrue(work_next(*args, research=True))
+            collect.assert_called_once()
+
+    def test_dedicated_browser_separates_grants_but_keeps_permissions(self):
+        cfg = self.control().cfg
+        key = "browser:p"
+        binding = BrowserBinding(root=self.root / "browser", chrome=chrome_executable(), origin="https://example.org")
+        cfg = cfg.model_copy(update={"project_tools": {"p": {key: binding}}})
+        scoped = research_config(cfg, "p")
+        main = "local-" + "a" * 64
+        extra = "local-" + "b" * 64
+        self.assertEqual(scoped.permission_root("p"), cfg.permission_root("p"))
+        args = scoped.tool_servers()["p"][key].args
+        self.assertEqual(args[args.index("--resource-root") + 1], str(scoped.resource_root))
+        self.assertEqual(args[args.index("--permission-root") + 1], str(cfg.permission_root("p")))
+        with (reserve_resources(cfg.resource_root, [key], main),
+              reserve_resources(scoped.resource_root, [key], extra),
+              use_resource(cfg.resource_root, key, main) as first,
+              use_resource(scoped.resource_root, key, extra) as second):
+            first()
+            second()
+            with self.assertRaises(ResourceBusy), reserve_resources(scoped.resource_root, [key], main):
+                self.fail("Duplicate research grant")
+            with self.assertRaises(FileNotFoundError), use_resource(scoped.resource_root, key, main):
+                self.fail("Wrong browser grant")
+
     def test_research_precedes_ballot_and_only_selected_evidence_reaches_author(self):
         owner = self.control()
         key = ProjectWorkers.key("p", owner.context("p").project)
@@ -129,7 +182,13 @@ class ScheduleTests(ManagementFixture):
                        {"pitch_research": {"days": 7, "pool_size": 2, "skill": "events", "sha256": "a" * 64}}):
             with self.assertRaises(ValueError):
                 _ = DailySchedule.model_validate({**spec.model_dump(), **change})
-        _ = schedule(owner, "p", "news", spec)
+        assert spec.pitch_research is not None
+        for name in ("writer", "unknown"):
+            with self.assertRaises(ValueError):
+                _ = schedule(owner, "p", "news", spec.model_copy(update={
+                    "pitch_research": spec.pitch_research.model_copy(update={"worker": name})}))
+        _ = schedule(owner, "p", "news", spec.model_copy(update={
+            "pitch_research": spec.pitch_research.model_copy(update={"worker": "worker"})}))
         _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
         args = (self.db, owner.cfg, owner.policy, access)
         self.assertTrue(fire_due(*args))
@@ -147,7 +206,11 @@ class ScheduleTests(ManagementFixture):
               patch("core.model_manager.ModelManager.decide", side_effect=[ideas(1, 2, 5), ideas(4, 3, 1)]) as planner):
             self.assertTrue(work_next(*args))
             self.assertFalse(work_next(*args))
-            self.assertTrue(work_next(*args, research=True))
+            self.assertFalse(work_next(*args, research=True))
+            with patch("core.editorial_choices.collect", side_effect=ResourceBusy):
+                self.assertFalse(work_next(*args, research=True, dedicated=True))
+            _ = self.db.editorial_ballots.update_one({"workspace": key}, {"$set": {"next": 0}})
+            self.assertTrue(work_next(*args, research=True, dedicated=True))
             self.assertFalse(work_next(*args, research=True))
             planner.assert_not_called()
             self.assertTrue(work_next(*args))
@@ -168,8 +231,11 @@ class ScheduleTests(ManagementFixture):
             SourcedPitch(series="news", title=f"Fresh {i}", subject="Current", angle="Cost", event_id=i) for i in (1, 2, 3)])
         with (patch("core.editorial_choices.collect", return_value={"events": [e.model_dump() for e in fresh]}) as again,
               patch("core.model_manager.ModelManager.decide", return_value=replacement)):
-            self.assertTrue(work_next(*args))
-            self.assertTrue(work_next(*args, research=True))
+            self.assertFalse(work_next(*args))
+            self.assertFalse(work_next(*args, research=True))
+            self.assertIn("独立调研", choose(owner, "p", "/pitches", "news"))
+            self.assertTrue(work_next(*args, research=True, dedicated=True))
+            self.assertFalse(work_next(*args, research=True, dedicated=True))
             self.assertIn("News 4", str(again.call_args))
             self.assertTrue(work_next(*args))
         board = self.db.editorial_ballots.find_one({"workspace": key}) or {}
@@ -616,7 +682,7 @@ class ScheduleTests(ManagementFixture):
         self.assertIn("/pitches refresh " + ref, choose(member, "p", "/pitches", "science"))
         gateway = Gateway(*args, Bot("fixture", "http://127.0.0.1"))
         callback: Document = {"id": "refresh", "from": {"id": 91, "is_bot": False},
-            "message": {"chat": {"type": "private", "id": 91}, "from": {"id": 82214}}, "data": f"pick/{ref}/refresh"}
+            "message": {"message_id": 5, "chat": {"type": "private", "id": 91}, "from": {"id": 82214}}, "data": f"pick/{ref}/refresh"}
         with patch.object(gateway.bot, "call", return_value={"message_id": 5}) as send:
             gateway.send_weekly_pitches()
             self.assertEqual(send.call_count, 2)
@@ -626,8 +692,16 @@ class ScheduleTests(ManagementFixture):
             gateway.message({"callback_query": callback})
             self.assertIn("换一批", str(send.call_args))
             gateway.message({"callback_query": callback})
+            send.reset_mock()
+            send.side_effect = BotRateLimited(1)
+            gateway.send_replies()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], "sendMessage")
+            pending = self.db.bot_commands.find_one({"bot_id": 82214, "chat": 91, "send_after": {"$exists": True}}) or {}
+            source = string_field(pending, "_id")
         self.assertEqual(board()["state"], "queued")
         self.assertEqual(board()["expires"], original["expires"])
+        self.assertEqual(board()["refresh_callback"], source)
         for field in ("choices", "reference", "choice", "notify_at", "selection_notify_at", "run_id"):
             self.assertNotIn(field, board())
         self.assertIn("失效", choose(owner, "p", "/pick", ref + " 2"))
@@ -639,6 +713,28 @@ class ScheduleTests(ManagementFixture):
             self.assertTrue(work_next(*args))
         new = string_field(board(), "reference")
         self.assertNotEqual(new, ref)
+        # A fast planner must not discard the private acknowledgement, even after a 429.
+        _ = self.db.bot_commands.update_one({"_id": source}, {"$set": {"send_after": 0}})
+        _ = self.db.bot_deliveries.update_one({"_id": gateway.delivery_id(source)}, {"$set": {"retry_at": 0}})
+        with patch.object(gateway.bot, "call", return_value={"message_id": 7}) as send:
+            gateway.send_replies()
+            gateway.send_replies()
+            gateway.send_refresh_receipt()
+            send.assert_called_once()
+            self.assertIn("换一批请求已受理", str(send.call_args))
+            self.assertIn("/pitches science", str(send.call_args))
+            self.assertEqual(cast(Document, send.call_args.args[1])["chat_id"], 91)
+            stale = {**callback, "id": "old-button"}
+            send.side_effect = ValueError("popup expired")
+            gateway.message({"callback_query": stale})
+            send.reset_mock()
+            send.side_effect = None
+            gateway.send_replies()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], "sendMessage")
+            self.assertIn("失效", str(send.call_args))
+            self.assertIn("未换题", str(send.call_args))
+            self.assertEqual(board()["reference"], new)
         self.assertIn("失效", choose(member, "p", "/pitches", "refresh " + ref))
         self.assertEqual(board()["refresh_count"], 1)
         with patch.object(gateway.bot, "call", return_value={"message_id": 6}) as send:
@@ -658,6 +754,51 @@ class ScheduleTests(ManagementFixture):
             self.assertEqual(result["state"], "queued")
             self.assertNotIn("choice", result)
             self.assertNotIn("selection_notify_at", result)
+
+    def test_refresh_button_reports_closed_ballot_and_rechecks_access(self):
+        member, _, _ = self.member()
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        access = Access(tokens={}, telegram={"91": member.actor}, bot_id=82215)
+        gateway = Gateway(self.db, owner.cfg, owner.policy, access, Bot("fixture", "http://127.0.0.1"))
+        ref = "2026-12-23-" + "b" * 20
+        row: Document = {"_id": "closed-week", "project": "p", "workspace": key, "series": "science",
+                         "schedule_instance": "week", "state": "submitted", "reference": ref, "expires": 4102444800}
+        _ = self.db.editorial_ballots.insert_one(row)
+        self.addCleanup(self.db.editorial_ballots.delete_one, {"_id": "closed-week"})
+        callback: Document = {"id": "closed", "from": {"id": 91, "is_bot": False},
+            "message": {"message_id": 9, "chat": {"type": "private", "id": 91}, "from": {"id": 82215}}, "data": f"pick/{ref}/refresh"}
+        with patch.object(gateway.bot, "call", return_value={"message_id": 10}) as send:
+            gateway.message({"callback_query": callback})
+            gateway.message({"callback_query": callback})
+            send.reset_mock()
+            gateway.send_replies()
+            send.assert_called_once()
+            self.assertIn("已选定，未换题", str(send.call_args))
+            gateway.message({"callback_query": {**callback, "id": "revoked"}})
+            send.reset_mock()
+            limited = Access(tokens={}, telegram={"91": Identity(principal=member.actor.principal)}, bot_id=82215)
+            Gateway(self.db, owner.cfg, owner.policy, limited, gateway.bot).send_replies()
+            send.assert_not_called()
+        self.assertEqual(self.db.editorial_ballots.find_one({"_id": "closed-week"}), row)
+
+    def test_refresh_replay_recovers_before_private_receipt_was_saved(self):
+        owner = self.control()
+        access = Access(tokens={}, telegram={"90": owner.actor}, bot_id=82216)
+        gateway = Gateway(self.db, owner.cfg, owner.policy, access, Bot("fixture", "http://127.0.0.1"))
+        ref = "2026-12-23-" + "c" * 20
+        source = "refresh/" + digest([82216, 90, ref, "recover"])
+        row: Document = {"_id": "new-week", "project": "p", "workspace": ProjectWorkers.key("p", owner.context("p").project),
+                         "series": "science", "state": "ready", "expires": time.time() + 3600, "refresh_count": 1,
+                         "refresh_actor": owner.actor.principal, "refresh_callback": source}
+        _ = self.db.editorial_ballots.insert_one(row)
+        self.addCleanup(self.db.editorial_ballots.delete_one, {"_id": "new-week"})
+        with patch.object(gateway.bot, "call", return_value={"message_id": 11}) as send:
+            _ = gateway.refresh_button(owner, 90, {"message_id": 10}, ref, "recover")
+            gateway.send_replies()
+            send.assert_called_once()
+            self.assertIn("换一批请求已受理", str(send.call_args))
+        self.assertEqual(self.db.editorial_ballots.find_one({"_id": "new-week"}), row)
 
     def test_refresh_after_topic_change_does_not_forward_obsolete_evidence(self):
         owner = self.control()

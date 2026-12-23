@@ -124,8 +124,18 @@ def format_board(board: Document, *, notification: bool = False) -> str:
         return label + f"本周选题暂未生成。可发 {retry} 重新生成。"
     if state == "withdrawn":
         return label + "本期已关闭，请等待下一期选题。"
+    if board.get("attempts") and float(str(board.get("next", 0))) > time.time():
+        return label + "上次调研或策划未完成，已排队自动重试。"
     if board.get("research_pending"):
-        return label + "正在核查近期事件和关注度来源。"
+        if board.get("researching"):
+            return label + "正在核查近期事件和关注度来源。"
+        if board.get("dedicated_research"):
+            return label + "调研已排队，等待独立调研 Worker 和临时浏览器。"
+        return label + "调研已排队，等待常规执行名额和项目浏览器。"
+    if board.get("research"):
+        return label + "已完成调研，等待主控生成候选。"
+    if board.get("refresh_reference"):
+        return label + "已排队，等待主控重新策划候选。"
     return label + "本周的候选题正在准备中。"
 
 
@@ -136,8 +146,10 @@ def _skipped(board: Document, snapshot: str) -> list[Document]:
     return TypeAdapter(list[Document]).validate_python(board.get("skipped", []))
 
 
-def _refresh(ctl: Control, board: Document, guard: Document) -> str:
+def _refresh(ctl: Control, board: Document, guard: Document, *, callback: str | None) -> str:
     if board["state"] != "ready" or "series" not in board:
+        if board["state"] in ("selected", "submitted", "selection_failed"):
+            return f"{board['project']} · 本期已选定，未换题。请发 /pitches 查看进度。"
         return format_board(board)
     snapshot = string_field(board, "snapshot")
     skipped = _skipped(board, snapshot)
@@ -149,17 +161,28 @@ def _refresh(ctl: Control, board: Document, guard: Document) -> str:
         for item, lead in zip(batch, leads, strict=True):
             item.update(event=lead.event, source=lead.source)
     # Compete with /pick on the same ready reference. Invalidate all copies in one write.
+    fields: Document = {"state": "queued", "attempts": 0, "next": 0, "skipped": (skipped + batch)[-24:],
+                        "skipped_snapshot": snapshot, "refresh_reference": board["reference"],
+                        "refresh_actor": ctl.actor.principal, "refresh_callback": callback}
+    if research:
+        fields["research_pending"] = True
     saved = ctl.db.editorial_ballots.update_one(guard, {
-        "$set": {"state": "queued", "attempts": 0, "next": 0, "skipped": (skipped + batch)[-24:], "skipped_snapshot": snapshot},
+        "$set": fields,
         "$inc": {"refresh_count": 1},
-        "$unset": {k: "" for k in ("choices", "reference", "notify_at", "research", "research_pending", "choice_evidence")},
+        "$unset": {k: "" for k in ("choices", "reference", "notify_at", "research", "choice_evidence", "refresh_notify_at")},
     })
     if not saved.modified_count:
-        return "本批选题已更新，请发 /pitches 查看结果。"
-    return f"系列 {board['series']} 已安排换一批。新候选会发给项目成员，选定后才开写。"
+        return "本批选题已更新，未换题。请发 /pitches 查看结果。"
+    return refresh_receipt({**board, **fields, "research": None})
 
 
-def choose(ctl: Control, project: str, command: str, args: str) -> str:
+def refresh_receipt(board: Document) -> str:
+    return (f"{board['project']} · {board['day']}\n"
+            f"换一批请求已受理，旧选项已失效。新候选会发给项目成员。\n{format_board(board)}"
+            f"\n查看进度 /pitches {board['series']}")
+
+
+def choose(ctl: Control, project: str, command: str, args: str, *, callback: str | None = None) -> str:
     with membership_access(ctl.actor.principal, project, shared=True), action_window():
         key = ProjectWorkers.key(project, ctl.context(project).project)
         scope: Document = {"workspace": key, "project": project, "expires": {"$gt": time.time()}}
@@ -209,13 +232,13 @@ def choose(ctl: Control, project: str, command: str, args: str) -> str:
                         {"$set": {"state": "queued", "next": 0, "attempts": 0}, "$unset": {"notify_at": ""}})
             return "系列设置已变更，本周选题将重新生成。"
         if refresh:
-            return _refresh(ctl, board, guard)
+            return _refresh(ctl, board, guard, callback=callback)
         if command == "/pitches":
             if retry and board["state"] in ("failed", "selection_failed"):
                 step = "selected" if board["state"] == "selection_failed" else "queued"
                 reset: Document = {"$set": {"state": step, "next": 0, "attempts": 0}}
                 if step == "queued":
-                    reset["$unset"] = {"research": "", "choice_evidence": ""}
+                    reset["$unset"] = {"research": "", "choice_evidence": "", "refresh_notify_at": ""}
                 _ = ctl.db.editorial_ballots.update_one(guard, reset)
                 return "已重新安排本次选择的任务。" if step == "selected" else "已重新安排本周选题。"
             return format_board(board)
@@ -363,22 +386,25 @@ def prepare(ctl: Control, board: Document, rows: dict[str, Document], *, researc
         spec = DailySchedule.model_validate(rows[string_field(board, "series")]["spec"])
         if spec.pitch_research:
             snapshot = signature(rows)
-            if research:
+            dedicated = bool(spec.pitch_research.worker)
+            if research and bool(board.get("dedicated_research")) == dedicated:
                 pool = collect(ctl, string_field(board, "project"), string_field(board, "_id"), spec,
                                skipped=_skipped(board, snapshot))
                 return {"research": {**pool, "snapshot": snapshot}, "research_pending": False, "next": 0, "attempts": 0}
             cache = board.get("research")
             if not is_document(cache) or cache.get("snapshot") != snapshot:
-                return {"research_pending": True, "next": 0}
+                return {"research_pending": True, "dedicated_research": dedicated, "next": 0}
     if research:
         return {"research_pending": False, "next": 0}
     return propose(ctl, board, rows)
 
 
-def work_next(db: Database[Document], cfg: Config, policy: Management, access: Access, *, research: bool = False) -> bool:
+def work_next(db: Database[Document], cfg: Config, policy: Management, access: Access, *, research: bool = False, dedicated: bool = False) -> bool:
     now = time.time()
     due: Document = {"next": {"$lte": now}, "research_pending": True if research else {"$ne": True},
                      "$or": [{"state": "queued", "expires": {"$gt": now}}, {"state": "selected"}]}
+    if research:
+        due["dedicated_research"] = True if dedicated else {"$ne": True}
     board = db.editorial_ballots.find_one(due, sort=[("next", 1), ("day", 1)])
     if not board:
         return False
@@ -426,10 +452,23 @@ def work_next(db: Database[Document], cfg: Config, policy: Management, access: A
                         changes = produce(owners[string_field(plan, "principal_id")], board, plan)
             else:
                 # Do not hold the global stop lock across a model call.
-                changes = prepare(owners[string_field(next(iter(rows.values())), "principal_id")], board, rows, research=research)
+                if research:
+                    _ = db.editorial_ballots.update_one(guard, {"$set": {"researching": True}})
+                try:
+                    changes = prepare(owners[string_field(next(iter(rows.values())), "principal_id")], board, rows, research=research)
+                except ResourceBusy:
+                    if research:
+                        _ = db.editorial_ballots.update_one(guard, {"$set": {"next": time.time() + 5}})
+                    return False
+                finally:
+                    if research:
+                        _ = db.editorial_ballots.update_one(guard, {"$unset": {"researching": ""}})
             with action_window():
                 if started == epoch() and (state != "queued" or (signature(plans(db, board)) == signature(rows) and time.time() < float(str(board["expires"])))):
-                    _ = db.editorial_ballots.update_one(guard, {"$set": changes})
+                    result: Document = {"$set": changes}
+                    if changes.get("state") == "ready":
+                        result["$unset"] = {"refresh_notify_at": ""}
+                    _ = db.editorial_ballots.update_one(guard, result)
     except (ResourceBusy, EmergencyStop):
         return False
     except (ValueError, PermissionError, ProjectLimitReached, WaitingMaster, OSError, subprocess.SubprocessError, zipfile.BadZipFile):
@@ -437,5 +476,7 @@ def work_next(db: Database[Document], cfg: Config, policy: Management, access: A
         fields: Document = {"attempts": attempts, "next": time.time() + min(3600, 60 * attempts)}
         if attempts >= 3:
             fields["state"] = "failed" if board["state"] == "queued" else "selection_failed"
+            if fields["state"] == "failed" and board.get("refresh_actor"):
+                fields["refresh_notify_at"] = 0
         _ = db.editorial_ballots.update_one({"_id": ident, "state": board["state"]}, {"$set": fields})
     return True
