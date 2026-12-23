@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
+from markdown_it import MarkdownIt
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 from pydantic import Field, model_validator
 
@@ -158,6 +159,31 @@ def article_filenames(texts: dict[str, str]) -> dict[str, str]:
     for number in range(1, 4):
         names[f"{stem}-chart-{number}.png"] = f"{safe} - 图表 {number}.png"
     return names
+
+
+def article_extras(texts: dict[str, str]) -> dict[str, bytes]:
+    """Extract inert reader files only from explicitly marked blocks in the reviewed note."""
+    notes = [text for name, text in texts.items() if source_note(name)]
+    if len(notes) != 1:
+        raise ValueError("Expected exactly one source note")
+    note = notes[0]
+    lines = note.split("\n")
+    files: dict[str, bytes] = {}
+    for block in MarkdownIt("commonmark").parse(note):
+        if block.type != "fence" or not block.info.strip().startswith("attachment"):
+            continue
+        match = re.fullmatch(r"attachment ([a-z0-9][a-z0-9_-]{0,59}\.txt)", block.info.strip())
+        if not match or block.level or not block.map or not re.fullmatch(
+            re.escape(block.markup[0]) + "{" + str(len(block.markup)) + ",}", lines[block.map[1] - 1].strip()
+        ):
+            raise ValueError("Use a closed top-level fence labelled attachment example.txt")
+        name = match.group(1)
+        if name in files or len(files) >= 10 or not block.content.strip() or "\x00" in note:
+            raise ValueError("Provide 1–10 distinct non-empty text attachments")
+        files[name] = block.content.encode()
+    if not files:
+        raise ValueError("Include at least one attachment example.txt fence in the source note")
+    return files
 
 
 def verify_series(series: list[Series], texts: dict[str, str]) -> None:

@@ -170,6 +170,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         gap_at_start: bool = False,
         separate_folder: bool = False,
         by_title: bool = False,
+        bundle: bool = False,
         illustrated: bool = False,
         publish_html: bool = False,
         linked: bool = False,
@@ -206,6 +207,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             source_index_name="References.md" if per_post else None,
             separate_longform_folder=separate_folder,
             article_title_filenames=by_title,
+            article_bundle=bundle,
             illustrated_pdf=illustrated,
             publish_html=publish_html,
             required_polish=required,
@@ -272,7 +274,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             req = team.intent(original, article_review_limits=limits)
         if separate_folder:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.editorial.separate_longform_folder": ""}})
-        if by_title:
+        if by_title and not bundle:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$unset": {"products.0.delivery_parent": "", "products.0.editorial.article_title_filenames": ""}})
         if scoped_skills:
             _ = self.db.project_briefs.update_one({"_id": key}, {"$set": {"products.0.editorial.stage_skills": {"architect": ["unassigned"]}}})
@@ -440,7 +442,8 @@ class EditorialRuntimeTests(CollaborationFixture):
                             "source": "utf8",
                             "content": article_heading + "\n" + stage,
                         },
-                        {"name": "sources.md", "source": "utf8", "content": URL},
+                        {"name": "sources.md", "source": "utf8", "content": URL + (
+                            "\n~~~attachment steps.txt\nCheck the totals\n~~~" if bundle and stage == "draft-2" else "")},
                     ],
                 }
             elif stage.startswith("fact-check-"):
@@ -456,7 +459,7 @@ class EditorialRuntimeTests(CollaborationFixture):
                     article_heading + "\ndraft-" + stage[-1] + (" edited" if polish else ""),
                 )
                 answer["verdict"] = (
-                    "pass" if passes and (stage == f"fact-check-{pass_at}" or serial) else "revise"
+                    "pass" if passes and (stage == f"fact-check-{pass_at}" or serial or bundle) else "revise"
                 )
                 if answer["verdict"] == "revise":
                     answer["text"] = (
@@ -875,6 +878,25 @@ class EditorialRuntimeTests(CollaborationFixture):
         self.assertIn('download="Two surveys - 封面.png"', page)
         self.assertEqual((dest / "Two surveys.md").read_text(), "# Two surveys\ndraft-2")
         self.assertIn("article.md", final_documents(team.ws.root, team.result(), "files"))
+
+    def test_article_bundle_repairs_missing_download_then_archives_approved_version(self):
+        team = self.run_edition(long=True, scheduled=True, by_title=True, bundle=True, publish_html=True)
+        with (
+            patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
+                '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
+            patch.object(OAuthGrant, "access", return_value="test"),
+            patch.object(DriveProject, "product_folder", side_effect=["parent", "title"]) as parent,
+            patch.object(DriveProject, "day_folder", return_value="day") as day,
+            patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e"]),
+            patch.object(Drive, "upload") as upload,
+        ):
+            self.assertTrue(deliver_next(self.db, self.cfg, "p"))
+            self.assertEqual([c.args[1:] for c in parent.call_args_list], [("edition", "Features"), ("day", "Two surveys")])
+            self.assertEqual(day.call_args.args[1:], ("parent", "2026-12-10"))
+        dest = team.ctx.project / "交付/Features/2026-12-10/Two surveys"
+        self.assertEqual((dest / "steps.txt").read_text(), "Check the totals\n")
+        self.assertEqual((dest / "Two surveys.md").read_text(), "# Two surveys\ndraft-2")
+        self.assertCountEqual([c.args[1:3] for c in upload.call_args_list], [("title", n.name) for n in dest.iterdir()])
 
     def test_title_filenames_are_bounded_basenames(self):
         names = article_filenames({"story.md": "# ../What: now? " + "界"*150, "sources.md": "# Private"})

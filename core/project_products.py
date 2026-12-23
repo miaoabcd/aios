@@ -43,6 +43,7 @@ class EditorialTeam(PolicyModel):
     designer: Name | None = None
     illustrated_pdf: bool = Field(default=False, strict=True, exclude_if=not_)
     publish_html: bool = Field(default=False, strict=True, exclude_if=not_)
+    article_bundle: bool = Field(default=False, strict=True, exclude_if=not_)
     article_title_filenames: bool = Field(default=False, strict=True, exclude_if=not_)
     review_rounds: ArticleReviewRounds | None = Field(default=None, exclude_if=_absent)
     required_polish: RequiredPolish | None = Field(default=None, exclude_if=_absent)
@@ -94,6 +95,11 @@ class ProjectProduct(PolicyModel):
 
     @model_validator(mode="after")
     def editorial_browser(self):
+        if self.editorial and self.editorial.article_bundle and (
+            not self.editorial.article_title_filenames or self.delivery_subfolder or self.editorial.separate_longform_folder
+            or len(self.files) != 2 or sum(map(source_note, self.files)) != 1
+        ):
+            raise ValueError("An article bundle requires title exports, an article, a source note and no fixed subfolder")
         if self.delivery_parent and (self.delivery_subfolder or (self.editorial and self.editorial.separate_longform_folder)):
             raise ValueError("Choose one product folder, before or after the date")
         folder = self.delivery_parent or self.delivery_subfolder

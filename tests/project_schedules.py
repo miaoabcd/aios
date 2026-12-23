@@ -1,6 +1,7 @@
 """Project schedules across time changes, admission, access withdrawal and both user interfaces."""
 
 import hashlib
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -17,10 +18,13 @@ from core.control import Access, Control, Identity, membership_access
 from core.controller_config import BrowserBinding, BrowserProbe
 from core.documents import Document, document, load_document, string_field
 from core.editorial_choices import (
+    MixedPitch,
+    MixedPitches,
     Pitch,
     SourcedPitch,
     SourcedPitches,
     WeeklyPitches,
+    bindings,
     choose,
     series_key,
     work_next,
@@ -30,6 +34,7 @@ from core.locks import ResourceBusy
 from core.pitch_research import (
     Findings,
     Lead,
+    pinned_materials,
     research_config,
     research_result,
     verified_events,
@@ -164,6 +169,34 @@ class ScheduleTests(ManagementFixture):
                 self.fail("Duplicate research grant")
             with self.assertRaises(FileNotFoundError), use_resource(scoped.resource_root, key, main):
                 self.fail("Wrong browser grant")
+
+    def test_mixed_pitch_evidence_is_bounded_pinned_and_distinct(self):
+        card = {"key": "card", "title": "Field report", "method": "Compare samples",
+                "problem": "Measurement", "evidence": "Logged data", "limit": "Local only"}
+        path = "references/ballot.json"
+        self.assertEqual(pinned_materials({"files": ["SKILL.md"]}), [])
+        for refs in ({}, {path: json.dumps([card, card])}, {path: "[{}]"}):
+            with self.assertRaises(ValueError):
+                _ = pinned_materials({"files": [path], "references": refs})
+        cards = pinned_materials({"files": [path], "references": {path: json.dumps([card])}})
+        lead = Lead(event="News", event_at="2026-01-01", signal="Attention", signal_at="2026-01-02",
+                    source="https://example.com/a", signal_url="https://example.org/rank", dilemma="Cost")
+        def choice(event: int | None, key: str | None) -> MixedPitch:
+            return MixedPitch(series="weekly", title="Title", angle="Angle", subject="Subject", event_id=event, material_key=key)
+        web, local = choice(1, None), choice(None, "card")
+        pair = MixedPitches(choices=[web, local])
+        result = bindings({"choice_evidence": pair.bind([lead], cards)})
+        self.assertEqual(result[0].lead, lead)
+        self.assertIsNone(result[0].material)
+        self.assertIsNone(result[1].lead)
+        self.assertEqual(result[1].material, cards[0])
+        for bad in (web, choice(None, None), choice(2, None), choice(None, "unknown"), choice(1, "card")):
+            with self.assertRaises(ValueError):
+                _ = MixedPitches(choices=[web, bad]).bind([lead], cards)
+        with self.assertRaises(ValueError):
+            _ = MixedPitches(choices=[local, local]).bind([], cards)
+        hybrid = MixedPitches(choices=[web, choice(2, "card")]).bind([lead, lead.model_copy(update={"event": "Other"})], cards)
+        self.assertEqual(bindings({"choice_evidence": hybrid})[1].material, cards[0])
 
     def test_research_precedes_ballot_and_only_selected_evidence_reaches_author(self):
         owner = self.control()

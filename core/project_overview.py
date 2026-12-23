@@ -119,7 +119,9 @@ def overview_text(view: Document) -> str:
         lines.append(f"• {product}由主控使用 {skill} 策划候选题。")
     for product, team in document(view.get("editorial_teams", {})).items():
         staff = document(team)
-        if staff.get("article_title_filenames"):
+        if staff.get("article_bundle"):
+            lines.append(f"• {product}通过审核后按标题建目录，随文交付来源说明中的独立文本附件。")
+        elif staff.get("article_title_filenames"):
             lines.append(f"• {product}交付文件按最终文章标题命名。")
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"
                      + (f"每轮送审前必须单独使用 {pin['skill']} 润色本轮正文。" if is_document(pin := staff.get("required_polish")) else "")

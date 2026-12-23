@@ -41,12 +41,39 @@ from workflows.deliverables import (
     freeze,
     output_folders,
 )
-from workflows.drive_delivery import deliver_next
+from workflows.drive_delivery import article_exports, deliver_next
+from workflows.editorial import article_extras
 from workflows.verification import RecoveryError
 from workflows.workspace_delivery import save_copy
 
 
 class DocumentTests(WorkspaceTest):
+    def test_article_bundle_exports_only_reviewed_passive_attachments(self):
+        note = "~~~attachment example.txt\nHello\n~~~"
+        body = "# A / B\n~~~attachment ignored.txt\nSkip this\n~~~"
+        self.assertEqual(article_extras({"article.md": body, "sources.md": note}), {"example.txt": b"Hello\n"})
+        for invalid in ("", note[:-3], note + "\n" + note, note.replace("Hello", " "),
+                        note.replace("example", "../etc"), note.replace(".txt", ".py"), note.replace("Hello", "\x00")):
+            with self.assertRaises(ValueError):
+                _ = article_extras({"sources.md": invalid})
+        docs: dict[str, tuple[Path, str]] = {}
+        for name, text in (("article.md", body), ("sources.md", note)):
+            path = self.root / name
+            _ = path.write_text(text)
+            docs[name] = path, hashlib.sha256(text.encode()).hexdigest()
+        delivery: Document = {"article_bundle": True, "delivery_parent": "Reports", "day": "2026-12-23"}
+        exports = article_exports(self.root, set(docs), docs, delivery, self.root)
+        self.assertEqual(set(exports), {"A ／ B.md", "A ／ B - 来源.md", "example.txt"})
+        project = self.root / "workspace"
+        _ = subprocess.run(["git", "init", "-q", str(project)], check=True)
+        _ = (project / ".git/info/exclude").write_text("/交付/\n")
+        dest = save_copy(project, delivery, "example.txt", *exports["example.txt"])
+        self.assertEqual(dest, "交付/Reports/2026-12-23/A ／ B/example.txt")
+        self.assertEqual((project / dest).read_bytes(), b"Hello\n")
+        _ = (self.root / "sources.md").write_text("tampered")
+        with self.assertRaises(RecoveryError):
+            _ = article_exports(self.root, set(docs), docs, delivery, self.root)
+
     def test_workspace_copies_are_ignored_independent_and_never_overwrite_edits(self):
         project = self.root / "workspace"
         _ = subprocess.run(["git", "init", "-q", str(project)], check=True)

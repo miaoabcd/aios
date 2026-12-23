@@ -10,13 +10,14 @@ from typing import Annotated
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 
 from core.cancellation import monitor_cancellation
 from core.control import Control
 from core.controller_config import BrowserBinding, Config
-from core.documents import Document
+from core.documents import Document, document, string_field
 from core.emergency import EmergencyStop, check_running, epoch
+from core.identifiers import Name
 from core.project_schedules import DailySchedule
 from core.resources import private_resource_dir, reserve_resources
 from core.team_policy import PolicyModel
@@ -38,6 +39,28 @@ class Lead(PolicyModel):
     signal_at: Stamp
     signal_url: Link
     dilemma: Detail
+
+
+class Material(PolicyModel):
+    key: Name
+    title: Detail
+    problem: Detail
+    method: Detail
+    evidence: Detail
+    limit: Detail
+
+
+def pinned_materials(guide: Document) -> list[Material]:
+    path = "references/ballot.json"
+    if path not in TypeAdapter(list[str]).validate_python(guide["files"]):
+        return []
+    refs = document(guide["references"])
+    if path not in refs:
+        raise ValueError("Ballot materials must fit the UTF-8 skill reference budget")
+    cards = TypeAdapter(Annotated[list[Material], Field(max_length=24)]).validate_json(string_field(refs, path))
+    if len({card.key for card in cards}) != len(cards):
+        raise ValueError("Duplicate ballot material")
+    return cards
 
 
 class Findings(PolicyModel):
@@ -106,7 +129,8 @@ def research_config(cfg: Config, project: str) -> Config:
     })
 
 
-def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, skipped: Sequence[Document] = ()) -> Document:
+def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, series: str,
+            skipped: Sequence[Document] = ()) -> Document:
     research = spec.pitch_research
     product = next((p for p in ctl.products(project).products if spec.product in p.names), None)
     if not research or not product or not product.editorial or not product.browser:
@@ -152,6 +176,13 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ski
             registry.allocate(worker, "operator", "public", requested,
                               operation=request + "/" + uuid4().hex) as agent,
         ):
+            # Only the pinned package can supply project evidence, never the browser or model.
+            excluded = {s.get("material_key") for s in skipped}
+            cards = [card.model_dump() for card in pinned_materials(document(skills.guides[research.skill]))
+                     if card.key not in excluded and not ctl.db.workflow_runs.find_one({
+                         "series_episode.key": series, "series_episode.material.key": card.key,
+                         "queue.state": "done", "queue.outcome": "completed",
+                     }, {"_id": 1})]
             root = team.ws.root
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             job = Path(tempfile.mkdtemp(prefix="research-", dir=root))
@@ -189,8 +220,9 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ski
             reply = run_turn(agent, json.dumps(prompt, ensure_ascii=False), work, job / "logs",
                              team.ctx.worker_path, team.timeout, model, {browser.replace(":", "-"): server},
                              effort=effort, response_schema=Findings.model_json_schema() if agent.engine == "claude" else None)
-            events = research_result(reply, audit, browser, start, end, spec.candidate_count or 3, research.pool_size,
+            minimum = max(0, (spec.candidate_count or 3) - len(cards))
+            events = research_result(reply, audit, browser, start, end, minimum, research.pool_size,
                                      skipped=skipped)
             return {"start": start.isoformat(), "end": end.isoformat(), "worker": worker,
                     "model": model, "effort": effort, "skill": research.skill, "sha256": research.sha256,
-                    "events": events}
+                    "events": events, **({"materials": cards} if cards else {})}

@@ -32,7 +32,7 @@ from core.project_products import scheduled_filename, source_note
 from core.team_policy import Management, TeamRequest, digest
 from workflows.collaboration import Collaboration
 from workflows.deliverables import final_documents
-from workflows.editorial import article_filenames
+from workflows.editorial import article, article_extras, article_filenames
 from workflows.verification import RecoveryError
 from workflows.workspace_delivery import save_copy
 
@@ -120,15 +120,11 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
                         originals = set(bodies) - set(document(result.get("editorial_artwork", {})))
                         validate_originals(originals, delivery)
                         if delivery.get("article_title_filenames") is True:
-                            texts = {n: attachment_bytes(team.ws.root, str(bodies[n][0].relative_to(team.ws.root)), 120_000).decode()
-                                     for n in originals}
-                            aliases = article_filenames(texts)
-                            bodies = {aliases[n]: item for n, item in bodies.items()}
-                        files = (
-                            transfer(team, project, binding, delivery, bodies)
-                            if bodies
-                            else []
-                        )
+                            with tempfile.TemporaryDirectory(dir=team.ws.root) as staging:
+                                exports = article_exports(team.ws.root, originals, bodies, delivery, Path(staging))
+                                files = transfer(team, project, binding, delivery, exports)
+                        else:
+                            files = transfer(team, project, binding, delivery, bodies) if bodies else []
                     outcome = {
                         "state": "uploaded" if files else "no_documents",
                         "files": files,
@@ -167,6 +163,28 @@ def deliver_next(db: Database[Document], cfg: Config, project_id: str) -> bool:
             return True
     except (ResourceBusy, EmergencyStop):
         return False
+
+
+def article_exports(root: Path, originals: set[str], bodies: dict[str, tuple[Path, str]],
+                    delivery: Document, staging: Path) -> dict[str, tuple[Path, str]]:
+    texts: dict[str, str] = {}
+    for name in originals:
+        path, sha = bodies[name]
+        data = attachment_bytes(root, str(path.relative_to(root)), 120_000)
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise RecoveryError("Article changed after review")
+        texts[name] = data.decode()
+    aliases = article_filenames(texts)
+    exports = {aliases[n]: item for n, item in bodies.items()}
+    if delivery.get("article_bundle") is True:
+        stem, _ = article(texts)
+        title = aliases[stem + ".md"].removesuffix(".md")
+        delivery["delivery_subfolder"] = title if title != "退稿" else "Article - " + title
+        for filename, data in article_extras(texts).items():
+            path = staging / filename
+            _ = path.write_bytes(data)
+            exports[filename] = (path, hashlib.sha256(data).hexdigest())
+    return exports
 
 
 def _copy(team: Collaboration, delivery: Document, name: str, path: Path, sha: str, rejected: bool) -> None:
