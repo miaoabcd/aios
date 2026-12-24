@@ -46,6 +46,8 @@ Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务
 
 在 Telegram 选择项目后，可直接问项目用途、Worker 分工和定时任务，也可发送 `/project`。回复默认显示正文，`/json /project` 查看原始数据。
 
+**聊天和命令可以混用。** 先说「只讨论，给我两个短片创意」，再说「把第二个做成三镜头分镜」。也可以回复某条旧方案要求修改，随时用 `/studio list` 查进度。自然对话按用户、私聊和项目工作区隔离，默认按公开资料处理。聊天发起计费开拍或修改共享配置时，先核对确认卡片。发「新话题」或 `/chat_reset` 重新开始。[对话示例与确认规则](doc/User_Manual.md#telegram-dialogue)
+
 项目成员可通过 Web 或 Telegram 创建每日或按星期执行的任务，指定当地时间、时区、任务说明和资料等级，并查看下次提交时间及上次运行成果。配好长文计划后，已分配该项目的普通成员和项目超级用户可在 Telegram 用 `/topics` 查看共享主题位，发送 `/topic weekly-reading` 后直接描述主题。项目超管可用 `/manage worker` 和 `/manage schedule` 调整实例、职责、工作流及共享计划，包括其他创建者共享给项目的计划。每次触发都按创建者的项目权限进入普通任务队列。[定时任务操作指南](doc/User_Manual.md#daily-schedules)
 
 ### 智能体能做什么
@@ -107,6 +109,8 @@ The Telegram bot accepts private messages from allowlisted user IDs. The web das
 A deployment operator can enable Google Drive delivery for a project from the trusted host. On first authorization, AIOS creates a fixed folder in My Drive named `AIOS 交付` by default. Each connected project gets its own subfolder named after the project. The operator can reuse an existing Google authorization and enable dated delivery folders per project. A project can register its finished products and expected filenames once. A request such as “draft a short post” or a schedule bound to that product uses those requirements. Drive receives only verified deliverables. For projects without a catalog, use `/deliver files <brief>` for final files or `/deliver report <brief>` for a standalone Markdown report. Chat answers, logs and execution receipts stay in AIOS. Check the upload status and file links in the dashboard or with `/status <task_id>`. [Google Drive setup (Chinese)](doc/Local_Acceptance_and_Deployment.md#google-drive)
 
 After selecting a project in Telegram, ask about its purpose, workers and schedules or send `/project`. Replies appear as text. Use `/json /project` to request raw data.
+
+**Use conversation and commands in the same chat.** Ask for two ideas, follow up with “Storyboard the second one in three shots,” then use `/studio list` to check progress. Reply to an earlier proposal to revise it. Context stays within your private chat, identity and project workspace. Conversation uses the public data policy. Review the confirmation card before a paid shoot or a shared configuration change requested in chat. Use `/chat_reset` for a fresh topic.
 
 Project members can schedule work daily or on selected weekdays from the dashboard or Telegram, select a local time, time zone and data class, and inspect the next submission and previous run. Assigned members and project administrators share the topic schedules configured for their project. In Telegram, send `/topics` to see them, then `/topic weekly-reading` followed by a plain-language brief to set or replace that topic. Each occurrence enters the regular task queue under its creator’s current project permissions. For example, `/schedule daily digest 09:00 Asia/Shanghai Summarize yesterday’s public news` creates a daily briefing. [Scheduling guide (Chinese)](doc/User_Manual.md#daily-schedules)
 

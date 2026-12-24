@@ -222,6 +222,11 @@ def _withdraw_work(
         {"_id": {"$in": [f"{access.bot_id}/{chat}" for chat in chats]}, "topic_edit.project": project},
         {"$unset": {"topic_edit": ""}},
     )
+    _ = db.bot_commands.update_many(
+        {"bot_id": access.bot_id, "principal": principal, "project": project,
+         "$or": [{"turn": {"$exists": True}}, {"dialog_epoch": {"$exists": True}}]},
+        {"$unset": {"turn": "", "offer": "", "approved_offer": "", "prompt": "", "upload": ""}},
+    )
     _ = db.bot_jobs.update_many(
         {"project": project, "done": {"$ne": True}, "bot_id": access.bot_id, "$or": [
             {"principal": principal}, {"chat": {"$in": [int(chat) for chat in chats]}},
@@ -235,7 +240,7 @@ def _withdraw_work(
                       {"reply_project": {"$exists": False}, "project": project,
                        "command": {"$nin": ["/help", "/start", "/skills", "/projects", "/use"]}},
                       {"command": "/use", "target": project}]},
-             {"$or": [{"status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"]}},
+             {"$or": [{"status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING", "DIALOG_QUEUED", "DIALOG_APPLYING"]}},
                       {"send_after": {"$exists": True}}]},
          ]},
         {"$set": {"status": "WITHDRAWN"}, "$unset": {"send_after": ""}},

@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
@@ -62,6 +62,7 @@ from core.team_policy import (
     TeamRequest,
     digest,
 )
+from tools import telegram_dialogue as dialogue
 from tools.backup_alerts import pending_alerts
 from tools.local_tasks import Arguments, execute
 from tools.skill_sources import download, github_package
@@ -85,9 +86,9 @@ _ADMIN_COMMANDS = ("/new", "/members", "/assign", "/unassign", "/stopall", "/per
 _APPROVAL_PAGE_BYTES = 8 * 1024 * 1024
 _PENDING_REPLY: Document = {"$or": [
     {"status": "PREPARED", "send_after": {"$exists": True}},
-    {"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"]}},
+    {"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING", *dialogue.PENDING]}},
 ]}
-_CHAT_ORDER_INDEX = "pending_chat_order_v2"
+_CHAT_ORDER_INDEX = "pending_chat_order_v3"
 
 
 def _compact_json(value: object, *, sort_keys: bool = False) -> str:
@@ -246,6 +247,7 @@ def _command_help(ctl: Control, chat: int) -> str:
         "已登记的项目交付品可直接说「写一篇短帖」。其他项目成品用 /deliver files <要求> 或 /deliver report <独立报告要求>。日常问答直接回复。",
         "",
         "选择团队和工具",
+        "可以直接讨论、追问或回复一条旧消息继续。发送「新话题」或 /chat_reset 切换上下文。计费制作和共享修改请核对按钮。",
         "/studio 查看当前项目制作台的操作说明、分镜和制作队列。",
         "/skills 查看全局技能，有当前项目时也列出项目技能。/skill_install <GitHub 地址> 安装，或发送 SKILL.md、ZIP 附件并填写说明 /skill_install。/skill_remove <名称> 卸载。",
         "/agents 查看 Worker 和角色，/agent <Worker> [角色] 指定执行者。",
@@ -424,6 +426,7 @@ class Gateway:
         self.access: Access = access
         self.bot: Bot = bot
         self.supervisor: Supervisor | None = supervisor
+        self.conversational: bool = False
         for records in (db.team_requests, db.workflow_runs):
             _ = records.create_index("login_alert.next", sparse=True)
         _ = db.studio_jobs.create_index(
@@ -439,6 +442,403 @@ class Gateway:
             [("bot_id", 1), ("chat", 1), ("number", 1), ("status", 1), ("send_after", 1)],
             name=_CHAT_ORDER_INDEX, partialFilterExpression=_PENDING_REPLY,
         )
+
+    def enable_dialogue(self) -> None:
+        """Enable the durable text inbox when its consumer is running."""
+        self.conversational = True
+        for collection in (self.db.bot_commands, self.db.bot_jobs):
+            _ = collection.create_index(
+                [
+                    ("bot_id", 1),
+                    ("chat", 1),
+                    ("project", 1),
+                    ("principal", 1),
+                    ("workspace_key", 1),
+                    ("number", -1),
+                ],
+                name="conversation_turns",
+            )
+        _ = self.db.bot_commands.create_index(
+            [("bot_id", 1), ("dialog_time", 1), ("number", 1)],
+            name="dialogue_inbox",
+            partialFilterExpression={"status": {"$in": list(dialogue.PENDING)}},
+        )
+        _ = self.db.studio_jobs.create_index(
+            [
+                ("workspace", 1),
+                ("project_id", 1),
+                ("principal_id", 1),
+                ("bot", 1),
+                ("chat", 1),
+                ("created", -1),
+            ],
+            name="conversation_studio",
+        )
+        _ = self.db.bot_deliveries.create_index(
+            [("chat_id", 1), ("message_id", 1)],
+            partialFilterExpression={"message_id": {"$exists": True}},
+            name="conversation_replies",
+        )
+
+    def dialogue_button(self, callback: Document) -> None:
+        match = dialogue.TOKEN.fullmatch(str(callback.get("data", "")))
+        sender, msg = callback.get("from"), callback.get("message")
+        if (
+            not match
+            or not is_document(sender)
+            or not is_document(msg)
+            or not isinstance(callback.get("id"), str)
+        ):
+            return
+        chat = sender.get("id")
+        room, origin = msg.get("chat"), msg.get("from")
+        number = msg.get("message_id")
+        if (
+            type(chat) is not int
+            or type(number) is not int
+            or not is_document(room)
+            or room.get("type") != "private"
+            or sender.get("is_bot") is not False
+            or room.get("id") != chat
+            or not is_document(origin)
+            or origin.get("id") != self.access.bot_id
+        ):
+            return
+        token, choice = match.groups()
+        notice = "确认已失效或已处理。请重新核对当前项目和方案。"
+        try:
+            ctl = self.control(chat)
+            project, _ = self.chat_preferences(ctl, chat, ctl.projects())
+            rows = self.db.bot_commands
+            row = rows.find_one(
+                {
+                    "bot_id": self.access.bot_id,
+                    "chat": chat,
+                    "project": project,
+                    "principal": ctl.actor.principal,
+                    "status": "PREPARED",
+                    "offer.token": token,
+                    "offer.expires": {"$gt": time.time()},
+                }
+            )
+            if not row or not self.db.bot_deliveries.find_one(
+                {
+                    "_id": self.delivery_id(string_field(row, "_id")),
+                    "chat_id": chat,
+                    "status": "SENT",
+                    "message_id": number,
+                }
+            ):
+                raise ValueError("Unbound callback")
+            _ = dialogue.verify(ctl, row)
+            if rows.find_one(
+                {
+                    "bot_id": self.access.bot_id,
+                    "chat": chat,
+                    "number": {"$gt": row["number"]},
+                    "$or": [
+                        {"command": {"$in": ["/use", "/chat_reset", "/studio"]}},
+                        {"dialog_epoch": {"$exists": True}},
+                    ],
+                }
+            ):
+                raise ValueError("A newer conversation superseded this offer")
+            # A Telegram message ID is unique in this private chat. Competing
+            # clicks on the same keyboard therefore share one durable request.
+            follow: Document = {
+                **dialogue.scope(row),
+                "_id": f"{self.access.bot_id}/{chat}/{number}",
+                "number": number,
+                "prefs": row["prefs"],
+                "project": project,
+                "reply_project": project,
+                "command": "",
+                "dialog_epoch": row["dialog_epoch"],
+                "decision": choice,
+                "approved_offer": row["offer"],
+                "status": "DIALOG_QUEUED",
+                "prompt": "确认" if choice == "ok" else choice,
+                "dialog_time": time.time(),
+            }
+            _ = rows.insert_one(follow)
+            notice = {
+                "ok": "已收到确认，正在核对并执行。",
+                "cancel": "已取消本次操作。",
+                "edit": "请直接回复修改要求。",
+            }[choice]
+        except (PermissionError, ValueError, KeyError, DuplicateKeyError):
+            pass
+        with suppress(ValueError):
+            _ = self.bot.call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback["id"], "text": notice},
+            )
+
+    def dialogue_next(self) -> bool:
+        rows = self.db.bot_commands
+        row = rows.find_one_and_update(
+            {"bot_id": self.access.bot_id, "status": {"$in": list(dialogue.PENDING)}},
+            {"$set": {"status": "DIALOG_APPLYING"}},
+            sort=[("dialog_time", 1), ("number", 1)],
+        )
+        if not row:
+            return False
+        source = string_field(row, "_id")
+        chat = int(str(row["chat"]))
+        number = int(str(row["number"]))
+        address: Document = {
+            "chat_id": chat,
+            "reply_parameters": {"message_id": number},
+        }
+
+        def respond(text: str) -> Document:
+            return _command_reply(address, "", text)
+
+        fields: Document = {}
+        turn: Document = {"user": str(row.get("prompt", ""))[:1800]}
+        result_ref: Document | None = None
+        try:
+            check_running()
+            ctl = self.control(chat)
+            project = dialogue.verify(ctl, row)
+            if row["status"] == "DIALOG_APPLYING":
+                raise StudioError(
+                    "上次对话处理中断。为避免重复执行，请先查进度，再决定是否继续。"
+                )
+            if row.get("decision") in ("edit", "cancel"):
+                reply = respond(
+                    "请直接告诉我想改哪一部分。原方案已保留。"
+                    if row["decision"] == "edit"
+                    else "已取消本次确认，未执行操作。"
+                )
+            else:
+                approved = (
+                    document(row["approved_offer"])
+                    if row.get("decision") == "ok"
+                    else None
+                )
+                if approved:
+                    intent = dialogue.Intent.model_validate(approved["intent"])
+                else:
+                    intent = dialogue.decide(ctl, row)
+                check_running()
+                ctl = self.control(chat)
+                if (
+                    not rows.find_one({"_id": source, "status": "DIALOG_APPLYING"})
+                    or dialogue.verify(ctl, row) != project
+                ):
+                    raise PermissionError("Request withdrawn")
+                selected, _ = self.chat_preferences(ctl, chat, ctl.projects())
+                if selected != project or rows.find_one(
+                    {
+                        "bot_id": row["bot_id"],
+                        "chat": chat,
+                        "number": {"$gt": number},
+                        "command": {"$in": ["/chat_reset", "/use"]},
+                    },
+                    {"_id": 1},
+                ):
+                    raise StudioError("已切换项目或话题，之前的对话没有继续执行。")
+                question, seal = dialogue.review(ctl, row, intent)
+                if approved and (
+                    not question
+                    or approved["seal"] != seal
+                    or approved["summary"] != question
+                    or float(str(approved["expires"])) < time.time()
+                ):
+                    raise StudioError("方案已发生变化或确认已过期，请重新核对。")
+                if question and not approved:
+                    token = os.urandom(12).hex()
+                    fields["offer"] = {
+                        "intent": intent.model_dump(),
+                        "seal": seal,
+                        "summary": question,
+                        "expires": time.time() + 900,
+                        "token": token,
+                    }
+                    reply = respond(
+                        f"{project} · 请确认操作\n{question}\n15 分钟内有效。"
+                    )
+                    reply["reply_markup"] = {
+                        "inline_keyboard": [
+                            [
+                                {"text": label, "callback_data": f"talk/{token}/{code}"}
+                                for label, code in (
+                                    ("确认执行", "ok"),
+                                    ("修改", "edit"),
+                                    ("取消", "cancel"),
+                                )
+                            ]
+                        ]
+                    }
+                    if intent.action in ("pick", "pitches"):
+                        turn.update(operation=intent.action, args=intent.args)
+                    elif intent.action not in dialogue.ADMIN:
+                        turn["proposal"] = question[:800]
+                elif intent.action == "answer":
+                    reply = respond(intent.reply or "请再具体说明一下你想继续的内容。")
+                    turn["answer"] = str(reply.get("text", ""))[:2400]
+                else:
+                    result, cmd, args = self.perform_dialogue(ctl, row, intent)
+                    turn.update(dialogue.remember(cmd, args, result))
+                    if cmd == "/use":
+                        turn = {}
+                        fields.update(
+                            command=cmd,
+                            target=args,
+                            reply_project=args,
+                            workspace_key=ProjectWorkers.key(
+                                args, ctl.context(args).project
+                            ),
+                        )
+                    if cmd in ("/skills", "/projects"):
+                        fields["command"] = cmd
+                    if cmd[1:] in dialogue.ADMIN or (
+                        cmd in ("/schedule", "/schedules")
+                        and args.split()[:1] == ["shared"]
+                    ):
+                        fields["admin_reply"] = True
+                    if self.db.bot_jobs.find_one(
+                        {
+                            "_id": f"tg-{self.access.bot_id}-{chat}-{number}",
+                            "final_only": True,
+                        },
+                        {"_id": 1},
+                    ):
+                        _ = rows.update_one(
+                            {"_id": source, "status": "DIALOG_APPLYING"},
+                            {"$set": {"status": "FINAL_ONLY", "turn": turn},
+                             "$unset": {"prompt":"","approved_offer":"","upload":""}},
+                        )
+                        return True
+                    reply = _command_reply(
+                        address, cmd, result, raw=row.get("raw_reply") is True, run=args
+                    )
+                    if cmd == "/result" and is_document(result):
+                        result_ref = {
+                            "run": args,
+                            "evidence_sha256": _result_evidence(result),
+                            "raw": row.get("raw_reply") is True,
+                            "page": 1,
+                        }
+        except (
+            StudioError,
+            ProjectDataDenied,
+            ProductConflict,
+            ScheduleConflict,
+            SkillError,
+        ) as exc:
+            reply = respond(str(exc))
+        except WaitingMaster:
+            reply = respond(
+                "主控模型暂不可用，未创建任务。可稍后重试，或使用已有命令。"
+            )
+        except ProjectLimitReached:
+            reply = respond("已达项目额度，请在额度恢复后重试。")
+        except (
+            PermissionError,
+            ValueError,
+            KeyError,
+            OSError,
+            ResourceBusy,
+            RecoveryError,
+            VerifierError,
+            ResultVerificationError,
+        ):
+            reply = respond(
+                "这一步未能完成，请核对权限、资料等级与当前状态。没有自动重试。"
+            )
+        _ = rows.update_one(
+            {"_id": source, "status": "DIALOG_APPLYING"},
+            {
+                "$set": {**fields, "turn": turn},
+                "$unset": {"upload": "", "prompt": "", "approved_offer": ""},
+            },
+        )
+        _ = self.prepare(source, reply, result_ref=result_ref)
+        return True
+
+    def perform_dialogue(
+        self, ctl: Control, row: Document, intent: dialogue.Intent
+    ) -> tuple[object, str, str]:
+        project = dialogue.verify(ctl, row)
+        chat = int(str(row["chat"]))
+        number = int(str(row["number"]))
+        cmd, args = "/" + intent.action, intent.args.strip()
+        prefs = document(row["prefs"])
+        if cmd == "/studio":
+            operation, _, rest = args.partition(" ")
+            desk = Desk(ctl, project)
+            media = row.get("media")
+            if media:
+                if operation not in ("analyze", "asset", "first", "reference") or (
+                    operation == "analyze" and media != "video"
+                ):
+                    raise StudioError("请说明希望登记素材、分析视频还是用附件做分镜。")
+                if operation == "first" and media != "image":
+                    raise StudioError("首帧需要图片。")
+                payload = self.bot.file_bytes(document(row["upload"]), MAX_UPLOAD)
+                if operation in ("asset", "analyze"):
+                    return (
+                        receipt(
+                            desk.submit(
+                                operation,
+                                f"tg/{self.access.bot_id}/{chat}/{number}",
+                                chat=chat,
+                                bot=self.access.bot_id,
+                                payload=payload,
+                            )
+                        ),
+                        cmd,
+                        operation,
+                    )
+                if not rest.startswith("@ ") or not rest[2:].strip():
+                    raise StudioError("请描述希望用这份附件拍摄的画面。")
+                item = desk.submit(
+                    "asset",
+                    f"attachment/{self.access.bot_id}/{chat}/{number}",
+                    payload=payload,
+                )
+                key = string_field(item, "_id")
+                args = f"{operation} {key} {rest[2:]}"
+                for _ in range(30):
+                    current = desk.find(key)
+                    if current["state"] in ("done", "failed", "cancelled", "inspect"):
+                        break
+                    time.sleep(1)
+                if desk.find(key)["state"] != "done":
+                    raise StudioError(
+                        f"附件登记尚未成功，未创建分镜。请查看 /studio show {key}"
+                    )
+            if operation == "render" or (
+                operation == "library"
+                and rest.split()[:1] in (["produce"], ["preview"], ["approve"])
+            ):
+                args = args.removesuffix(" CONFIRM") + " CONFIRM"
+        elif cmd == "/task":
+            args = "public " + args
+        elif cmd == "/manage":
+            result = edit_project(
+                ctl,
+                project,
+                args,
+                f"manage-{self.access.bot_id}-{chat}-{number}",
+                workspace=string_field(row, "workspace_key"),
+                started=int(str(row["dialog_epoch"])),
+            )
+            return result, cmd, args
+        result = self.command(
+            ctl,
+            chat,
+            number,
+            project,
+            prefs,
+            cmd,
+            args,
+            {"message": {}},
+            _assignment(cmd, args),
+        )
+        return result, cmd, args
 
     def delivery_id(self, key: str) -> str:
         return f"{self.access.bot_id}/{key}"
@@ -475,6 +875,11 @@ class Gateway:
         fields = dict(payload)
         method = string_field(fields, "method")
         del fields["method"]
+        if (
+            method == "sendMessage"
+            and "drive.google.com/" in str(fields.get("text", "")).lower()
+        ):
+            fields["link_preview_options"] = {"is_disabled": True}
         try:
             result = self.bot.call(method, fields)
         except BotRateLimited as exc:
@@ -539,7 +944,14 @@ class Gateway:
 
     def message(self, update: Document, *, defer_reply: bool = False) -> None:
         if is_document(callback := update.get("callback_query")):
-            self.weekly_pick_button(callback)
+            if self.conversational and str(callback.get("data", "")).startswith(
+                "talk/"
+            ):
+                self.dialogue_button(callback)
+            elif str(callback.get("data", "")).startswith("film/"):
+                self.film_button(callback)
+            else:
+                self.weekly_pick_button(callback)
             return
         raw = update.get("message")
         if not is_document(raw):
@@ -566,12 +978,35 @@ class Gateway:
             return
         text = msg.get("text")
         attachment = studio_attachment(msg)
+        media = ""
+        photos = msg.get("photo")
+        if self.conversational and isinstance(photos, list) and photos:
+            attachment = cast(list[object], photos)[-1]
         if is_document(attachment):
             caption = msg.get("caption")
-            if not isinstance(caption, str) or caption.strip() not in ("/skill_install", "/studio analyze", "/studio asset"):
-                return
+            if not isinstance(caption, str) or caption.strip() not in (
+                "/skill_install",
+                "/studio analyze",
+                "/studio asset",
+            ):
+                if not self.conversational or (
+                    isinstance(caption, str) and caption.strip().startswith("/")
+                ):
+                    return
+                mime = str(attachment.get("mime_type", ""))
+                if "video" in msg or mime.startswith("video/"):
+                    media="video"
+                elif photos or mime.startswith("image/"):
+                    media="image"
+                else:
+                    return
+                caption=caption or "请先登记这份素材"
             text = caption
         if not isinstance(text, str) or not text.strip():
+            return
+        if not is_document(attachment) and self.film_feedback(
+            control, chat, number, msg, text
+        ):
             return
         if (self.supervisor and msg.get("text") and not is_document(attachment)
                 and self.supervisor.route(msg, chat, number, self.access)):
@@ -588,9 +1023,45 @@ class Gateway:
             body = wrapper[1] if len(wrapper) == 2 else "/project"
         parts = body.split(maxsplit=1)
         cmd, args = parts[0], parts[1].strip() if len(parts) > 1 else ""
-        if not cmd.startswith("/") and is_document(prefs.get("topic_edit")):
+        if (
+            self.conversational
+            and not media
+            and body in ("新话题", "重新开始对话", "清空对话")
+        ):
+            cmd, args = "/chat_reset", ""
+        if (
+            not media
+            and not cmd.startswith("/")
+            and is_document(prefs.get("topic_edit"))
+        ):
             cmd, args = "/topic", "reply " + body
-        elif not cmd.startswith("/") and project_question(body, project):
+        elif (
+            self.conversational
+            and not media
+            and not cmd.startswith("/")
+            and (local := dialogue.local(control, projects, body))
+        ):
+            cmd, args = local
+        elif (
+            not media
+            and not cmd.startswith("/")
+            and project_question(body, project)
+            and (
+                not self.conversational
+                or (
+                    not msg.get("reply_to_message")
+                    and re.search(
+                        r"项目.*(?:介绍|描述|用途|设置|配置|分工|是干什么|做什么|有哪些)|(?:介绍|描述|列出|查看).{0,8}项目|(?:worker|woker|定时任务|定时计划|工作流).*(?:有哪些|是什么|分工|配置)",
+                        body,
+                        re.IGNORECASE,
+                    )
+                    and not re.search(
+                        r"建议|讨论|分析|创意|想法|怎么办|怎么改|可以|可否|优化|改进|换一批|看看这|进度|修改|更改|取消|暂停|继续",
+                        body,
+                    )
+                )
+            )
+        ):
             cmd, args = "/project", ""
         if not cmd.startswith("/"):
             # Pin the grade for retries of an interrupted plain-text message.
@@ -620,6 +1091,38 @@ class Gateway:
                 pass
             else:
                 record["workspace_key"] = ProjectWorkers.key(reply_project, workspace)
+        if cmd == "/chat_reset":
+            record["reset_at"] = time.time()
+        conversational = (
+            self.conversational
+            and not cmd.startswith("/")
+            and bool(project)
+            and "workspace_key" in record
+        )
+        if conversational:
+            record.update(
+                status="DIALOG_QUEUED",
+                prompt=body,
+                dialog_epoch=epoch(),
+                dialog_time=time.time(),
+            )
+            if media and is_document(attachment):
+                record.update(
+                    media=media,
+                    upload={
+                        k: attachment[k]
+                        for k in ("file_id", "file_size")
+                        if k in attachment
+                    },
+                )
+            quote = msg.get("reply_to_message")
+            if is_document(quote) and isinstance(quote.get("message_id"), int):
+                actor = quote.get("from")
+                record.update(
+                    anchor=quote["message_id"],
+                    anchor_bot=is_document(actor)
+                    and actor.get("id") == self.access.bot_id,
+                )
         manage = cmd == "/manage" and bool(project) and control.actor.admin and len(args.split(maxsplit=2)) == 3
         if manage:
             try:
@@ -646,11 +1149,11 @@ class Gateway:
                         rejected_install = "安装未受理，请核对项目权限及控制器状态。"
                         record["status"] = "STARTED"
                 _ = self.db.bot_commands.insert_one(record)
-            if install or manage:
+            if install or manage or conversational:
                 return
         except DuplicateKeyError:
             row = self.db.bot_commands.find_one({"_id": source, "hash": signature})
-            if not row or row["status"] in ("FINAL_ONLY", "RESTORED", "WITHDRAWN", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"):
+            if not row or row["status"] in ("FINAL_ONLY", "RESTORED", "WITHDRAWN", *dialogue.PENDING, "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"):
                 return
             if row.get("principal", control.actor.principal) != control.actor.principal:
                 return
@@ -705,6 +1208,10 @@ class Gateway:
             result = rejected_install or self.command(
                 control, chat, number, project, prefs, cmd, args, update, assignment
             )
+            if self.conversational and (turn := dialogue.remember(cmd, args, result)):
+                _ = self.db.bot_commands.update_one(
+                    {"_id": source, "status": "STARTED"}, {"$set": {"turn": turn}}
+                )
             if self.db.bot_jobs.find_one({"_id": f"tg-{self.access.bot_id}-{chat}-{number}", "final_only": True}, {"_id": 1}):
                 _ = self.db.bot_commands.update_one({"_id": source, "status": "STARTED"}, {"$set": {"status": "FINAL_ONLY"}})
                 return
@@ -732,7 +1239,7 @@ class Gateway:
             else:
                 fields["reply"] = {**reply, "text": ""}
         return self.db.bot_commands.find_one_and_update(
-            {"_id": source, "status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_APPLYING"]}},
+            {"_id": source, "status": {"$in": ["STARTED", "INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_APPLYING", "DIALOG_APPLYING"]}},
             {"$set": fields}, return_document=ReturnDocument.AFTER,
         )
 
@@ -984,6 +1491,8 @@ class Gateway:
             if ctl.actor.admin:
                 return "请用 /projects 查看可用项目，再用 /use <项目> 选择，也可以用 /new <名称> 创建项目。"
             return "请用 /projects 查看已分配项目，再用 /use <项目> 选择；如无项目，请联系超级用户。"
+        if cmd == "/chat_reset" and self.conversational:
+            return "已开始新话题。历史任务和制作记录保留，正在执行的工作不受影响。"
         if cmd == "/studio":
             msg = document(update.get("message", {}))
             attachment = studio_attachment(msg)
@@ -1614,16 +2123,215 @@ class Gateway:
                 # Missing or partially written metering data can be read on the next poll.
                 continue
 
+    def pending_film(self, ctl: Control, chat: int, key: str) -> Desk:
+        check_running()
+        project, _ = self.chat_preferences(ctl, chat, ctl.projects())
+        desk = Desk(ctl, project)
+        row = desk.find(key)
+        if (
+            not desk.library
+            or not desk.can_render
+            or row.get("principal_id") != ctl.actor.principal
+            or row.get("bot") != self.access.bot_id
+            or row.get("chat") != chat
+            or row.get("epoch") != epoch()
+            or row.get("withdrawn")
+            or row.get("manual_review")
+            or row.get("state") != "inspect"
+            or not row.get("acceptance")
+            or not row.get("preview_ready")
+            or not row.get("review_hash")
+        ):
+            raise PermissionError("Not awaiting acceptance")
+        return desk
+
+    def film_button(self, callback: Document) -> None:
+        sender, msg = callback.get("from"), callback.get("message")
+        match = re.fullmatch(
+            r"film/([a-f0-9]{16})/(approve|edit|drop)", str(callback.get("data", ""))
+        )
+        if (
+            not match
+            or not is_document(sender)
+            or not is_document(msg)
+            or not isinstance(callback.get("id"), str)
+        ):
+            return
+        chat, number = sender.get("id"), msg.get("message_id")
+        room, origin = msg.get("chat"), msg.get("from")
+        if (
+            type(chat) is not int
+            or type(number) is not int
+            or sender.get("is_bot") is not False
+            or not is_document(room)
+            or room.get("type") != "private"
+            or room.get("id") != chat
+            or not is_document(origin)
+            or origin.get("id") != self.access.bot_id
+        ):
+            return
+        key, choice = match.groups()
+        try:
+            if not self.db.bot_deliveries.find_one(
+                {
+                    "_id": self.delivery_id(f"studio/{key}/acceptance"),
+                    "chat_id": chat,
+                    "message_id": number,
+                    "status": "SENT",
+                }
+            ):
+                raise PermissionError("Unbound action")
+            desk = self.pending_film(self.control(chat), chat, key)
+            if choice == "edit":
+                status = self.deliver(
+                    f"studio/{key}/feedback/{callback['id']}",
+                    {
+                        "method": "sendMessage",
+                        "chat_id": chat,
+                        "reply_parameters": {"message_id": number},
+                        "text": f"请回复此消息，写下对 {key} 的修改意见（1–500 字）。提交后本版结束，保留 Drive 副本，不自动重拍。回复「取消」可退出。",
+                        "reply_markup": {"force_reply": True},
+                    },
+                )
+                notice = (
+                    "请回复修改意见。" if status == "SENT" else "未能送达，请稍后再试。"
+                )
+            else:
+                operation = (
+                    f"approve {key} CONFIRM"
+                    if choice == "approve"
+                    else f"reject {key} 放弃本版"
+                )
+                _ = desk.submit(
+                    "library " + operation,
+                    f"disposition/{key}/{number}",
+                    chat=chat,
+                    bot=self.access.bot_id,
+                )
+                notice = (
+                    "已提交验收，等待归档回执。"
+                    if choice == "approve"
+                    else "已提交放弃请求，保留待验收副本。"
+                )
+        except (
+            PermissionError,
+            ValueError,
+            KeyError,
+            ProjectLimitReached,
+            ResourceBusy,
+        ):
+            notice = "操作已处理或无法受理，请核对当前项目、权限和验收状态。"
+        with suppress(ValueError):
+            _ = self.bot.call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback["id"], "text": notice},
+            )
+
+    def film_feedback(
+        self, ctl: Control, chat: int, number: int, msg: Document, text: str
+    ) -> bool:
+        quote = msg.get("reply_to_message")
+        if (
+            not is_document(quote)
+            or not is_document(sender := quote.get("from"))
+            or sender.get("id") != self.access.bot_id
+            or type(quote.get("message_id")) is not int
+        ):
+            return False
+        prompt = self.db.bot_deliveries.find_one(
+            {
+                "chat_id": chat,
+                "message_id": quote["message_id"],
+                "status": "SENT",
+                "_id": {
+                    "$regex": f"^{self.access.bot_id}/studio/[a-f0-9]{{16}}/feedback/"
+                },
+            },
+            {"_id": 1},
+        )
+        if not prompt:
+            return False
+        key = string_field(prompt, "_id").split("/")[2]
+        reason = text.strip()
+        try:
+            if reason in ("取消", "/cancel"):
+                result = "已退出修改，原片仍待验收。"
+            elif len(reason) > 500 or reason.startswith("/"):
+                result = "请回复 1–500 字的修改意见，或回复「取消」。"
+            else:
+                desk = self.pending_film(ctl, chat, key)
+                _ = desk.submit(
+                    f"library revise {key} {reason}",
+                    f"feedback/{key}/{number}",
+                    chat=chat,
+                    bot=self.access.bot_id,
+                )
+                result = f"已提交 {key} 的修改意见，等待处理。未安排重拍。"
+        except (
+            PermissionError,
+            ValueError,
+            KeyError,
+            ProjectLimitReached,
+            ResourceBusy,
+        ):
+            result = "未能记录，请核对当前项目、验收状态与权限。"
+        _ = self.deliver(
+            f"feedback/{chat}/{number}",
+            {
+                "chat_id": chat,
+                "method": "sendMessage",
+                "text": result,
+                "reply_parameters": {"message_id": number},
+            },
+        )
+        return True
+
     def send_studio_results(self) -> None:
-        for row in self.db.studio_jobs.find({"bot": self.access.bot_id, "notify": True}).limit(20):
+        for row in self.db.studio_jobs.find(
+            {"bot": self.access.bot_id, "notify": True}
+        ).limit(20):
             try:
                 with self.studio_recipient(row) as (chat, _desk):
-                    reply = _command_reply({"chat_id": chat}, "/studio", receipt(row))
-                    if self.deliver(f"studio/{row['_id']}", reply) == "RETRY":
+                    key = string_field(row, "_id")
+                    event = f"studio/{key}"
+                    reply: Document = _command_reply(
+                        {"chat_id": chat}, "/studio", receipt(row)
+                    )
+                    if (
+                        row.get("acceptance")
+                        and row["state"] == "inspect"
+                        and row.get("preview_ready")
+                        and not row.get("manual_review")
+                    ):
+                        event += "/acceptance"
+                        reply = {
+                            "chat_id": chat,
+                            "method": "sendMessage",
+                            "text": receipt(row)[:1900],
+                            "link_preview_options": {"is_disabled": True},
+                            "reply_markup": {
+                                "inline_keyboard": [
+                                    [
+                                        {
+                                            "text": label,
+                                            "callback_data": f"film/{key}/{action}",
+                                        }
+                                        for label, action in (
+                                            ("通过验收", "approve"),
+                                            ("提出修改", "edit"),
+                                            ("放弃", "drop"),
+                                        )
+                                    ]
+                                ]
+                            },
+                        }
+                    if self.deliver(event, reply) == "RETRY":
                         continue
             except (ValueError, PermissionError):
                 pass
-            _ = self.db.studio_jobs.update_one({"_id": row["_id"]}, {"$unset": {"notify": ""}})
+            _ = self.db.studio_jobs.update_one(
+                {"_id": row["_id"], "state": row["state"]}, {"$unset": {"notify": ""}}
+            )
 
     def scheduled_blocker(self, run: str, status: Document) -> str | None:
         """A final-only watcher may break silence when automatic progress has stopped."""
@@ -1949,6 +2657,7 @@ def main() -> None:
         binding = binding_for(access_file)
         supervisor = Supervisor(db, access_file, binding) if binding else None
         gateway = Gateway(db, cfg, policy, access, bot, supervisor)
+        gateway.enable_dialogue()
         gateway.recover_sends()
         finished = threading.Event()
 
@@ -1968,8 +2677,18 @@ def main() -> None:
                 if not gateway.manage_next():
                     _ = finished.wait(1)
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            background = [pool.submit(notify), pool.submit(install), pool.submit(manage)]
+        def converse() -> None:
+            while not finished.is_set():
+                if not gateway.dialogue_next():
+                    _ = finished.wait(0.5)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            background = [
+                pool.submit(notify),
+                pool.submit(install),
+                pool.submit(manage),
+                pool.submit(converse),
+            ]
             if supervisor:
                 background.append(pool.submit(supervisor.run, finished))
             try:

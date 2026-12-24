@@ -1,0 +1,545 @@
+"""Natural messages use the same scoped operations as slash commands."""
+
+from typing import cast
+from unittest.mock import patch
+
+from core.control import Access
+from core.documents import Document, document, string_field
+from core.model_manager import ModelManager
+from core.studio import Desk
+from tests.control_runtime import ManagementFixture
+from tests.dispatch_runtime import message
+from tools.telegram_bot import Bot, Gateway
+
+
+class ConversationTests(ManagementFixture):
+    def gateway(self, bot_id: int) -> Gateway:
+        ctl = self.control()
+        desk = Desk(ctl, "p")
+        for chat in (711, 712):
+            _ = self.db.bot_preferences.insert_one(
+                {"_id": f"{bot_id}/{chat}", "project": "p"}
+            )
+        _ = self.db.studio_profiles.insert_one(
+            {"_id": desk.key, "library": True, "member_render": True}
+        )
+        _ = self.db.drive_projects.insert_one(
+            {"_id": desk.key, "folder": "folder", "connection": "connection"}
+        )
+        gateway = Gateway(
+            self.db,
+            ctl.cfg,
+            ctl.policy,
+            Access(
+                tokens={}, bot_id=bot_id, telegram={"711": ctl.actor, "712": ctl.actor}
+            ),
+            Bot("fixture", "http://127.0.0.1"),
+        )
+        gateway.enable_dialogue()
+        return gateway
+
+    def test_discussion_followup_and_isolation(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9801)
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 88}),
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="answer", reply="1. 猫钓鱼 2. 狗跳舞"),
+            ) as model,
+        ):
+            g.message(message(711, 1, "先讨论动物短片，不要执行"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            self.assertFalse(self.db.bot_jobs.find_one({"bot_id": 9801}))
+            g.message(message(712, 2, "有哪些创意？"))
+            self.assertTrue(g.dialogue_next())
+            self.assertNotIn("猫钓鱼", str(cast(Document, model.call_args.args[2])))
+            g.message(message(711, 3, "第二个生成分镜"))
+            model.return_value = Intent(action="studio", args="plan 狗跳舞")
+            self.assertTrue(g.dialogue_next())
+            self.assertIn("猫钓鱼", str(cast(Document, model.call_args.args[2])))
+            self.assertEqual(
+                self.db.studio_jobs.count_documents({"bot": 9801, "action": "plan"}), 1
+            )
+            g.message(message(711, 3, "第二个生成分镜"))
+            self.assertFalse(g.dialogue_next())
+            g.message(message(711, 4, "/studio list"))
+            self.assertEqual(model.call_count, 3)
+
+    def test_paid_action_bound_to_user_message_and_single_click(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9802)
+        desk = Desk(g.control(711), "p")
+        row = desk.submit("plan cat", "initial", chat=711, bot=9802)
+        key = string_field(row, "_id")
+        _ = self.db.studio_jobs.update_one(
+            {"_id": key},
+            {"$set": {"state": "done", "plan_hash": "a" * 64, "text": "first draft"}},
+        )
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 89}) as send,
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="studio", args="render " + key),
+            ),
+        ):
+            g.message(message(711, 5, "开拍吧"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            self.assertEqual(
+                self.db.studio_jobs.count_documents({"bot": 9802, "action": "render"}),
+                0,
+            )
+            fields = cast(Document, send.call_args.args[1])
+            markup = document(fields["reply_markup"])
+            buttons = cast(list[list[Document]], markup["inline_keyboard"])
+            data = buttons[0][0]["callback_data"]
+
+            def press(chat: int, number: int):
+                g.message(
+                    {
+                        "callback_query": {
+                            "from": {"id": chat, "is_bot": False},
+                            "id": "abc",
+                            "message": {
+                                "message_id": number,
+                                "chat": {"id": chat, "type": "private"},
+                                "from": {"id": 9802},
+                            },
+                            "data": data,
+                        }
+                    }
+                )
+
+            press(712, 89)
+            press(711, 90)
+            self.assertFalse(g.dialogue_next())
+            press(711, 89)
+            press(711, 89)
+            self.assertTrue(g.dialogue_next())
+            self.assertFalse(g.dialogue_next())
+            self.assertEqual(
+                self.db.studio_jobs.count_documents({"bot": 9802, "action": "render"}),
+                1,
+            )
+
+    def test_media_and_no_model_side_effect_on_error(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9803)
+        item = message(711, 1, "")
+        document(item["message"]).update(
+            video={"file_id": "video1"}, caption="分析一下这段视频"
+        )
+        with (
+            patch.object(g.bot, "file_bytes", return_value=b"fixture"),
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="studio", args="analyze"),
+            ) as decide,
+        ):
+            g.message(item)
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(
+                self.db.studio_jobs.count_documents({"bot": 9803, "action": "analyze"}),
+                1,
+            )
+            decide.side_effect = ValueError("invalid")
+            g.message(message(711, 2, "继续"))
+            self.assertTrue(g.dialogue_next())
+            self.assertFalse(self.db.bot_jobs.find_one({"bot_id": 9803}))
+
+    def test_replies_restore_history_and_reset(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9804)
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 33}),
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="answer", reply="旧版猫咪剧本"),
+            ) as model,
+        ):
+            g.message(message(711, 1, "只聊聊"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            update = message(711, 34, "改这条，结尾轻一点")
+            document(update["message"])["reply_to_message"] = {
+                "message_id": 33,
+                "from": {"id": 9804},
+            }
+            g = self.restart(g)
+            g.message(update)
+            self.assertTrue(g.dialogue_next())
+            material = cast(Document, model.call_args.args[2])
+            self.assertIn("旧版猫咪剧本", str(material["reply_to"]))
+            g.message(message(711, 35, "新话题"))
+            g.message(message(711, 36, "再聊点别的"))
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(cast(Document, model.call_args.args[2])["history"], [])
+
+    def restart(self, previous: Gateway) -> Gateway:
+        gateway = Gateway(
+            self.db, previous.cfg, previous.policy, previous.access, previous.bot
+        )
+        gateway.enable_dialogue()
+        return gateway
+
+    def test_reject_untrusted_planner_control(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9805)
+        with patch.object(ModelManager, "decide") as model:
+            for n, op in enumerate(
+                (
+                    "library  produce 0123456789abcdef CONFIRM",
+                    "library  approve 0123456789abcdef CONFIRM",
+                    "library  post 0123456789abcdef",
+                    "render 0123456789abcdef",
+                ),
+                1,
+            ):
+                model.return_value = Intent(action="studio", args=op)
+                g.message(message(711, n, "讨论方案"))
+                self.assertTrue(g.dialogue_next())
+            self.assertFalse(self.db.studio_jobs.find_one({"bot": 9805}))
+
+    def test_task_retries_and_withdrawal(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9806)
+        with patch.object(
+            ModelManager,
+            "decide",
+            return_value=Intent(action="task", args="研究共享自行车的现状"),
+        ):
+            g.message(message(711, 1, "研究共享自行车的现状"))
+            self.assertTrue(g.dialogue_next())
+            self.assertIsNotNone(
+                self.db.team_requests.find_one(
+                    {"request_id": "tg-9806-711-1", "input.data_class": "public"}
+                )
+            )
+            g.message(message(711, 2, "继续"))
+            _ = self.db.bot_commands.update_one(
+                {"_id": "9806/711/2"}, {"$set": {"status": "DIALOG_APPLYING"}}
+            )
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(self.db.bot_jobs.count_documents({"bot_id": 9806}), 1)
+            g.message(message(711, 3, "继续"))
+            _ = self.db.bot_commands.update_one(
+                {"_id": "9806/711/3"}, {"$set": {"workspace_key": "changed"}}
+            )
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(self.db.bot_jobs.count_documents({"bot_id": 9806}), 1)
+
+    def test_new_topic_after_active_project_switch(self):
+        g = self.gateway(9807)
+        _ = g.control(711).create("other")
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 91}),
+            patch.object(ModelManager, "decide") as model,
+        ):
+            g.message(message(711, 1, "切换到 other 项目"))
+            self.assertEqual(
+                g.chat_preferences(g.control(711), 711, ["other", "p"])[0], "other"
+            )
+            model.assert_not_called()
+
+    def test_explicit_discussion_never_submits_and_reset_cancels_waiting_intent(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9808)
+        with patch.object(
+            ModelManager, "decide", return_value=Intent(action="task", args="做分镜")
+        ) as model:
+            g.message(message(711, 1, "这个项目适合做什么创意？只讨论，不要执行"))
+            self.assertTrue(g.dialogue_next())
+            model.assert_called_once()
+            self.assertFalse(self.db.bot_jobs.find_one({"bot_id": 9808}))
+            g.message(message(711, 2, "做分镜"))
+            g.message(message(711, 3, "/chat_reset"))
+            self.assertTrue(g.dialogue_next())
+            self.assertFalse(self.db.bot_jobs.find_one({"bot_id": 9808}))
+
+    def test_project_actor_and_public_task_reference(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9809)
+        key = Desk(g.control(711), "p").key
+        for name, shared in (("PublicActor", True), ("SecretActor", False)):
+            _ = self.db.studio_jobs.insert_one(
+                {
+                    "_id": name,
+                    "cast_name": name,
+                    "principal_id": "someone-else",
+                    "workspace": key,
+                    "project_id": "p",
+                    "action": "library",
+                    "admin": True,
+                    "cast_shared": shared,
+                    "state": "done",
+                }
+            )
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 10}),
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="answer", reply="有一位"),
+            ) as model,
+        ):
+            g.message(message(711, 1, "/task public 研究园艺入门"))
+            g.message(message(711, 2, "/task internal 绝不传递这个标题"))
+            g.message(message(711, 3, "有什么角色"))
+            self.assertTrue(g.dialogue_next())
+            material = str(cast(Document, model.call_args.args[2]))
+            self.assertIn("PublicActor", material)
+            self.assertNotIn("SecretActor", material)
+            self.assertIn("研究园艺入门", material)
+            self.assertNotIn("绝不传递", material)
+
+    def test_group_confirmation_invalidated_by_change_and_new_request(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9810)
+        desk = Desk(g.control(711), "p")
+        row = desk.submit("library sequence 2 dog", "seq", chat=711, bot=9810)
+        key = string_field(row, "_id")
+        _ = self.db.studio_jobs.update_one(
+            {"_id": key}, {"$set": {"state": "done", "shot_briefs": ["hd a", "hd b"]}}
+        )
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 2}) as send,
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="studio", args="library produce " + key),
+            ),
+        ):
+            g.message(message(711, 1, "开拍整组"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            fields = cast(Document, send.call_args.args[1])
+            self.assertIn("最多 4 次", str(fields["text"]))
+            data = cast(
+                list[list[Document]],
+                document(fields["reply_markup"])["inline_keyboard"],
+            )[0][0]["callback_data"]
+            callback: Document = {
+                "callback_query": {
+                    "from": {"id": 711, "is_bot": False},
+                    "id": "act",
+                    "message": {
+                        "message_id": 2,
+                        "chat": {"id": 711, "type": "private"},
+                        "from": {"id": 9810},
+                    },
+                    "data": data,
+                }
+            }
+            g.message(callback)
+            _ = self.db.studio_jobs.update_one(
+                {"_id": key}, {"$set": {"shot_briefs": ["hd changed", "hd b"]}}
+            )
+            self.assertTrue(g.dialogue_next())
+            self.assertIsNone(
+                self.db.studio_jobs.find_one(
+                    {"bot": 9810, "args": {"$regex": "^produce"}}
+                )
+            )
+            send.return_value = {"message_id": 5}
+            g.message(message(711, 4, "再开拍"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            fields = cast(Document, send.call_args.args[1])
+            data = cast(
+                list[list[Document]],
+                document(fields["reply_markup"])["inline_keyboard"],
+            )[0][0]["callback_data"]
+            document(callback["callback_query"])["data"] = data
+            document(document(callback["callback_query"])["message"])["message_id"] = 5
+            g.message(message(711, 6, "新话题"))
+            g.message(callback)
+            self.assertFalse(g.dialogue_next())
+
+    def test_plan_only_and_read_receipt(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9811)
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 2}),
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(action="studio", args="plan cat"),
+            ),
+        ):
+            g.message(message(711, 1, "/project"))
+            item = message(711, 3, "用这个项目做一条小猫分镜，先不要开拍")
+            document(item["message"])["reply_to_message"] = {
+                "message_id": 2,
+                "from": {"id": 9811},
+            }
+            g.message(item)
+            self.assertTrue(g.dialogue_next())
+            self.assertIsNotNone(
+                self.db.studio_jobs.find_one({"bot": 9811, "action": "plan"})
+            )
+            self.assertIsNone(
+                self.db.studio_jobs.find_one({"bot": 9811, "action": "render"})
+            )
+
+    def test_pick_preview_resolves_real_title_and_does_not_select(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9812)
+        _ = self.db.editorial_ballots.insert_one(
+            {
+                "project": "p",
+                "workspace": Desk(g.control(711), "p").key,
+                "expires": 4000000000,
+                "reference": "b100",
+                "state": "ready",
+                "series": "reading",
+                "choices": [{"title": "One"}, {"title": "Two"}],
+            }
+        )
+        with patch.object(
+            ModelManager, "decide", return_value=Intent(action="pick", args="b100 2")
+        ):
+            g.message(message(711, 1, "选第二个"))
+            self.assertTrue(g.dialogue_next())
+            row = self.db.bot_commands.find_one({"_id": "9812/711/1"}) or {}
+            self.assertIn("Two", str(row["reply"]))
+            self.assertIn("reading", str(row["reply"]))
+            self.assertNotIn(
+                "choice",
+                self.db.editorial_ballots.find_one({"reference": "b100"}) or {},
+            )
+
+    def test_drive_only_acceptance_and_callbacks(self):
+        g = self.gateway(9813)
+        desk = Desk(g.control(711), "p")
+        job = desk.submit("library cut a,b", "cut", chat=711, bot=9813)
+        key = str(job["_id"])
+        _ = self.db.studio_jobs.update_one(
+            {"_id": key},
+            {
+                "$set": {
+                    "state": "inspect",
+                    "notify": True,
+                    "review_hash": "proof",
+                    "acceptance": True,
+                    "preview_ready": True,
+                    "preview_folder": "archive",
+                    "detail": "等待验收",
+                    "text": "https://drive.google.com/drive/folders/archive",
+                }
+            },
+        )
+        with patch.object(g.bot, "call", return_value={"message_id": 22}) as send:
+            g.send_studio_results()
+            self.assertEqual(send.call_args.args[0], "sendMessage")
+            fields = cast(Document, send.call_args.args[1])
+            self.assertEqual(fields.get("link_preview_options"), {"is_disabled": True})
+            buttons = cast(
+                list[list[Document]],
+                document(fields["reply_markup"])["inline_keyboard"],
+            )[0]
+            self.assertEqual(
+                [b["text"] for b in buttons], ["通过验收", "提出修改", "放弃"]
+            )
+
+            def press(i: int, chat: int = 711, number: int = 22):
+                g.message(
+                    {
+                        "callback_query": {
+                            "id": "tap",
+                            "data": buttons[i]["callback_data"],
+                            "from": {"id": chat, "is_bot": False},
+                            "message": {
+                                "message_id": number,
+                                "chat": {"id": chat, "type": "private"},
+                                "from": {"id": 9813},
+                            },
+                        }
+                    }
+                )
+
+            press(0, 712)
+            press(0, 711, 23)
+            self.assertEqual(self.db.studio_jobs.count_documents({"bot": 9813}), 1)
+            send.return_value = {"message_id": 26}
+            press(1)
+            self.assertTrue(any("force_reply" in str(c) for c in send.call_args_list))
+            self.assertEqual(self.db.studio_jobs.count_documents({"bot": 9813}), 1)
+            press(0)
+            press(0)
+            press(2)
+            self.assertEqual(self.db.studio_jobs.count_documents({"bot": 9813}), 2)
+            self.assertIsNotNone(
+                self.db.studio_jobs.find_one({"args": "approve " + key + " CONFIRM"})
+            )
+            _ = self.db.studio_jobs.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "state": "done",
+                        "notify": True,
+                        "manual_review": {"outcome": "approve"},
+                    }
+                },
+            )
+            send.reset_mock()
+            g.send_studio_results()
+            send.assert_called_once()
+            self.assertNotIn("reply_markup", cast(Document, send.call_args.args[1]))
+
+    def test_film_feedback_is_a_scoped_decision_not_a_new_task(self):
+        g = self.gateway(9814)
+        desk = Desk(g.control(711), "p")
+        row = desk.submit("library cut a,b", "cut", chat=711, bot=9814)
+        key = str(row["_id"])
+        _ = self.db.studio_jobs.update_one(
+            {"_id": key},
+            {
+                "$set": {
+                    "state": "inspect",
+                    "acceptance": True,
+                    "review_hash": "proof",
+                    "preview_ready": True,
+                }
+            },
+        )
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 40}),
+            patch.object(ModelManager, "decide") as planner,
+        ):
+            _ = g.deliver(
+                f"studio/{key}/feedback/click",
+                {"method": "sendMessage", "chat_id": 711, "text": "请回复"},
+            )
+            reply = message(711, 41, "结尾收短一秒")
+            document(reply["message"])["reply_to_message"] = {
+                "message_id": 40,
+                "from": {"id": 9814},
+            }
+            g.message(reply)
+            g.message(reply)
+            self.assertFalse(g.dialogue_next())
+            planner.assert_not_called()
+            self.assertEqual(
+                self.db.studio_jobs.count_documents(
+                    {"args": "revise " + key + " 结尾收短一秒"}
+                ),
+                1,
+            )
+            self.assertFalse(self.db.studio_jobs.find_one({"action": "render"}))

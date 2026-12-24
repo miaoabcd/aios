@@ -328,6 +328,10 @@ def quarantine_restored_work(db: Database[Document]) -> None:
         {"$set": {"status": "RESTORED"}, "$unset": {"sv_mode": "", "sv_out": "", "sv_question": "",
                                                    "sv_answer": "", "prompt": ""}},
     )
+    _ = db.bot_commands.update_many(
+        {"dialog_epoch": {"$exists": True}},
+        {"$unset": {"offer": "", "approved_offer": "", "upload": "", "prompt": ""}},
+    )
     _ = db.editorial_ballots.update_many({"state": {"$in": ["queued", "ready", "selected", "failed", "selection_failed"]}},
                                          {"$set": {"state": "withdrawn"}, "$unset": {"notify_at": "", "selection_notify_at": ""}})
     _ = db.editorial_ballots.update_many({"state": "submitted", "$or": [
@@ -418,7 +422,7 @@ def quarantine_restored_work(db: Database[Document]) -> None:
         {"$set": {"done": True, "delivery_status": "RECONCILE_AFTER_RESTORE"}},
     )
     _ = db.bot_commands.update_many(
-        {"$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING"]}},
+        {"$or": [{"status": {"$in": ["INSTALL_QUEUED", "INSTALL_APPLYING", "MANAGE_QUEUED", "MANAGE_APPLYING", "DIALOG_QUEUED", "DIALOG_APPLYING"]}},
                  {"send_after": {"$exists": True}}]},
         {"$set": {"status": "RESTORED"}, "$unset": {"send_after": ""}},
     )
