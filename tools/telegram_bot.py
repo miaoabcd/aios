@@ -303,6 +303,10 @@ class BotRefused(ValueError):
     """Telegram explicitly confirmed this message was not accepted."""
 
 
+class FilmNotice(ValueError):
+    """Safe explanation for the owner of an acceptance card."""
+
+
 class Bot:
     def __init__(self, token: str, origin: str = "https://api.telegram.org"):
         u = urlsplit(origin)
@@ -2125,24 +2129,40 @@ class Gateway:
 
     def pending_film(self, ctl: Control, chat: int, key: str) -> Desk:
         check_running()
-        project, _ = self.chat_preferences(ctl, chat, ctl.projects())
-        desk = Desk(ctl, project)
-        row = desk.find(key)
+        # Both callers have verified the Telegram message. Resolve its original
+        # workspace under today's access policy without changing chat preferences.
+        row = self.db.studio_jobs.find_one(
+            {"_id": key, "bot": self.access.bot_id, "chat": chat,
+             "principal_id": ctl.actor.principal}
+        )
+        if not row:
+            raise PermissionError("Unknown film")
+        desk = Desk(ctl, string_field(row, "project_id"))
         if (
             not desk.library
             or not desk.can_render
-            or row.get("principal_id") != ctl.actor.principal
-            or row.get("bot") != self.access.bot_id
-            or row.get("chat") != chat
-            or row.get("epoch") != epoch()
+            or row.get("workspace") != desk.key
             or row.get("withdrawn")
-            or row.get("manual_review")
+        ):
+            raise PermissionError("Film unavailable")
+        decision = row.get("manual_review")
+        if is_document(decision):
+            if decision.get("outcome") == "approve":
+                if row["state"] == "done":
+                    raise FilmNotice("本版已通过验收并归档，无需重复操作。")
+                raise FilmNotice("本版已通过验收，归档尚未完成，无需重复操作。")
+            if decision.get("outcome") == "revise":
+                raise FilmNotice("本版已记录修改意见，未自动重拍。")
+            raise FilmNotice("本版验收已结束，待验收副本已保留。")
+        if (
+            row.get("epoch") != epoch()
+            or decision is not None
             or row.get("state") != "inspect"
             or not row.get("acceptance")
             or not row.get("preview_ready")
             or not row.get("review_hash")
         ):
-            raise PermissionError("Not awaiting acceptance")
+            raise FilmNotice("本版当前不可验收，请查看制作台的最新状态。")
         return desk
 
     def film_button(self, callback: Document) -> None:
@@ -2180,7 +2200,7 @@ class Gateway:
                     "status": "SENT",
                 }
             ):
-                raise PermissionError("Unbound action")
+                raise FilmNotice("无法核实这条消息，请使用原私聊中的最新验收卡。")
             desk = self.pending_film(self.control(chat), chat, key)
             if choice == "edit":
                 status = self.deliver(
@@ -2189,7 +2209,7 @@ class Gateway:
                         "method": "sendMessage",
                         "chat_id": chat,
                         "reply_parameters": {"message_id": number},
-                        "text": f"请回复此消息，写下对 {key} 的修改意见（1–500 字）。提交后本版结束，保留 Drive 副本，不自动重拍。回复「取消」可退出。",
+                        "text": f"请回复此消息，写下对 {desk.project} · {key} 的修改意见（1–500 字）。提交后本版结束，保留 Drive 副本，不自动重拍。回复「取消」可退出。",
                         "reply_markup": {"force_reply": True},
                     },
                 )
@@ -2213,14 +2233,16 @@ class Gateway:
                     if choice == "approve"
                     else "已提交放弃请求，保留待验收副本。"
                 )
-        except (
-            PermissionError,
-            ValueError,
-            KeyError,
-            ProjectLimitReached,
-            ResourceBusy,
-        ):
-            notice = "操作已处理或无法受理，请核对当前项目、权限和验收状态。"
+        except FilmNotice as exc:
+            notice = str(exc)
+        except PermissionError:
+            notice = "无法访问原项目或影片，请核对账号和项目权限。"
+        except (ResourceBusy, EmergencyStop):
+            notice = "制作台暂不可用，请稍后重试。"
+        except ProjectLimitReached:
+            notice = "原项目已达到限额，请联系项目管理员。"
+        except (ValueError, KeyError):
+            notice = "未能提交，请查看原项目的制作记录。"
         with suppress(ValueError):
             _ = self.bot.call(
                 "answerCallbackQuery",
@@ -2267,14 +2289,12 @@ class Gateway:
                     bot=self.access.bot_id,
                 )
                 result = f"已提交 {key} 的修改意见，等待处理。未安排重拍。"
-        except (
-            PermissionError,
-            ValueError,
-            KeyError,
-            ProjectLimitReached,
-            ResourceBusy,
-        ):
-            result = "未能记录，请核对当前项目、验收状态与权限。"
+        except FilmNotice as exc:
+            result = str(exc)
+        except PermissionError:
+            result = "无法访问原项目或影片，请核对账号和项目权限。"
+        except (ValueError, KeyError, ProjectLimitReached):
+            result = "未能记录修改意见，请查看原项目的制作记录。"
         _ = self.deliver(
             f"feedback/{chat}/{number}",
             {

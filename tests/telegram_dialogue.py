@@ -13,6 +13,35 @@ from tools.telegram_bot import Bot, Gateway
 
 
 class ConversationTests(ManagementFixture):
+    def test_video_serial_limits(self):
+        from core.emergency import epoch
+        from core.studio import StudioError
+        from tools.telegram_dialogue import Intent, review
+
+        g = self.gateway(9816)
+        ctl = g.control(711)
+        row: Document = {
+            "project": "p",
+            "dialog_epoch": epoch(),
+            "workspace_key": Desk(ctl, "p").key,
+            "principal": ctl.actor.principal,
+            "prompt": "做下一集的分镜，不要开拍",
+        }
+
+        def check(args: str) -> tuple[str, str]:
+            return review(
+                ctl, row, Intent(action="studio", args="library serial " + args)
+            )
+
+        for args in ("list", "show abc", "ideas abc", "plan abc 2 20"):
+            self.assertEqual(check(args), ("", ""))
+        row["prompt"] = "建系列"
+        for args in ("create abc", "scene abc", "cast abc"):
+            self.assertTrue(check(args)[0])
+        for args in ("produce abc", "plan abc 2 20 CONFIRM", "render abc"):
+            with self.assertRaises(StudioError):
+                _ = check(args)
+
     def gateway(self, bot_id: int) -> Gateway:
         ctl = self.control()
         desk = Desk(ctl, "p")
@@ -477,6 +506,10 @@ class ConversationTests(ManagementFixture):
             press(0, 712)
             press(0, 711, 23)
             self.assertEqual(self.db.studio_jobs.count_documents({"bot": 9813}), 1)
+            _ = g.control(711).create("other")
+            _ = self.db.bot_preferences.update_one(
+                {"_id": "9813/711"}, {"$set": {"project": "other"}}
+            )
             send.return_value = {"message_id": 26}
             press(1)
             self.assertTrue(any("force_reply" in str(c) for c in send.call_args_list))
@@ -486,7 +519,12 @@ class ConversationTests(ManagementFixture):
             press(2)
             self.assertEqual(self.db.studio_jobs.count_documents({"bot": 9813}), 2)
             self.assertIsNotNone(
-                self.db.studio_jobs.find_one({"args": "approve " + key + " CONFIRM"})
+                self.db.studio_jobs.find_one(
+                    {"project_id": "p", "args": "approve " + key + " CONFIRM"}
+                )
+            )
+            self.assertEqual(
+                g.chat_preferences(g.control(711), 711, ["other", "p"])[0], "other"
             )
             _ = self.db.studio_jobs.update_one(
                 {"_id": key},
@@ -498,10 +536,52 @@ class ConversationTests(ManagementFixture):
                     }
                 },
             )
+            press(0)
+            self.assertIn(
+                "已通过验收",
+                string_field(cast(Document, send.call_args.args[1]), "text"),
+            )
+            self.assertEqual(self.db.studio_jobs.count_documents({"bot": 9813}), 2)
             send.reset_mock()
             g.send_studio_results()
             send.assert_called_once()
             self.assertNotIn("reply_markup", cast(Document, send.call_args.args[1]))
+
+    def test_film_card_checks_live_permissions_and_original_workspace(self):
+        g = self.gateway(9815)
+        ctl = g.control(711)
+        desk = Desk(ctl, "p")
+        job = desk.submit("library cut a,b", "cut", chat=711, bot=9815)
+        key = string_field(job, "_id")
+        _ = self.db.studio_jobs.update_one(
+            {"_id": key},
+            {
+                "$set": {
+                    "state": "inspect",
+                    "acceptance": True,
+                    "preview_ready": True,
+                    "review_hash": "proof",
+                }
+            },
+        )
+        _ = self.db.bot_preferences.delete_one({"_id": "9815/711"})
+        self.assertEqual(g.pending_film(ctl, 711, key).key, desk.key)
+        for change in ({"projects": frozenset[str]()}, {"principal": "other"}):
+            actor = ctl.actor.model_copy(update=change)
+            with patch.object(ctl, "actor", actor), self.assertRaises(PermissionError):
+                _ = g.pending_film(ctl, 711, key)
+        for field, value in (
+            ("workspace", "replaced"),
+            ("withdrawn", True),
+            ("bot", 9999),
+        ):
+            _ = self.db.studio_jobs.update_one({"_id": key}, {"$set": {field: value}})
+            with self.assertRaises(PermissionError):
+                _ = g.pending_film(ctl, 711, key)
+            _ = self.db.studio_jobs.update_one(
+                {"_id": key}, {"$set": {field: job.get(field)}}
+            )
+        self.assertFalse(self.db.bot_preferences.find_one({"_id": "9815/711"}))
 
     def test_film_feedback_is_a_scoped_decision_not_a_new_task(self):
         g = self.gateway(9814)
@@ -527,6 +607,10 @@ class ConversationTests(ManagementFixture):
                 f"studio/{key}/feedback/click",
                 {"method": "sendMessage", "chat_id": 711, "text": "请回复"},
             )
+            _ = g.control(711).create("other")
+            _ = self.db.bot_preferences.update_one(
+                {"_id": "9814/711"}, {"$set": {"project": "other"}}
+            )
             reply = message(711, 41, "结尾收短一秒")
             document(reply["message"])["reply_to_message"] = {
                 "message_id": 40,
@@ -538,8 +622,11 @@ class ConversationTests(ManagementFixture):
             planner.assert_not_called()
             self.assertEqual(
                 self.db.studio_jobs.count_documents(
-                    {"args": "revise " + key + " 结尾收短一秒"}
+                    {"project_id": "p", "args": "revise " + key + " 结尾收短一秒"}
                 ),
                 1,
             )
             self.assertFalse(self.db.studio_jobs.find_one({"action": "render"}))
+            self.assertEqual(
+                g.chat_preferences(g.control(711), 711, ["other", "p"])[0], "other"
+            )

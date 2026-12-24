@@ -78,6 +78,8 @@ plan 创意 自动选材；plan text 创意 跳过选材；plan hd 创意 或 pl
 library suggest 创意、plan pick 推荐编号 序号、library actors、library actor 名字 图片编号 特征、library list/mine/drive/local/mixamo/commons/sky/poly/links 关键词、library use 条目编号 [起始秒]、超管 library motion 动作名。
 当前附件：asset 登记；analyze 分析视频；用户要求直接用附件做分镜时 first @ 创意、reference @ 创意，@ 指当前附件。已登记素材用 first 图片编号 创意、reference 图片编号,视频编号 创意、analyze 视频编号。remix 分析编号 1至3的序号 补充说明。
 library sequence 2至6的数字 [wan] [actor 演员编号] 故事 生成整组分镜。修改单个镜头也要保留组内其他镜头和原顺序，重建完整新版本。render 已完成分镜编号、library produce 分镜组编号 仅在明确要求开拍时请求确认。
+视频连续剧用 library serial，区别于图片 plan series 和文章选题。视频系列列表见 video_serials。library serial list、library serial show 系列编号、library serial ideas 系列编号 [要求] 每批给三个故事，换一批也用 ideas。library serial plan 候选批次编号 序号1至3 时长秒数6至30 [补充要求] 仅规划，使用 suggestions 对应的批次编号；没指定时长可用20秒。优先使用引用消息内的候选批次，只有一个明确系列时可用其最新候选。选故事不代表开拍。切勿猜编号。
+library serial create 本人验收成片编号 场景图片编号 系列名 | 场景风格 | 首集剧情、library serial cast 系列编号 演员卡编号,演员卡编号、library serial scene 系列编号 场景图编号 完整场景风格。缺少素材先询问。
 list 查近期；show 制作编号 查看真实进度；stop 制作编号、library halt 整组制作编号。library review [编号]、library preview/approve 编号、library revise 编号 修改意见、library reject 编号 放弃理由、library cut 编号,编号 natural、library post 编号 warm。
 多条记录可能是不同任务，优先当前引用及其后续制作编号。未完成的分镜应查询或等待，不可重复下单。"""
 
@@ -350,7 +352,41 @@ def decide(ctl: Control, row: Document) -> Intent:
         anchor = studio_item(desk, ref[0])
     items: list[Document] = []
     actors: list[Document] = []
+    serials: list[Document] = []
     if desk.enabled:
+        owner: Document = {
+            "workspace": desk.key,
+            "project_id": project,
+            "principal_id": ctl.actor.principal,
+            "action": "library",
+            "state": "done",
+        }
+        serials = list(
+            db.studio_jobs.find(
+                {**owner, "serial_root": {"$exists": True}}, {"serial_root.name": 1}
+            )
+            .sort("created", -1)
+            .limit(20)
+        )
+        if serials:
+            pending = {item["_id"]: item for item in serials}
+            batches = (
+                db.studio_jobs.find(
+                    {
+                        **owner,
+                        "serial_id": {"$in": list(pending)},
+                        "suggestions": {"$exists": True},
+                    },
+                    {"serial_id": 1, "suggestions.options.title": 1},
+                )
+                .sort("created", -1)
+                .limit(40)
+            )
+            for batch in batches:
+                if item := pending.pop(batch["serial_id"], None):
+                    item["latest_batch"] = batch
+                if not pending:
+                    break
         # Only the names and handles available in the project cast list.
         actors = list(
             db.studio_jobs.find(
@@ -477,6 +513,7 @@ def decide(ctl: Control, row: Document) -> Intent:
         "current_boards": boards,
         "studio": items,
         "actors": actors,
+        "video_serials": serials,
         "attachment": row.get("media"),
         "current": row["prompt"],
     }
@@ -517,6 +554,7 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
             ["list"],
         )
         and args.split()[:2] != ["library", "sequence"]
+        and args.split()[:2] != ["library", "serial"]
     ):
         raise StudioError("已按要求暂停在开拍前，未提交制作。")
     if action == "use":
@@ -591,6 +629,13 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                 raise StudioError("请明确操作对象。")
             if op == "motion" or op == "share-actor":
                 ctl.admin()
+            if op == "serial":
+                verb = rest.partition(" ")[0]
+                if verb in ("list", "show", "ideas", "plan"):
+                    return "", ""
+                if verb in ("create", "cast", "scene"):
+                    return "更新个人视频系列，已有分镜和成片保留。\n" + rest, args
+                raise StudioError("请指定要查看或更新的系列、选题或分镜。")
             if op in LIBRARY_READ or not op:
                 return "", ""
             if op not in LIBRARY_CONFIRM:
@@ -655,7 +700,7 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                     "\n" + str(target.get("text", "")).split(" CONFIRM")[0][:1600]
                 )
                 return (
-                    f"确认计费制作 · {key}\n{description}\n仅申请 G4，获配后计费。{fee}视频上传项目 Drive 待验收，人工通过后归档。图片按筛选结果交付。",
+                    f"确认计费制作 · {key}\n{description}\n按项目算力配置申请，获配后计费。{fee}视频上传项目 Drive 待验收，人工通过后归档。图片按筛选结果交付。",
                     digest(
                         [
                             binding.model_dump(),
@@ -665,6 +710,7 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                                     "plan_hash",
                                     "inputs_hash",
                                     "shot_briefs",
+                                    *(("episode",) if "episode" in target else ()),
                                     "args",
                                     "epoch",
                                 )
