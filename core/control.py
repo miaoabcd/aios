@@ -621,6 +621,14 @@ class Control:
                     if staff.review_rounds and staff.review_rounds > cfg.article_review_limits.get(key, self.policy.max_rounds):
                         raise ValueError("长文审核轮数超过此工作区的部署上限。")
                     duties = [(staff.writer, {"operator"}), (staff.fact_checker, {"operator", "researcher"})]
+                    if scout := staff.post_research:
+                        reader = self.policy.agents.get(scout.worker)
+                        binding = cfg.project_tools.get(project, {}).get(product.browser or "")
+                        if (not reader or reader.engine != "gemini" or "public" not in reader.data_classes
+                                or not roster.allows_model(scout.worker, reader)
+                                or not isinstance(binding, BrowserBinding) or binding.persistent or binding.display is not None):
+                            raise ValueError("Post research requires a public Gemini reader and a disposable headless browser")
+                        duties.append((scout.worker, {"researcher"}))
                     if staff.designer:
                         duties.append((staff.designer, {"architect"}))
                     for name, required in duties:

@@ -4,6 +4,7 @@ import hashlib
 import json
 import tempfile
 from collections.abc import Sequence
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
@@ -19,6 +20,7 @@ from core.documents import Document, document, string_field
 from core.emergency import EmergencyStop, check_running, epoch
 from core.identifiers import Name
 from core.project_schedules import DailySchedule
+from core.research_reader import read_research
 from core.resources import private_resource_dir, reserve_resources
 from core.team_policy import PolicyModel
 from core.tool_receipts import audited, observations
@@ -161,20 +163,23 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ser
         if epoch() != started:
             raise EmergencyStop("Research predates stop")
 
+    text_reader = bool(research.worker and registry.policy.agents[worker].engine == "gemini")
     with monitor_cancellation(running):
         if research.worker:
             team.budget.model_policy().check_data("public")
-            registry.ensure_browser(worker, browser, tool, team.ctx.artifact_root, cfg.timeout,
-                                    resource_root=cfg.resource_root)
+            if not text_reader:
+                registry.ensure_browser(worker, browser, tool, team.ctx.artifact_root, cfg.timeout,
+                                        resource_root=cfg.resource_root)
         else:
             ctl.refresh_browser_workers(project, request, task.model_copy(update={"assignments": {"operator": worker}}))
-        if not registry.resource_verified(worker, browser, tool):
+        if not text_reader and not registry.resource_verified(worker, browser, tool):
             raise ValueError("Unverified project browser")
         with (
             ctl.skill_library(project).require(research.skill, research.sha256) as skills,
             reserve_resources(cfg.resource_root, [browser], team.ctx.run_id),
-            registry.allocate(worker, "operator", "public", requested,
-                              operation=request + "/" + uuid4().hex) as agent,
+            (nullcontext(None) if text_reader else registry.allocate(
+                worker, "operator", "public", requested, operation=request + "/" + uuid4().hex,
+            )) as agent,
         ):
             # Only the pinned package can supply project evidence, never the browser or model.
             excluded = {s.get("material_key") for s in skipped}
@@ -193,7 +198,11 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ser
             output.mkdir(mode=0o700)
             end = datetime.now(timezone.utc).replace(microsecond=0)
             start = end - timedelta(days=research.days)
-            prompt = {
+            navigation = (
+                "Request BOTH exact URLs through the reader protocol. " if text_reader else
+                "Directly call browser_navigate on BOTH URLs exactly as returned, then inspect the pages. Use browser_snapshot for evidence. "
+            )
+            prompt: Document = {
                 "role": "operator", "stage": "pitch_research", "topic": spec.topic, "project_skills": skills.guides,
                 "window_start_utc": start.isoformat(), "window_end_utc": end.isoformat(),
                 "target": research.pool_size, "minimum": spec.candidate_count or 3,
@@ -206,8 +215,7 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ser
                     "a separate dated attention signal and its scope, and the reader's dilemma. "
                     "The signal must explicitly cover that same development and cannot predate it. "
                     "Reject general discussion of the underlying concern as proof of attention to a specific event. "
-                    "Directly call browser_navigate on BOTH URLs exactly as returned, then inspect the pages. "
-                    "Use browser_snapshot for evidence. Exclude inaccessible pages and duplicates. "
+                    f"{navigation}Exclude inaccessible pages and duplicates. "
                     "Use ISO timestamps with offsets, or exactly YYYY-MM-DD for a UTC date without a known time. "
                     "Both the development and the signal must fall within the window. Return fewer if evidence runs out. "
                     "Return only JSON matching response_schema."
@@ -217,12 +225,19 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ser
             args = (*tool.args, "--research-only",
                     "--scheduler-run", team.ctx.run_id, "--output-dir", str(output))
             server = audited(StdioTool(tool.command, args, tool.env), audit)
-            reply = run_turn(agent, json.dumps(prompt, ensure_ascii=False), work, job / "logs",
-                             team.ctx.worker_path, team.timeout, model, {browser.replace(":", "-"): server},
-                             effort=effort, response_schema=Findings.model_json_schema() if agent.engine == "claude" else None)
             minimum = max(0, (spec.candidate_count or 3) - len(cards))
-            events = research_result(reply, audit, browser, start, end, minimum, research.pool_size,
-                                     skipped=skipped)
+
+            def accept(result: WorkerReply) -> list[Document]:
+                return research_result(result, audit, browser, start, end, minimum, research.pool_size, skipped=skipped)
+
+            if agent is None:
+                prompt["role"] = "researcher"
+                events = read_research(registry, worker, server, job, team.timeout, prompt, accept)
+            else:
+                reply = run_turn(agent, json.dumps(prompt, ensure_ascii=False), work, job / "logs",
+                                 team.ctx.worker_path, team.timeout, model, {browser.replace(":", "-"): server},
+                                 effort=effort, response_schema=Findings.model_json_schema() if agent.engine == "claude" else None)
+                events = accept(reply)
             return {"start": start.isoformat(), "end": end.isoformat(), "worker": worker,
                     "model": model, "effort": effort, "skill": research.skill, "sha256": research.sha256,
                     "events": events, **({"materials": cards} if cards else {})}

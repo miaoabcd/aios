@@ -76,7 +76,7 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
         "project": ctx.project_id, "purpose": brief.get("purpose"), "workers": workers,
         "products": [p.names[0] for p in catalog.products],
         "pitch_skills": {p.names[0]: p.pitch_skill.skill for p in catalog.products if p.pitch_skill and include_skill_catalog},
-        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=({"stage_skills", "stage_instructions", "required_polish"} if not include_skill_catalog else {"stage_instructions"} if model_grade else None))
+        "editorial_teams": {p.names[0]: p.editorial.model_dump(exclude_none=True, exclude=({"stage_skills", "stage_instructions", "required_polish", "post_research"} if not include_skill_catalog else {"stage_instructions"} if model_grade else None))
                             for p in catalog.products if p.editorial},
         "product_folders": {p.names[0]: p.delivery_subfolder for p in catalog.products if p.delivery_subfolder},
         "product_parents": {p.names[0]: p.delivery_parent for p in catalog.products if p.delivery_parent},
@@ -119,6 +119,8 @@ def overview_text(view: Document) -> str:
         lines.append(f"• {product}由主控使用 {skill} 策划候选题。")
     for product, team in document(view.get("editorial_teams", {})).items():
         staff = document(team)
+        if is_document(scout := staff.get("post_research")):
+            lines.append(f"• {product}由 {scout['worker']} 独立调研选题，交给撰稿人核实。")
         if staff.get("article_bundle"):
             lines.append(f"• {product}通过审核后按标题建目录，随文交付来源说明中的独立文本附件。")
         elif staff.get("article_title_filenames"):

@@ -35,7 +35,13 @@ class PinnedSkill(PolicyModel):
 RequiredPolish = PinnedSkill
 
 
+class PostResearch(PolicyModel):
+    worker: Name
+    skills: tuple[SkillName, ...] = Field(min_length=1, max_length=16)
+
+
 class EditorialTeam(PolicyModel):
+    post_research: PostResearch | None = Field(default=None, exclude_if=_absent)
     writer: Name
     fact_checker: Name
     archive_rejected: bool = False
@@ -69,6 +75,10 @@ class EditorialTeam(PolicyModel):
         if (self.post_character_limit or self.source_index_name) and not self.review_each_post:
             raise ValueError("Post limits and the batch index require per-item review")
         members = [self.writer, self.fact_checker, *([self.designer] if self.designer else [])]
+        if self.post_research:
+            if not self.review_each_post:
+                raise ValueError("Independent topic selection needs per-post review")
+            members.append(self.post_research.worker)
         if len(set(members)) != len(members):
             raise ValueError("Editorial stages require distinct workers")
         return self
@@ -126,6 +136,10 @@ class ProjectProduct(PolicyModel):
             if set(task.assignments) - set(members):
                 raise ProductConflict("所选角色与该成品的制作流程不符。")
             members.update(task.assignments)
+        if self.editorial.post_research and (
+            self.editorial.post_research.worker in members.values() or task.data_class != "public" or task.account_reads
+        ):
+            raise ProductConflict("独立选题只支持公开资料，且选题人不能兼任作者或审核员。")
         if len(set(members.values())) != len(members):
             raise ProductConflict("撰稿、审核和设计须使用不同的 Worker。")
         return TeamRequest.model_validate({**task.model_dump(), "mode": "editorial", "kind": "browser",

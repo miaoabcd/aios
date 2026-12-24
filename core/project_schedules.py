@@ -398,9 +398,10 @@ def schedule(
                         agent = ctl.policy.agents.get(worker)
                         roster = ProjectWorkers.load(ctl.db, project, ctl.context(project).project)
                         if (worker in spec.task.assignments.values() or not agent or not agent.enabled
-                                or "operator" not in agent.roles or "public" not in agent.data_classes
+                                or ("researcher" if agent.engine == "gemini" else "operator") not in agent.roles
+                                or "public" not in agent.data_classes
                                 or not roster.includes(worker) or not roster.allows_model(worker, agent)):
-                            raise ScheduleConflict("请选择与写作团队不同、可处理公开资料的项目浏览器 Worker。")
+                            raise ScheduleConflict("请选择独立且可处理公开资料的浏览器 Worker 或 Gemini 调研 Worker。")
                     if spec.topic is not None:
                         allowed = ProjectProducts.load(ctl.db, string_field(scope, "workspace")).topic_series
                         if allowed is not None and name not in allowed:

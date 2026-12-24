@@ -18,7 +18,12 @@ from pydantic import SecretStr
 from core.agent_registry import Registry
 from core.documents import Document, document, load_document, string_field
 from core.google_drive import Drive, DriveError, DriveProject, OAuthGrant
-from core.project_products import EditorialTeam, ProjectProduct, RequiredPolish
+from core.project_products import (
+    EditorialTeam,
+    PostResearch,
+    ProjectProduct,
+    RequiredPolish,
+)
 from core.project_skills import Package, ProjectSkills, active_skills
 from core.project_workers import ProjectWorkers
 from core.team_policy import Agent, TeamRequest
@@ -176,6 +181,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         linked: bool = False,
         polish: str = "",
         expire_checks: bool = False,
+        scout: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -201,6 +207,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         required = RequiredPolish(skill=package.name, sha256=package.checksum()) if polish else None
         member = EditorialTeam(
             writer="claude", language="Italian",
+            post_research=PostResearch(worker="reader", skills=("trends",)) if scout else None,
             stage_instructions={"architect": "Use field journal artwork."},
             post_character_limit=250 if linked else 500 if per_post else None,
             post_format="x_with_source" if linked else None,
@@ -306,6 +313,10 @@ class EditorialRuntimeTests(CollaborationFixture):
             material = load_document(prompt)
             stage = string_field(material, "stage")
             stages.append(stage)
+            if scout:
+                self.assertEqual("selected_topics" in material, stage == "draft-1")
+                if stage == "draft-1":
+                    self.assertEqual(document(material["selected_topics"])["worker"], "reader")
             if expire_checks and stage in ("draft-1", "draft-polished-1"):
                 # Simulate each worker's resource check expiring mid-workflow.
                 fresh.return_value = False
@@ -698,6 +709,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                                           {"$set": {"evidence.input_artifacts.fact-check-posts-1": "mismatch"}})
         with self.assertRaisesRegex(RecoveryError, "matching browser review"):
             _ = team.result()
+
+    def test_preselection_precedes_only_first_draft(self):
+        with patch("workflows.collaboration.read_research", return_value=[{"event": "test"}]) as reader:
+            _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True, polish="required", scoped_skills=True, scout=True)
+            reader.assert_called_once()
 
     def test_short_posts_require_independent_approval(self):
         team = self.run_edition(long=False)
