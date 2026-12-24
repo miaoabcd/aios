@@ -240,6 +240,7 @@ class DeskTests(ManagementFixture):
                     desk.scope, {"$set": {"state": "done", "plan_hash": "verified"}}
                 )
                 page.get_by_role("button", name="确认开拍（计费）").click()
+                expect(page.get_by_text("将按分镜所列方式计费。", exact=False)).to_be_visible()
                 self.assertEqual(self.db.studio_jobs.count_documents(desk.scope), 1)
                 page.get_by_role("button", name="确认开拍", exact=True).click()
                 page.get_by_role("button", name="停止制作").click()

@@ -10,13 +10,63 @@ from api.main import application
 from core.control import Access
 from core.documents import load_document
 from core.model_manager import ModelManager, WaitingMaster
-from core.team_policy import Management, Proposal
+from core.team_policy import Agent, Management, Proposal, digest
 from tests.control_runtime import ManagementFixture
 from tests.team_runtime import provider
 from tools.hermes_team import ManagementCall
 
 
 class CodexMasterTests(ManagementFixture):
+    def test_worker_changes_keep_verified_master_selections(self):
+        policy = Management.model_validate(
+            {
+                "version": "test",
+                "primary": "primary",
+                "approved_fallback": "alternate",
+                "agents": {},
+                "profiles": {
+                    name: {
+                        "auth": "claude_cli",
+                        "provider": "claude",
+                        "model": "claude-base",
+                        "quota_group": "a",
+                        "claude_executable": "/opt/claude",
+                    }
+                    for name in ("primary", "alternate")
+                },
+            }
+        )
+        manager = ModelManager(self.db, policy)
+        legacy = digest(["claude-cli-model", policy.fingerprint(), "primary"])
+        _ = self.db.model_selection.insert_one({"_id": legacy, "model": "claude-old"})
+        self.assertEqual(manager.profile("primary").model, "claude-old")
+        _ = self.db.model_selection.update_one(
+            {"_id": manager.model_override_key("primary")},
+            {"$set": {"model": "claude-tested"}},
+            upsert=True,
+        )
+        _ = self.db.model_selection.insert_one(
+            {"_id": manager.selection_key(), "profile": "alternate"}
+        )
+        agent = Agent(
+            engine="codex",
+            home=self.root / "extra",
+            roles=frozenset({"researcher"}),
+            max_calls=10,
+            max_concurrent=1,
+        )
+        changed = policy.model_copy(update={"agents": {"extra": agent}})
+        updated = ModelManager(self.db, changed)
+        self.assertNotEqual(changed.fingerprint(), policy.fingerprint())
+        self.assertEqual(updated.profile("primary").model, "claude-tested")
+        self.assertEqual(updated.profile("alternate").model, "claude-base")
+        self.assertEqual(updated.selection().get("profile"), "alternate")
+        other = changed.model_copy(update={"version": "other"})
+        self.assertEqual(
+            ModelManager(self.db, other).profile("primary").model, "claude-base"
+        )
+        self.assertFalse(ModelManager(self.db, other).selection())
+
     fixture: ClassVar[str] = """#!/usr/bin/python3
 import json, os, pathlib, sys
 assert sys.argv[1] == "app-server"
@@ -130,7 +180,9 @@ for line in sys.stdin:
                 )
             )
             self.assertEqual((login / "auth.json").read_text(), "fixture")
-            self.assertEqual((login / "config.toml").read_text(), 'model_reasoning_effort = "xhigh"')
+            self.assertEqual(
+                (login / "config.toml").read_text(), 'model_reasoning_effort = "xhigh"'
+            )
             with self.assertRaises(WaitingMaster):
                 _ = manager.decide(
                     "restricted",

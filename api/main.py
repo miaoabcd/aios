@@ -585,10 +585,9 @@ def application(
     @app.get("/models")
     def models(project: str, control: Annotated[Control, Depends(session)]) -> Document:
         _ = control.scope(project)
-        fingerprint = policy.fingerprint()
-        selection = db.model_selection.find_one({"_id": fingerprint}) or {}
         profiles: list[Document] = []
         manager = ModelManager(db, policy)
+        selection = manager.selection()
         for name in policy.profiles:
             profile = manager.profile(name)
             health = db.model_health.find_one(
@@ -712,7 +711,7 @@ def application(
         ):
             raise ValueError("A fresh successful model probe is required")
         _ = db.model_selection.update_one(
-            {"_id": policy.fingerprint()},
+            {"_id": manager.selection_key()},
             {"$set": {"profile": name, "selected_by": control.actor.principal}},
             upsert=True,
         )

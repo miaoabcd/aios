@@ -29,7 +29,7 @@ def project_overview(db: Database[Document], ctx: RequestContext, policy: Manage
     ]
     settings = ProjectModels.load(db, key)
     manager = ModelManager(db, policy)
-    selection = db.model_selection.find_one({"_id": policy.fingerprint()}, {"profile": 1}) or {}
+    selection = manager.selection()
     primary = selection.get("profile", policy.primary)
     masters: Document = {}
     for name in (policy.primary, policy.approved_fallback):

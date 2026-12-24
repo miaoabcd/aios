@@ -353,11 +353,25 @@ class ModelManager:
         self.budget: ProjectBudget | None = budget
         self.principal: str | None = principal
 
+    def selection_key(self) -> str:
+        # Only planning preferences survive roster changes. Health and execution
+        # authorization remain tied to the complete policy fingerprint.
+        scope = self.policy.model_copy(update={"agents": {}})
+        return digest(["planning-selection-v2", scope.fingerprint()])
+
+    def _selection(self, key: str, legacy: str) -> Document:
+        return (
+            self.db.model_selection.find_one({"_id": key})
+            or self.db.model_selection.find_one({"_id": legacy})
+            or {}
+        )
+
+    def selection(self) -> Document:
+        return self._selection(self.selection_key(), self.policy.fingerprint())
+
     def model_override_key(self, name: str) -> str:
         auth = self.policy.profiles[name].auth
-        return digest(
-            [auth.replace("_", "-") + "-model", self.policy.fingerprint(), name]
-        )
+        return digest([auth.replace("_", "-") + "-model", self.selection_key(), name])
 
     def profile(self, name: str, candidate: str | None = None) -> Profile:
         profile = self.policy.profiles[name]
@@ -366,9 +380,14 @@ class ModelManager:
                 raise ValueError("Model ID editing requires a native CLI profile")
             return profile
         if candidate is None:
-            saved = self.db.model_selection.find_one(
-                {"_id": self.model_override_key(name)}
+            legacy = digest(
+                [
+                    profile.auth.replace("_", "-") + "-model",
+                    self.policy.fingerprint(),
+                    name,
+                ]
             )
+            saved = self._selection(self.model_override_key(name), legacy)
             if not saved:
                 return profile
             candidate = string_field(saved, "model")
@@ -501,7 +520,7 @@ class ModelManager:
         history: list[Document] | None = None,
     ) -> T:
         plan = self.policy
-        selected = self.db.model_selection.find_one({"_id": plan.fingerprint()}) or {}
+        selected = self.selection()
         first = str(selected.get("profile", plan.primary or "")) or None
         if first not in (plan.primary, plan.approved_fallback):
             raise WaitingMaster("Master selection is outside the approved policy")

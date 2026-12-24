@@ -3,6 +3,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from textwrap import dedent
 from unittest.mock import patch
 
@@ -22,6 +23,18 @@ from workers.team_turn import run_turn
 
 
 class GeminiConfigurationTests(ManagementFixture):
+    def test_subscription_transport_only_binds_the_fixed_hosts(self):
+        from workers.native_runtime import agy_transport
+
+        args: list[str] = []
+        with ExitStack() as stack, patch("workers.native_runtime._bind_origin") as bind:
+            runner = agy_transport(stack, self.root, args, 25)
+            self.assertEqual(
+                [call.args[4:] for call in bind.call_args_list],
+                [(host, 443, False, 25) for host in ag.HOSTS],
+            )
+            self.assertEqual(runner[runner.index("sites")+1:], [*(h+":443" for h in ag.HOSTS), "--", "/opt/agy"])
+
     def test_gemini_only_uses_approved_subscription_transport(self):
         agent = Agent.model_validate(
             {"engine": "gemini", "home": self.root / "worker", "roles": ["researcher"]}

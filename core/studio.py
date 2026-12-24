@@ -50,9 +50,7 @@ HELP = """项目制作台
 /studio show <编号> 查看完整结果
 /studio stop <制作编号> 停止排队或制作
 只提交可以交给项目模型的公开素材，上传上限 20 MiB。"""
-CONFIRM = (
-    "/studio render <分镜编号> CONFIRM 确认开拍，会持续等待算力，成功分配后会计费。"
-)
+CONFIRM = "/studio render <分镜编号> CONFIRM 确认计费制作，请先核对分镜和计费说明。"
 
 
 class StudioError(ValueError):

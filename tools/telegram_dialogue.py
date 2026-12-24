@@ -512,6 +512,9 @@ def decide(ctl: Control, row: Document) -> Intent:
         "recent_tasks": tasks,
         "current_boards": boards,
         "studio": items,
+        "studio_plan_modes": str(desk.profile.get("plan_modes", ""))[:600]
+        if desk.enabled
+        else "",
         "actors": actors,
         "video_serials": serials,
         "attachment": row.get("media"),
@@ -699,8 +702,11 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                 description += (
                     "\n" + str(target.get("text", "")).split(" CONFIRM")[0][:1600]
                 )
+                charge = target.get("billing_notice")
+                if not isinstance(charge, str) or not charge.strip():
+                    charge = "按项目算力配置申请，获配后计费。" + fee
                 return (
-                    f"确认计费制作 · {key}\n{description}\n按项目算力配置申请，获配后计费。{fee}视频上传项目 Drive 待验收，人工通过后归档。图片按筛选结果交付。",
+                    f"确认计费制作 · {key}\n{charge}\n{description}\n视频上传项目 Drive 待验收，人工通过后归档。图片按筛选结果交付。",
                     digest(
                         [
                             binding.model_dump(),
@@ -709,6 +715,11 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                                 for k in (
                                     "plan_hash",
                                     "inputs_hash",
+                                    *(
+                                        ("billing_notice",)
+                                        if "billing_notice" in target
+                                        else ()
+                                    ),
                                     "shot_briefs",
                                     *(("episode",) if "episode" in target else ()),
                                     "args",

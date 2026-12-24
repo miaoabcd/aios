@@ -151,6 +151,14 @@ def _transport(args: list[str]) -> list[str]:
     return ["/usr/bin/python3", "-I", "/opt/transport.py"]
 
 
+def agy_transport(stack: ExitStack, root: Path, args: list[str], timeout: float) -> list[str]:
+    """Attach only the fixed Antigravity subscription origins to an isolated runtime."""
+    _proxy_env(args)
+    for index, host in enumerate(antigravity.HOSTS):
+        _bind_origin(stack, root, args, index, host, 443, False, timeout)
+    return [*_transport(args), "sites", *(h + ":443" for h in antigravity.HOSTS), "--", "/opt/agy"]
+
+
 @contextmanager
 def _agy_runtime(exe: Path, timeout: float) -> Generator[Callable[[list[str]], list[str]], None, None]:
     # Only the controller-supplied text enters this namespace. Neither a persistent
@@ -164,10 +172,7 @@ def _agy_runtime(exe: Path, timeout: float) -> Generator[Callable[[list[str]], l
         args += ["--dir", "/job", "--ro-bind", str(exe), "/opt/agy"]
         for login, name in zip(logins, antigravity.LOGIN_FILES, strict=True):
             args += ["--ro-bind", str(login), "/home/desktop/" + name]
-        _proxy_env(args)
-        for index, host in enumerate(antigravity.HOSTS):
-            _bind_origin(stack, root, args, index, host, 443, False, timeout)
-        runner = [*_transport(args), "sites", *(h + ":443" for h in antigravity.HOSTS), "--", "/opt/agy"]
+        runner = agy_transport(stack, root, args, timeout)
 
         def wrap(command: list[str]) -> list[str]:
             if command[0] != "agy":

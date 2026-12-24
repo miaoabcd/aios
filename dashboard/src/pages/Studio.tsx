@@ -327,11 +327,12 @@ export function Studio() {
                               await confirm({
                                 title: "确认开拍 " + job.id + "？",
                                 body:
-                                  "将持续等待可用算力，成功分配后消耗计费额度。请先核对分镜。" +
+                                  "将按分镜所列方式计费。请先核对制作方案和费用。\n" +
+                                  job.detail +
+                                  "\n" +
                                   (job.action === "first" ||
                                   job.action === "reference"
-                                    ? "将向云端制作服务提交处理后的素材。" +
-                                      job.detail
+                                    ? "将向云端制作服务提交处理后的素材。"
                                     : "") +
                                   data.help.split("\n").at(-1),
                                 action: "确认开拍",

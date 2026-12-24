@@ -238,6 +238,8 @@ git check-ignore -v -- .env
 
 Hermes 使用 Claude CLI 或 Codex CLI 规划任务时，主模型和备用模型的推理强度（effort）均为 `medium`。在终端单独启动 CLI 时，仍按该用户自己的设置运行。Hermes 与 Worker 使用独立的配置目录，可以复用宿主账号登录。
 
+新增、删除或修改 Worker 时，控制台保存的主备选择和已验证的 CLI 规划模型保持不变。部署策略版本和规划配置仍用于隔离选择记录。升级前的旧记录只在原策略下兼容读取，升级后请在调整名册前重新验证并保存一次原有的自定义选择。
+
 **Worker 的 CLI 登录过期怎么办？** 使用宿主登录的 Claude、Codex Worker 平时直接执行。只有 CLI 在开始工作前明确报告令牌过期时，AIOS 才尝试续期。续期成功后自动重试当前调用一次，沿用原任务、模型和推理强度。多个 Worker 共用一份登录时，只需一个实例续期。普通网页的登录失效、限流或 Google Drive 授权问题各自处理。
 
 若续期失败或重试仍提示过期，任务停在 `waiting_worker`。已接入 Telegram 的项目超管会收到私聊，包含 CLI 名称、项目和任务 ID。部署者应使用运行 AIOS 服务的系统账号检查对应 CLI，必要时运行 `claude auth login` 或 `codex login`。登录恢复后，由任务所有者在控制台恢复原任务。有权限操作原任务的 Telegram 用户也可发送 `/resume RUN_ID`。请勿把登录令牌发给 Bot。

@@ -13,6 +13,36 @@ from tools.telegram_bot import Bot, Gateway
 
 
 class ConversationTests(ManagementFixture):
+    def test_studio_provider_quote_bound_to_confirmation(self):
+        from core.emergency import epoch
+        from tools.telegram_dialogue import Intent, review
+
+        ctl = self.gateway(9817).control(711)
+        desk = Desk(ctl, "p")
+        row: Document = {
+            "project": "p",
+            "dialog_epoch": epoch(),
+            "workspace_key": desk.key,
+            "principal": ctl.actor.principal,
+            "prompt": "开拍",
+        }
+        key = string_field(desk.submit("plan cat", "initial"), "_id")
+        intent = Intent(action="studio", args="render " + key)
+        jobs = self.db.studio_jobs
+        _ = jobs.update_one(
+            {"_id": key}, {"$set": {"state": "done", "plan_hash": "a" * 64}}
+        )
+        original, stamp = review(ctl, row, intent)
+        self.assertIn("获配后计费", original)
+        _ = jobs.update_one(
+            {"_id": key}, {"$set": {"billing_notice": "按秒计费，不补拍。"}}
+        )
+        revised, updated = review(ctl, row, intent)
+        self.assertIn("按秒计费", revised)
+        self.assertNotIn("获配后计费", revised)
+        self.assertNotIn("断点续算", revised)
+        self.assertNotEqual(stamp, updated)
+
     def test_video_serial_limits(self):
         from core.emergency import epoch
         from core.studio import StudioError
