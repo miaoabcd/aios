@@ -390,7 +390,7 @@ binding=(--config secrets/controller.json --project demo --account A --reference
 "${vault[@]}" verify "${binding[@]}"
 ```
 
-**轮换和撤销。** 初始化更高版本，然后按引用运行 `rotate`。中断后可用 `status` 查看版本，并以相同目标版本重试。保留旧密钥，直至相关凭证全部轮换并通过验证，且旧备份已有独立的密钥备份。
+**轮换和撤销。** 初始化更高版本，然后按引用运行 `rotate`。中断后可用 `status` 查看版本，并以相同目标版本重试。保留旧密钥，直至相关凭证全部轮换并通过验证。
 
 ```bash
 "${vault[@]}" init-key 2
@@ -400,7 +400,7 @@ binding=(--config secrets/controller.json --project demo --account A --reference
 
 确定停用该凭证时，执行 `"${vault[@]}" revoke "${binding[@]}"`。这会清除该引用的本地密文，后续读取会失败。需要重新录入时使用新引用。外部平台上的令牌另由该平台撤销。
 
-**备份与恢复。** 随 MongoDB 备份保留 `credentials`，将对应版本的密钥存入独立的加密备份。恢复到隔离环境后，先恢复密文，再以原版本名和权限恢复密钥，运行 `verify`。旧数据库备份反映备份时的状态，恢复后应核对其后的撤销记录再启用账号。
+**凭证与恢复。** 密钥、`credentials` 密文、令牌和浏览器会话均不备份、不进入 Git。当前单机部署停用整库快照。异机恢复列入[原第 15 项](Local_Acceptance_and_Deployment.md#remaining-work)，重建时按最新权限重新登记账号并授权。
 
 以下集成测试在独立目录生成测试密钥，使用认证 MongoDB 及 `mongodump`、`mongorestore` 复验恢复，并从协作 Worker 的 Bubblewrap 环境检查密钥和数据库连接信息的可见性。固定补丁流水线和协作 Worker 均使用 `workers.native_runtime` 的隔离挂载。通用网站与 API 的真实账号接入和验收安排在未来升级。
 

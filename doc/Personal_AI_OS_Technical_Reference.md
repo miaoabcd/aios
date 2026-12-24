@@ -601,7 +601,7 @@ def finish(task_id, owner, fence, verified_result_ref):
 - 事件消费按未处理状态或稳定游标扫描，周期性全量对账以发现遗漏，不仅依赖时间戳。
 - 先持久化 execution intent，再启动 CLI；结果先落盘并校验，再更新执行记录，最后更新任务。任何一步中断都由 reconcile 修复；不假设跨集合原子提交。
 - MongoDB 不可用时 fail closed：停止新任务和高风险工具授权，已有任务在租约失效时停止。
-- 大日志和截图放文件系统；文档只保存摘要及引用，避免超过 BSON 16 MiB 限制。审计日志独立写入权限及外部备份；单机库管理员仍可修改记录。
+- 大日志和截图放文件系统；文档只保存摘要及引用，避免超过 BSON 16 MiB 限制。审计日志使用独立写入权限，非秘密记录的异机备份列入第 15 项。单机库管理员仍可修改记录。
 
 <a id="ref-6-5"></a>
 
@@ -1142,7 +1142,7 @@ permissions:
 | `aios-orchestrator.service`、`aios-worker.service` | 调度恢复、提交到期的项目定时计划、领取并执行任务、处理待交付文档 |
 | `aios-telegram.service` | 私聊白名单、命令、任务回执和结果 |
 | `aios-desktop.service`、`aios-novnc.service` | 按部署配置启用的虚拟桌面与远程查看；控制台接管也可按需启动查看进程 |
-| `aios-health.timer`、`aios-backup.timer` | 触发健康检查和定时备份 |
+| `aios-health.timer`、`aios-backup.timer` | 分别触发健康检查和可选定时备份 |
 
 单元由 [tools/services.py](../tools/services.py) 按仓库和环境文件的绝对路径生成。Worker 单元的启动入口为 `tools.services run worker`；硬资源约束能否生效还取决于宿主 cgroup 的委派。部署命令见[常驻服务](Local_Acceptance_and_Deployment.md#启动常驻服务)。
 
@@ -1181,9 +1181,11 @@ journalctl --user -u aios-worker.service -n 100 --no-pager
 
 #### 备份与恢复
 
-健康维护和定时备份复用 `preflight_backup`。每 15 分钟的健康维护检查备份源，不进入停写窗口。备份前和停写后的实际复制分别发现可重建内容。受管项目只在设置与工作区内检查 Python 环境、安装记录与缓存标记。快照记录跳过的目录、解释器链接及包版本，恢复时不套用当前排除规则。预检连续失败与自动快照运行失败在私有状态目录留下待发标记，Bot 通过投递账本向当前 Telegram 超管提醒。详见[备份与恢复](Local_Acceptance_and_Deployment.md#急停备份与恢复)。
+当前单机部署保留健康维护，屏蔽同机自动快照，并在健康服务中取消 `AIOS_BACKUP_FILES` 以跳过预检。只有经人工核对的非秘密配置进入私有项目 Git。备份工具会转储整个数据库，无法保证排除凭据，当前部署不运行。异机恢复范围见[原第 15 项](Local_Acceptance_and_Deployment.md#remaining-work)。
 
-单机部署通过 `tools.services` 的定时备份协调应用写入者。备份包包含该 MongoDB 数据库、清单列出的配置、项目和成果，以及按数据库登记的受管项目。在维护窗口内复制文件并记录摘要，再归档数据库。退出维护后从磁盘复核定时快照，保留最近的已验证恢复点。凭证库密钥由部署者另行加密保管。
+启用快照时，健康维护和定时备份复用 `preflight_backup`。每 15 分钟的健康维护检查备份源，不进入停写窗口。备份前和停写后的实际复制分别发现可重建内容。受管项目只在设置与工作区内检查 Python 环境、安装记录与缓存标记。快照记录跳过的目录、解释器链接及包版本，恢复时不套用当前排除规则。预检连续失败与自动快照运行失败在私有状态目录留下待发标记，Bot 通过投递账本向当前 Telegram 超管提醒。详见[备份与恢复](Local_Acceptance_and_Deployment.md#急停备份与恢复)。
+
+启用快照的部署通过 `tools.services` 的定时备份协调应用写入者。备份包包含该 MongoDB 数据库、清单列出的配置、项目和成果，以及按数据库登记的受管项目。在维护窗口内复制文件并记录摘要，再归档数据库。退出维护后从磁盘复核定时快照，保留最近的已验证恢复点。
 
 可信主机上的 `tools.operations restore` 会检查归档、持久实例标识、异名空目标库和落地的文件。目标部署保持急停。将暂存文件放回隔离环境的原登记路径，再用 `activate-restore` 核验控制器绑定。若恢复中断或暂存文件丢失，可按[中断恢复步骤](Local_Acceptance_and_Deployment.md#restore-interrupted)保留先前目标，用同一清单向全新的数据库和文件目录重新暂存。恢复过程会撤销历史审批及租约，阻止备份中的待定 Drive 交付自动运行。操作员核对远端状态，并用 `reconcile-drive` 明确选择重试或跳过，再恢复调度。原实例无法核验的旧版包可用 `extract-files` 离线取回文件。单机磁盘损毁时可恢复的数据与停机时长取决于可用备份和恢复介质。异机演练列入未来升级。[单机备份与恢复命令](Local_Acceptance_and_Deployment.md#急停备份与恢复)
 
@@ -1902,7 +1904,7 @@ db.account_audit_logs.create_index([('account_id', 1), ('created_at', -1)])
 
 #### 凭证 Vault（轻量实现）
 
-优先使用人工首次登录保留 Session，其次 OAuth/API token，最后才是必须自动登录的网站用户名密码。Mongo 保存密文及引用，本地 Master Key 独立备份；不需要部署重量级 Vault 服务。
+优先使用人工首次登录保留 Session，其次 OAuth/API token，最后才是必须自动登录的网站用户名密码。Mongo 保存密文及引用，本地 Master Key 和密文均不备份。重建时重新授权。
 
 控制器在 `~/.config/aios/vault/v<版本>.key` 保存 Fernet 密钥。可信终端可以用以下命令生成首个版本。只有完整写入并同步到磁盘的密钥才会出现在该版本的文件名下；重复初始化会报告版本已存在。
 
@@ -2038,7 +2040,7 @@ Telegram 增加 `/accounts`、`/account_status ID`、`/drafts`、`/publications`
 - [ ] mock 平台接收请求后、Handler 写入 post ID 前终止 Handler。重启后动作进入 UNKNOWN，平台请求计数仍为 1。核实后补记 post ID；删除查询副本后可从动作记录重建发布列表。
 - [ ] 撤销账号后停止新操作并清理会话；Emergency Stop 同时阻止 Handler 新动作。
 - [ ] 浏览器和 Computer Use 无法旁路真实账号写入审批；否则只开放人工操作。
-- [ ] 密文备份及密钥恢复测试通过；MongoDB 停止后新授权失败关闭。
+- [ ] 核对凭据和密钥已排除，验证重新授权流程。MongoDB 停止后新授权失败关闭。
 
 账号模块在控制器中实现。模拟网站和回环平台的验收记录、通用账号的真实环境复验条件见[本地验收与真实接入](Local_Acceptance_and_Deployment.md)。
 
