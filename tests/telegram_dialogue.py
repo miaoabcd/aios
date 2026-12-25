@@ -808,6 +808,147 @@ class ConversationTests(ManagementFixture):
             self.assertIn("建议", text)
             self.assertNotIn(state, text)
 
+    def test_group_recovery_buttons_are_bound_to_one_interruption(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9857)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        for i, action in enumerate(
+            ("resume", "amend", "abandon", "changed", "revoked", "altered", "show", "chat", "quote")
+        ):
+            seq = desk.submit("library sequence 2 dance", action)
+            job = desk.submit(
+                f"library produce {seq['_id']} CONFIRM",
+                "order" + action,
+                chat=711,
+                bot=9857,
+            )
+            key = str(job["_id"])
+            failed = desk.submit("plan hd dance", "shot" + action)
+            anchor = str(failed["_id"])
+            _ = jobs.update_one(
+                {"_id": anchor}, {"$set": {"group": key, "state": "failed"}}
+            )
+            _ = jobs.update_one(
+                {"_id": seq["_id"]},
+                {
+                    "$set": {
+                        "shot_briefs": ["hd dance", "hd sit"],
+                        "state": "done",
+                        "group_id": key,
+                    }
+                },
+            )
+            _ = jobs.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "state": "inspect",
+                        "notify": True,
+                        "active": anchor,
+                        "clips": [],
+                        "sequence_id": seq["_id"],
+                        "detail": "整组已停止",
+                        "resume_id": "a" * 16,
+                    }
+                },
+            )
+            base = 110 + i * 10
+            query = {"args": {"$regex": f"^recover {key} "}}
+            with patch.object(g.bot, "call", return_value={"message_id": base}) as send:
+                g.send_studio_results()
+                if action == "show":
+                    base += 1
+                    send.return_value = {"message_id": base}
+                    g.message(message(711, base - 1, "/studio show " + key))
+                if action in ("chat", "quote"):
+                    request = message(711, base + 1, "继续第二集")
+                    if action == "quote":
+                        document(request["message"])["reply_to_message"] = {
+                            "message_id": base, "from": {"id": 9857},
+                        }
+                    base += 2
+                    send.return_value = {"message_id": base}
+                    with patch.object(
+                        ModelManager, "decide",
+                        return_value=Intent(action="studio", args="show " + key),
+                    ) as decide:
+                        g.message(request)
+                        self.assertTrue(g.dialogue_next())
+                        g.send_replies()
+                        if action == "quote":
+                            decide.assert_not_called()
+                    self.assertEqual(jobs.count_documents(query), 0)
+                fields = cast(Document, send.call_args.args[1])
+                buttons = cast(
+                    list[list[Document]],
+                    document(fields["reply_markup"])["inline_keyboard"],
+                )[0]
+                self.assertEqual(len(buttons), 3)
+                self.assertIn("计费", str(fields["text"]))
+                self.assertNotIn("_recovery", fields)
+                self.press_card(g, buttons[0], 712, base)
+                self.press_card(g, buttons[0], 711, base + 1)
+                self.assertEqual(jobs.count_documents(query), 0)
+                if action == "changed":
+                    _ = jobs.update_one({"_id": key}, {"$set": {"active": "f" * 16}})
+                if action == "altered":
+                    _ = jobs.update_one({"_id": key}, {"$set": {"clips": [anchor]}})
+                if action == "revoked":
+                    _ = jobs.update_one({"_id": key}, {"$set": {"withdrawn": True}})
+                if action == "amend":
+                    send.return_value = {"message_id": base + 2}
+                    self.press_card(g, buttons[1], 711, base)
+                    reply = message(711, base + 3, "慢一点")
+                    document(reply["message"])["reply_to_message"] = {
+                        "message_id": base + 2,
+                        "from": {"id": 9857},
+                    }
+                    send.return_value = {"message_id": base + 4}
+                    g.message(reply)
+                    self.assertEqual(jobs.count_documents(query), 0)
+                    fields = cast(Document, send.call_args.args[1])
+                    confirm = cast(
+                        list[list[Document]],
+                        document(fields["reply_markup"])["inline_keyboard"],
+                    )[0][0]
+                    self.press_card(g, confirm, 711, base + 4)
+                else:
+                    self.press_card(
+                        g, buttons[2 if action == "abandon" else 0], 711, base
+                    )
+                self.press_card(g, buttons[0], 711, base)
+                if action in ("changed", "revoked", "altered"):
+                    self.assertEqual(jobs.count_documents(query), 0)
+                else:
+                    self.assertEqual(jobs.count_documents(query), 1)
+                    expected = {
+                        "amend": "CONFIRM 慢一点",
+                        "abandon": "abandon",
+                        "resume": "CONFIRM",
+                        "show": "CONFIRM",
+                        "chat": "CONFIRM",
+                        "quote": "CONFIRM",
+                    }[action]
+                    self.assertEqual(
+                        (jobs.find_one(query) or {})["args"],
+                        f"recover {key} {anchor} {expected}",
+                    )
+                    if action == "show":
+                        _ = jobs.update_one(query, {"$set": {"state": "failed"}})
+                        self.press_card(g, buttons[0], 711, base)
+                        self.assertEqual(jobs.count_documents(query), 1)
+                        send.return_value = {"message_id": base + 3}
+                        g.message(message(711, base + 2, "/studio show " + key))
+                        card = cast(Document, send.call_args.args[1])
+                        fresh = cast(
+                            list[list[Document]],
+                            document(card["reply_markup"])["inline_keyboard"],
+                        )[0]
+                        self.press_card(g, fresh[-1], 711, base + 3)
+                        self.assertEqual(jobs.count_documents(query), 2)
+
     def test_creative_advice_never_renders(self):
         g = self.gateway(9841)
         desk = Desk(g.control(711), "p")

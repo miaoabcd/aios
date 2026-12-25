@@ -24,7 +24,14 @@ from pymongo.errors import DuplicateKeyError
 from core.browser_access import SitePermissionsBusy
 from core.control import Access, Control, membership_access, private_file
 from core.controller_config import Config
-from core.documents import Document, document, is_document, load_document, string_field
+from core.documents import (
+    Document,
+    document,
+    is_document,
+    is_string_list,
+    load_document,
+    string_field,
+)
 from core.editorial_choices import (
     choose,
     format_board,
@@ -787,6 +794,9 @@ class Gateway:
                     reply = _command_reply(
                         address, cmd, result, raw=row.get("raw_reply") is True, run=args
                     )
+                    if cmd == "/studio" and not row.get("raw_reply") and args.startswith("show "):
+                        desk = Desk(ctl, project)
+                        self.recovery_card(desk, desk.find(args[5:].strip()), chat, reply)
                     if cmd == "/result" and is_document(result):
                         result_ref = {
                             "run": args,
@@ -947,6 +957,7 @@ class Gateway:
                 row = self.db.bot_deliveries.find_one({"_id": ident}, {"status": 1})
                 return string_field(row, "status") if row else "UNKNOWN"
         fields = dict(payload)
+        recovery = fields.pop("_recovery", None)
         method = string_field(fields, "method")
         del fields["method"]
         if (
@@ -975,6 +986,7 @@ class Gateway:
                 "$set": {
                     "status": "SENT",
                     **({"board": board} if board else {}),
+                    **({"recovery": recovery} if recovery else {}),
                     "message_id": document(result).get("message_id")
                     if is_document(result)
                     else None,
@@ -1291,6 +1303,9 @@ class Gateway:
                 _ = self.db.bot_commands.update_one({"_id": source, "status": "STARTED"}, {"$set": {"status": "FINAL_ONLY"}})
                 return
             reply = _command_reply(address, cmd, result, raw=raw, page=page, run=args)
+            if cmd == "/studio" and not raw and args.startswith("show "):
+                desk = Desk(control, project)
+                self.recovery_card(desk, desk.find(args[5:].strip()), chat, reply)
             if cmd == "/result" and is_document(result) and (reply["method"] == "sendDocument" or page > 1 or "\n\n继续阅读：" in str(reply.get("text", ""))):
                 result_ref = {"run": args, "evidence_sha256": _result_evidence(result), "raw": raw, "page": page}
         except (StudioError, SkillError, ProjectDataDenied, ProductConflict, ScheduleConflict, SiteCapacity, SitePermissionsBusy) as exc:
@@ -2293,10 +2308,190 @@ class Gateway:
             raise FilmNotice("本版当前不可验收，请查看制作台的最新状态。")
         return desk
 
+    @staticmethod
+    def recovery_seal(group: Document) -> str:
+        return digest(
+            [
+                group.get(field)
+                for field in (
+                    "_id",
+                    "active",
+                    "clips",
+                    "resume_id",
+                    "sequence_id",
+                    "shot_seal",
+                    "binding",
+                    "workspace",
+                    "principal_id",
+                    "epoch",
+                )
+            ]
+        )
+
+    def recovery_retry(self, desk: Desk, key: str, anchor: str) -> str:
+        # Only a fresh card after a rejected check can issue a new request.
+        rejected = self.db.studio_jobs.find_one(
+            {
+                **desk.scope,
+                "principal_id": desk.ctl.actor.principal,
+                "action": "library",
+                "state": "failed",
+                "bot": self.access.bot_id,
+                "args": {"$regex": f"^recover {key} {anchor} "},
+            },
+            {"_id": 1},
+            sort=[("created", -1)],
+        )
+        return string_field(rejected, "_id") if rejected else ""
+
+    def recovery_card(
+        self, desk: Desk, row: Document, chat: int, reply: Document
+    ) -> None:
+        if (
+            row.get("state") != "inspect"
+            or row.get("action") != "library"
+            or not row.get("sequence_id")
+            or row.get("acceptance")
+            or row.get("stop")
+            or row.get("withdrawn")
+            or row.get("epoch") != epoch()
+            or row.get("bot") != self.access.bot_id
+            or row.get("chat") != chat
+            or row["principal_id"] != desk.ctl.actor.principal
+            or not desk.can_render
+            or not desk.library
+        ):
+            return
+        try:
+            progress = desk.group_progress(row)
+            anchor = string_field(row, "active")
+            original = desk.find(anchor)
+            child = (
+                desk.find(string_field(original, "replacement"))
+                if original.get("replacement")
+                else original
+            )
+            if (
+                not progress
+                or child["principal_id"] != row["principal_id"]
+                or child["state"] not in ("failed", "cancelled")
+            ):
+                return
+            seq = desk.find(string_field(row, "sequence_id"))
+            clips, shots = row["clips"], seq["shot_briefs"]
+            if not is_string_list(clips) or not is_string_list(shots):
+                return
+            left = len(shots) - len(clips)
+        except (ValueError, KeyError, PermissionError):
+            return
+        key = string_field(row, "_id")
+        actions = (
+            [("继续制作（计费）", "resume"), ("修改后继续", "amend")]
+            if left
+            else [("继续剪辑", "resume")]
+        )
+        actions.append(("放弃制作", "abandon"))
+        fee = (
+            f"从第 {len(clips) + 1} 镜继续，保留已有镜头。剩余 {left} 镜，预审通过后申请算力，获配后计费。"
+            + "每镜独立退修最多补拍一次，已用次数保留。补拍和断点续算另计费。"
+            if left
+            else "全部镜头已保存，只重试合片，不重新申请拍摄算力。"
+        )
+        note = f"{desk.project} · 整组已停止 · {key}\n{progress}\n{fee}\n放弃会结束本组，保留原文件。"
+        body = receipt(row)
+        reply.update(_command_reply({"chat_id": chat}, "/studio", note + "\n" + body))
+        reply["_recovery"] = {
+            "key": key,
+            "active": anchor,
+            "seal": self.recovery_seal(row),
+            "retry": self.recovery_retry(desk, key, anchor),
+            "actions": [code for _, code in actions],
+        }
+        reply["reply_markup"] = {
+            "inline_keyboard": [
+                [
+                    {"text": label, "callback_data": f"film/{key}/{code}"}
+                    for label, code in actions
+                ]
+            ]
+        }
+
+    def stopped_group(self, chat: int, key: str, anchor: str) -> tuple[Desk, Document]:
+        check_running()
+        ctl = self.control(chat)
+        group = self.db.studio_jobs.find_one(
+            {
+                "_id": key,
+                "chat": chat,
+                "bot": self.access.bot_id,
+                "principal_id": ctl.actor.principal,
+                "state": "inspect",
+                "active": anchor,
+                "epoch": epoch(),
+                "stop": {"$ne": True},
+                "withdrawn": {"$ne": True},
+                "sequence_id": {"$exists": True},
+            }
+        )
+        if not group or group.get("acceptance"):
+            raise FilmNotice("本次停止已处理或状态已变化，请查看最新制作进度。")
+        desk = Desk(ctl, string_field(group, "project_id"))
+        if not desk.library or not desk.can_render or group["workspace"] != desk.key:
+            raise PermissionError("Project changed")
+        return desk, group
+
+    def group_decision(self, chat: int, number: int, key: str, choice: str) -> str:
+        sent = self.db.bot_deliveries.find_one(
+            {
+                "_id": {"$regex": f"^{self.access.bot_id}/"},
+                "chat_id": chat,
+                "message_id": number,
+                "status": "SENT",
+                "recovery.key": key,
+                "recovery.actions": choice,
+            }
+        )
+        if not sent:
+            raise FilmNotice("请使用原私聊中的最新停止卡片。")
+        card = document(sent["recovery"])
+        anchor = string_field(card, "active")
+        desk, group = self.stopped_group(chat, key, anchor)
+        if self.recovery_seal(group) != card.get("seal"):
+            raise FilmNotice("镜头或交付设置已变化，请重新查看整组进度。")
+        if choice == "amend":
+            status = self.deliver(
+                f"studio/{key}/amend/{anchor}/{number}",
+                {
+                    "method": "sendMessage",
+                    "chat_id": chat,
+                    "reply_parameters": {"message_id": number},
+                    "text": f"请回复此消息，说明 {desk.project} 本次中断镜头要怎么改（1–500 字）。其他镜头保持原样，确认计费后才继续。回复「取消」退出。",
+                    "reply_markup": {"force_reply": True},
+                },
+            )
+            return "请回复修改意见。" if status == "SENT" else "未能送达，请稍后再试。"
+        decision = "abandon" if choice == "abandon" else "CONFIRM"
+        if choice == "apply":
+            decision += " " + string_field(card, "note")
+        retry = string_field(card, "retry")
+        if retry and not re.fullmatch("[a-f0-9]{16}", retry):
+            raise FilmNotice("请重新查看整组进度。")
+        order = desk.submit(
+            f"library recover {key} {anchor} "
+            + (f"retry {retry} " if retry else "")
+            + decision,
+            f"recover/{key}/{anchor}" + (f"/{retry}" if retry else ""),
+            chat=chat,
+            bot=self.access.bot_id,
+        )
+        if order["state"] == "failed":
+            return str(order.get("detail", "请检查制作记录。"))[:170]
+        return "已收到请求，正在核对原组记录。"
+
     def film_button(self, callback: Document) -> None:
         sender, msg = callback.get("from"), callback.get("message")
         match = re.fullmatch(
-            r"film/([a-f0-9]{16})/(approve|edit|drop|stop|replan)", str(callback.get("data", ""))
+            r"film/([a-f0-9]{16})/(approve|edit|drop|stop|replan|resume|amend|abandon|apply)", str(callback.get("data", ""))
         )
         if (
             not match
@@ -2323,6 +2518,8 @@ class Gateway:
         if choice != "replan":
             event += "/repair" if choice == "stop" else "/acceptance"
         try:
+            if choice in ("resume","amend","abandon","apply"):
+                raise FilmNotice(self.group_decision(chat, number, key, choice))
             if not self.db.bot_deliveries.find_one(
                 {
                     "_id": self.delivery_id(event),
@@ -2426,20 +2623,58 @@ class Gateway:
                 "message_id": quote["message_id"],
                 "status": "SENT",
                 "_id": {
-                    "$regex": f"^{self.access.bot_id}/studio/[a-f0-9]{{16}}/feedback/"
+                    "$regex": f"^{self.access.bot_id}/studio/[a-f0-9]{{16}}/(feedback|amend)/"
                 },
             },
             {"_id": 1},
         )
         if not prompt:
             return False
-        key = string_field(prompt, "_id").split("/")[2]
+        parts = string_field(prompt, "_id").split("/")
+        key = parts[2]
+        editing = parts[3] == "amend"
         reason = text.strip()
         try:
             if reason in ("取消", "/cancel"):
-                result = "已退出修改，原片仍待验收。"
+                result = (
+                    "已退出修改，原组保持停止。"
+                    if editing
+                    else "已退出修改，原片仍待验收。"
+                )
             elif len(reason) > 500 or reason.startswith("/"):
                 result = "请回复 1–500 字的修改意见，或回复「取消」。"
+            elif editing:
+                anchor = parts[4]
+                desk, group = self.stopped_group(chat, key, anchor)
+                _ = self.deliver(
+                    f"studio/{key}/apply/{anchor}/{number}",
+                    {
+                        "chat_id": chat,
+                        "method": "sendMessage",
+                        "reply_parameters": {"message_id": number},
+                        "text": f"{desk.project} · {key}\n{desk.group_progress(group)}\n仅修改中断镜头：{reason}\n预审通过后继续剩余镜头。获配后计费，补拍和断点续算另计费。不点击则保持停止。",
+                        "reply_markup": {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": "确认修改并继续（计费）",
+                                        "callback_data": f"film/{key}/apply",
+                                    }
+                                ]
+                            ]
+                        },
+                        "_recovery": {
+                            "key": key,
+                            "active": anchor,
+                            "seal": self.recovery_seal(group),
+                            "retry": self.recovery_retry(desk, key, anchor),
+                            "actions": ["apply"],
+                            "note": reason,
+                        },
+                        "link_preview_options": {"is_disabled": True},
+                    },
+                )
+                return True
             else:
                 desk = self.pending_film(ctl, chat, key)
                 _ = desk.submit(
@@ -2453,7 +2688,7 @@ class Gateway:
             result = str(exc)
         except PermissionError:
             result = "无法访问原项目或影片，请核对账号和项目权限。"
-        except (ValueError, KeyError, ProjectLimitReached):
+        except (ValueError, KeyError, ProjectLimitReached, EmergencyStop):
             result = "未能记录修改意见，请查看原项目的制作记录。"
         _ = self.deliver(
             f"feedback/{chat}/{number}",
@@ -2533,6 +2768,8 @@ class Gateway:
                 with self.studio_recipient(row) as (chat, desk):
                     key = string_field(row, "_id")
                     event = f"studio/{key}"
+                    if row.get("resume_id"):
+                        event += "/" + string_field(row, "resume_id")
                     board = None
                     reply: Document = _command_reply(
                         {"chat_id": chat}, "/studio", receipt(row)
@@ -2552,6 +2789,7 @@ class Gateway:
                             body += (f"\n建议先查看记录 /studio show {key}，核对原因后回复这条消息说明要调整的地方。"
                                      "如涉及计费，请先核对已有结果，避免重复开拍。")
                         reply = _command_reply({"chat_id": chat}, "/studio", body)
+                        self.recovery_card(desk, row, chat, reply)
                     if _creative_plan(row):
                         reply["reply_markup"] = {"inline_keyboard": [[{
                             "text": "按建议重新规划", "callback_data": f"film/{key}/replan",

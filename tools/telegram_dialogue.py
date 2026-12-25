@@ -83,6 +83,7 @@ library sequence 2至6的数字 [wan] [actor 演员编号] 故事 生成整组�
 library serial create 本人验收成片编号 场景图片编号 系列名 | 场景风格 | 首集剧情、library serial cast 系列编号 演员卡编号,演员卡编号、library serial scene 系列编号 场景图编号 完整场景风格。缺少素材先询问。
 拍前技术返修进行中无需用户确认，用户要求停止返修时用 stop 返修分镜编号。创意需用户决定时先给建议和明确回复方式，用户明确同意后按原项目、系列、角色、时长和用户意见重新规划，不能代替开拍确认。
 list 查近期；show 制作编号 查看真实进度；stop 制作编号、library halt 整组制作编号。library review [编号]、library preview/approve 编号、library revise 编号 修改意见、library reject 编号 放弃理由、library cut 编号,编号 natural、library post 编号 warm。
+要求继续已停止的整组制作时，只用 show 整组制作编号（args 为 produce 的记录），由停止卡片确认。不要重新分镜、开拍或新建续集。无法确定是哪一组就请用户回复停止消息。
 多条记录可能是不同任务，优先当前引用及其后续制作编号。未完成的分镜应查询或等待，不可重复下单。"""
 
 ADMIN = {"manage", "purpose", "assign", "unassign", "members"}
@@ -229,6 +230,8 @@ def studio_item(desk: Desk, key: str) -> Document:
             "production",
             "parent",
             "active",
+            "group",
+            "sequence_id",
             "replacement",
             "repair_round",
             "creative_decision",
@@ -420,6 +423,19 @@ def decide(ctl: Control, row: Document) -> Intent:
         )
     ):
         anchor = studio_item(desk, ref[0])
+    # A direct reply can retrieve the original card, never authorize filming.
+    if (
+        desk.enabled
+        and not row.get("media")
+        and anchor.get("state") == "inspect"
+        and anchor.get("sequence_id")
+        and str(anchor.get("args", "")).startswith("produce ")
+        and re.fullmatch(
+            r"(?:请)?(?:继续拍?|续拍)(?:第[零〇一二三四五六七八九十百两0-9]+集(?:的)?)?(?:制作|拍摄)?[。！!]?",
+            string_field(row, "prompt").strip(),
+        )
+    ):
+        return Intent(action="studio", args="show " + string_field(anchor, "_id"))
     items: list[Document] = []
     actors: list[Document] = []
     serials: list[Document] = []
