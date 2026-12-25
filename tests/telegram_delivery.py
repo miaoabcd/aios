@@ -240,6 +240,47 @@ class TelegramDeliveryTests(ManagementFixture):
         self.assertIn(f"/stop {run}", notices[1])
         self.assertEqual((self.db.bot_jobs.find_one({"_id": req}) or {})["notice_version"], 3)
 
+    def test_poll_transport_failure_preserves_offset_and_notification_worker(self):
+        gateway = self.gateway(8834)
+        _ = self.db.bot_offsets.insert_one({"_id": "8834", "next": 51})
+        response = httpx.Response(200, json={"ok": True, "result": []})
+        with (
+            patch(
+                "httpx.Client.post",
+                side_effect=[httpx.ReadTimeout("timeout"), response],
+            ) as send,
+            patch("tools.telegram_bot.time.sleep"),
+        ):
+            gateway.poll()
+            gateway.poll()
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(
+                document(cast(object, send.call_args.kwargs["json"]))["offset"], 51
+            )
+
+    def test_progress_retries_only_when_connection_was_not_established(self):
+        gateway = self.gateway(8835)
+        accepted = httpx.Response(200, json={"ok": True, "result": {"message_id": 71}})
+        payload: Document = {"method": "sendMessage", "chat_id": 711, "text": "进度"}
+        with (
+            patch(
+                "httpx.Client.post",
+                side_effect=[
+                    httpx.ConnectTimeout("connect"),
+                    accepted,
+                    httpx.ReadTimeout("unknown"),
+                ],
+            ) as send,
+            patch("tools.telegram_bot.time.time", return_value=1000) as clock,
+        ):
+            self.assertEqual(gateway.deliver("studio/one", payload), "RETRY")
+            clock.return_value = 1020
+            self.assertEqual(gateway.deliver("studio/one", payload), "SENT")
+            self.assertEqual(gateway.deliver("studio/two", payload), "UNKNOWN")
+            clock.return_value = 1040
+            self.assertEqual(gateway.deliver("studio/two", payload), "UNKNOWN")
+            self.assertEqual(send.call_count, 3)
+
     def test_rate_limit_retries_command_and_attachment_after_deadline(self):
         gateway = self.gateway(813)
         limited = httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 17}})

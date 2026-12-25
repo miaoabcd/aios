@@ -51,7 +51,15 @@ from core.project_products import ProductConflict
 from core.project_schedules import ScheduleConflict, human_control
 from core.project_skills import MAX_PACKAGE, Package, SkillError, global_names
 from core.project_workers import ProjectWorkers
-from core.studio import MAX_UPLOAD, WAIT_INTERVAL, WAITING, Desk, StudioError, receipt
+from core.studio import (
+    MAX_UPLOAD,
+    PROGRESS_INTERVAL,
+    WAIT_INTERVAL,
+    WAITING,
+    Desk,
+    StudioError,
+    receipt,
+)
 from core.supervisor import binding_for
 from core.team_policy import (
     DEFAULT_TASK_DATA_CLASS,
@@ -347,6 +355,16 @@ class BotRefused(ValueError):
     """Telegram explicitly confirmed this message was not accepted."""
 
 
+class PollUnavailable(ValueError):
+    """Retry a read-only update poll without interrupting other workers."""
+
+
+class BotNotConnected(ValueError):
+    """The request never reached Telegram. Read/write timeouts are ambiguous."""
+
+    delay: int = 5
+
+
 class FilmNotice(ValueError):
     """Safe explanation for the owner of an acceptance card."""
 
@@ -442,12 +460,18 @@ class Bot:
                             raise BotRateLimited(delay if type(delay) is int and delay > 0 else 5)
                         raise BotRefused("Bot API rejected the request")
                 if response.status_code != 200:
+                    if method == "getUpdates" and response.status_code >= 500:
+                        raise PollUnavailable("Telegram temporarily unavailable")
                     raise ValueError("Bot API refused the request")
                 data = load_document(response.content)
                 if data.get("ok") is not True:
                     raise ValueError("Bot API reported failure")
                 return data["result"]
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            if method == "getUpdates":
+                raise PollUnavailable("Bot transport unavailable") from None
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                raise BotNotConnected("Bot connection unavailable") from None
             raise ValueError("Bot transport unavailable") from None
 
 
@@ -480,6 +504,11 @@ class Gateway:
         _ = db.studio_jobs.create_index(
             [("bot", 1), ("state", 1), ("created", 1)],
             partialFilterExpression={"action": "render"}, name="studio_progress",
+        )
+        _ = db.studio_jobs.create_index(
+            [("bot", 1), ("state", 1)],
+            partialFilterExpression={"action": "library", "sequence_id": {"$exists": True}},
+            name="studio_group_progress",
         )
         _ = db.studio_jobs.create_index(
             [("bot", 1), ("repair_alert", 1)], partialFilterExpression={"repair_alert": True},
@@ -927,7 +956,7 @@ class Gateway:
             fields["link_preview_options"] = {"is_disabled": True}
         try:
             result = self.bot.call(method, fields)
-        except BotRateLimited as exc:
+        except (BotRateLimited, BotNotConnected) as exc:
             _ = self.db.bot_deliveries.update_one(
                 {"_id": ident}, {"$set": {"status": "RETRY", "retry_at": time.time() + exc.delay}}
             )
@@ -2168,12 +2197,21 @@ class Gateway:
             except (ValueError, KeyError, PermissionError, ResourceBusy):
                 continue
         due: Document = {
-            "bot": self.access.bot_id, "action": "render", "epoch": epoch(),
+            "bot": self.access.bot_id, "epoch": epoch(),
             "stop": {"$ne": True}, "withdrawn": {"$ne": True},
             "$or": [
-                {"state": "rendering", "start_notice": {"$ne": True}},
-                {"state": "rendering", "usage_alert": True, "usage_notice": {"$ne": True}},
-                {"state": {"$in": WAITING}, "created": {"$lte": now - WAIT_INTERVAL},
+                {"action": "library", "state": "running", "sequence_id": {"$exists": True},
+                 "clips.0": {"$exists": True}},
+                {"action": "render", "state": "reviewing", "repair_plan": {"$exists": True},
+                 "retake_notice": {"$ne": True}},
+                {"action": "render", "state": "reviewing", "start_notice": True,
+                 "repair_plan": {"$exists": False}, "review_notice": {"$ne": True}},
+                {"action": "render", "state": "rendering", "start_notice": {"$ne": True}},
+                {"action": "render", "state": "rendering", "usage_alert": True, "usage_notice": {"$ne": True}},
+                {"action": "render", "state": "rendering", "progress_at": {"$lte": now - PROGRESS_INTERVAL}},
+                {"action": "render", "state": "rendering", "start_notice": True,
+                 "progress_at": {"$exists": False}, "created": {"$lte": now - PROGRESS_INTERVAL}},
+                {"action": "render", "state": {"$in": WAITING}, "created": {"$lte": now - WAIT_INTERVAL},
                  "start_notice": {"$ne": True},
                  "wait_notice_at": {"$not": {"$gt": now - WAIT_INTERVAL}}},
             ],
@@ -2188,14 +2226,29 @@ class Gateway:
                     event, text = notice
                     guard: Document = {**due, "_id": row["_id"], "workspace": desk.key,
                                        "principal_id": row["principal_id"], "chat": chat, "state": row["state"]}
+                    if event.startswith("clip/"):
+                        guard["clips"] = row["clips"]
+                    if event == "review":
+                        guard["repair_plan"] = {"$exists": False}
                     if not jobs.find_one(guard, {"_id": 1}):
                         continue
                     result = self.deliver(f"studio/{row['_id']}/{event}",
                                           {"method": "sendMessage", "chat_id": chat, "text": text})
                     if result != "RETRY":
-                        fields = ({"start_notice": True} if event == "started" else
-                                  {"usage_notice": True} if event == "usage" else {"wait_notice_at": now})
-                        _ = jobs.update_one({"_id": row["_id"], "workspace": desk.key}, {"$set": fields})
+                        fields: Document = {}
+                        if event.startswith("clip/"):
+                            fields["last_clip_notice"] = event.split("/")[1]
+                        elif event.startswith("wait/"):
+                            fields["wait_notice_at"] = now
+                        elif event in ("review", "retake"):
+                            fields[event + "_notice"] = True
+                        else:
+                            fields["progress_at"] = now
+                            if event == "started":
+                                fields["start_notice"] = True
+                            elif event == "usage":
+                                fields["usage_notice"] = True
+                        _ = jobs.update_one(guard, {"$set": fields})
             except EmergencyStop:
                 return
             except (OSError, ValueError, KeyError, OverflowError, RecursionError):
@@ -2488,7 +2541,14 @@ class Gateway:
                         reply, board = card
                     if row["state"] in ("inspect", "failed") and not row.get("acceptance"):
                         body = receipt(row)
-                        if not row.get("creative_decision"):
+                        progress = ""
+                        if row.get("sequence_id"):
+                            with suppress(ValueError, PermissionError, KeyError):
+                                progress = desk.group_progress(row)
+                        if progress:
+                            body += (f"\n{progress}\n停止后未自动重拍。请先核对失败原因，"
+                                     "不要重复提交整组。")
+                        elif not row.get("creative_decision"):
                             body += (f"\n建议先查看记录 /studio show {key}，核对原因后回复这条消息说明要调整的地方。"
                                      "如涉及计费，请先核对已有结果，避免重复开拍。")
                         reply = _command_reply({"chat_id": chat}, "/studio", body)
@@ -2798,8 +2858,8 @@ class Gateway:
     def poll(self) -> None:
         ident = str(self.access.bot_id)
         row = self.db.bot_offsets.find_one({"_id": ident}) or {}
-        updates = TypeAdapter(list[Document]).validate_python(
-            self.bot.call(
+        try:
+            batch = self.bot.call(
                 "getUpdates",
                 {
                     "offset": row.get("next", 0),
@@ -2807,7 +2867,11 @@ class Gateway:
                     "allowed_updates": ["message", "callback_query"],
                 },
             )
-        )
+        except PollUnavailable:
+            # Leave the offset unchanged. The independent outbox keeps running.
+            time.sleep(3)
+            return
+        updates = TypeAdapter(list[Document]).validate_python(batch)
         for update in updates:
             self.message(update, defer_reply=True)
             _ = self.db.bot_offsets.update_one(

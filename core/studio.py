@@ -13,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 
 from core.attachments import attachment_bytes, open_attachment
 from core.control import Control, membership_access
-from core.documents import Document, load_document, string_field
+from core.documents import Document, is_string_list, load_document, string_field
 from core.emergency import action_window, epoch
 from core.google_drive import DriveProject
 from core.project_budget import ProjectBudget
@@ -22,6 +22,7 @@ from core.team_policy import digest
 
 MAX_UPLOAD = 20 * 1024 * 1024
 WAIT_INTERVAL = 30 * 60
+PROGRESS_INTERVAL = 10 * 60
 WAITING = ("queued", "waiting_gpu", "requesting")
 FINISHED = ("done", "cancelled", "failed", "inspect")
 LABELS = {
@@ -369,12 +370,106 @@ class Desk:
                 ):
                     raise StudioError("附件记录冲突。") from None
 
+    def _last_stage(self, job: Document) -> str:
+        key = validate_id(string_field(job, "_id"))
+        try:
+            with open_attachment(
+                self.inbox.parent,
+                f"production/{key}/{key}/progress.json",
+                single_link=True,
+            ) as stream:
+                if os.fstat(stream.fileno()).st_mtime < float(str(job["created"])):
+                    return ""
+                data = load_document(stream.read(4096))
+        except (OSError, ValueError, KeyError, RecursionError, OverflowError):
+            return ""
+        stage = {
+            "dependencies": "准备环境",
+            "download": "下载模型",
+            "loading": "加载模型",
+            "generating": "生成",
+            "encoding": "编码",
+            "encoded": "取回成片",
+        }.get(str(data.get("stage")))
+        return f"最后记录在{stage}阶段。" if stage else ""
+
+    def group_progress(self, row: Document) -> str:
+        clips = row.get("clips")
+        if not is_string_list(clips) or not row.get("sequence_id"):
+            return ""
+        sequence = self.find(string_field(row, "sequence_id"))
+        shots = sequence.get("shot_briefs")
+        if (
+            sequence.get("group_id") != row["_id"]
+            or sequence["principal_id"] != row["principal_id"]
+            or not is_string_list(shots)
+            or not shots
+            or len(clips) > len(shots)
+        ):
+            return ""
+        text = f"已保存 {len(clips)}/{len(shots)} 个镜头。"
+        if clips:
+            latest = self.find(clips[-1])
+            if (
+                latest.get("intermediate") == row["_id"]
+                and latest["principal_id"] == row["principal_id"]
+                and latest.get("shot_verdict") == "revise"
+            ):
+                text += "最新一镜初评仍建议修改，已保留供剪辑，尚未通过整片验收。"
+        if row["state"] == "running":
+            text += (
+                f"正在推进第 {len(clips) + 1} 镜。"
+                if len(clips) < len(shots)
+                else "接下来剪辑和复审整片。"
+            )
+        elif len(clips) == len(shots):
+            text += "整片尚未交付。"
+        elif row.get("active"):
+            text += f"第 {len(clips) + 1} 镜未完成。"
+            active = self.find(string_field(row, "active"))
+            if active["principal_id"] == row["principal_id"] and active.get(
+                "replacement"
+            ):
+                active = self.find(string_field(active, "replacement"))
+            if (
+                active["principal_id"] == row["principal_id"]
+                and active["action"] == "render"
+            ):
+                text += self._last_stage(active)
+        return text
+
     def render_notice(self, row: Document, now: float) -> tuple[str, str] | None:
         """Read only the producer's local progress snapshot. Never contact a provider."""
         key = validate_id(string_field(row, "_id"))
         created = float(str(row["created"]))
         if not math.isfinite(created) or not 0 < created <= now:
             return None
+        title = f"{self.project} · 制作 {key}"
+        if row["state"] == "running" and row["action"] == "library":
+            clips = row.get("clips")
+            if (
+                not is_string_list(clips)
+                or not clips
+                or row.get("last_clip_notice") == clips[-1]
+            ):
+                return None
+            if progress := self.group_progress(row):
+                return (
+                    f"clip/{validate_id(clips[-1])}",
+                    f"{title}\n{progress}\n/studio show {key}",
+                )
+            return None
+        if row["state"] == "reviewing":
+            if row.get("repair_plan"):
+                return "retake", (
+                    f"{title} · 初审退修，正在修订分镜。\n"
+                    "修订通过后会按原授权补拍一次，补拍另计费。\n"
+                    f"查看进度 /studio show {key}"
+                )
+            return (
+                "review",
+                f"{title} · 生成完成，正在质检。\n查看进度 /studio show {key}",
+            )
         root = self.inbox.parent
         prefix = f"production/{key}/{key}/"
         state: Document = {}
@@ -389,16 +484,20 @@ class Desk:
             if row["state"] != "queued":
                 return None
             changed = now
-        title = f"{self.project} · 制作 {key}"
         if row["state"] == "rendering":
             if state.get("state") != "rendering" or changed < created:
                 return None
             if row.get("start_notice"):
-                if row.get("usage_alert") is not True or row.get("usage_notice"):
-                    return None
                 detail = string_field(row, "detail").strip()
                 if not detail or len(detail) > 512:
                     return None
+                if row.get("usage_alert") is not True or row.get("usage_notice"):
+                    last = float(str(row.get("progress_at", created)))
+                    if not math.isfinite(last) or now - last < PROGRESS_INTERVAL:
+                        return None
+                    return f"progress/{int(last)}", (
+                        f"{title} · 制作进度\n{detail}\n查看进度 /studio show {key}"
+                    )
                 return "usage", (
                     f"制作用量提醒 · {title}\n{detail}\n"
                     f"查看进度 /studio show {key}\n停止制作 /studio stop {key}"

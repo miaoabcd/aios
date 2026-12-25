@@ -348,6 +348,120 @@ class DeskTests(ManagementFixture):
                 string_field(document(cast(object, send.call_args.args[1])), "text"),
             )
 
+    def test_active_render_and_group_milestones_survive_restarts(self) -> None:
+        desk = self.desk()
+        ctl = desk.ctl
+        bot = Bot("fixture", "http://127.0.0.1")
+        auth = Access(tokens={}, telegram={"711": ctl.actor}, bot_id=741)
+        jobs = self.db.studio_jobs
+        job = "ab12345678901234"
+        group = "bc12345678901234"
+        seq = "cd12345678901234"
+        scope: Document = {
+            **desk.scope,
+            "principal_id": ctl.actor.principal,
+            "bot": 741,
+            "chat": 711,
+            "epoch": epoch(),
+            "created": 1000.0,
+        }
+        _ = jobs.insert_one(
+            {
+                **scope,
+                "_id": job,
+                "action": "render",
+                "state": "rendering",
+                "detail": "生成中 5/19 · 约 2.18 CU",
+            }
+        )
+        _ = jobs.insert_one(
+            {
+                **scope,
+                "_id": seq,
+                "action": "library",
+                "state": "done",
+                "shot_briefs": ["a", "b", "c", "d"],
+                "group_id": group,
+            }
+        )
+        _ = jobs.insert_one(
+            {
+                **scope,
+                "_id": group,
+                "action": "library",
+                "state": "running",
+                "sequence_id": seq,
+                "clips": [],
+                "active": job,
+            }
+        )
+        folder = desk.inbox.parent / "production" / job / job
+        folder.mkdir(parents=True)
+        _ = (folder / "state.json").write_text('{"state":"rendering","gpu":"A100"}')
+        _ = (folder / "billing.json").write_text('{"rate":13.1}')
+        gateway = Gateway(self.db, ctl.cfg, ctl.policy, auth, bot)
+        with patch.object(bot, "call", return_value={"message_id": 21}) as send:
+            gateway.send_studio_progress(1100)
+            gateway.send_studio_progress(1699)
+            self.assertEqual(send.call_count, 1)
+            gateway.send_studio_progress(1700)
+            self.assertIn("5/19", str(send.call_args))
+            gateway = Gateway(self.db, ctl.cfg, ctl.policy, auth, bot)
+            gateway.send_studio_progress(1701)
+            self.assertEqual(send.call_count, 2)
+            _ = jobs.update_one({"_id": job}, {"$set": {"state": "reviewing"}})
+            gateway.send_studio_progress(1800)
+            self.assertIn("质检", str(send.call_args))
+            _ = jobs.update_one({"_id": job}, {"$set": {"repair_plan": "a" * 16}})
+            gateway.send_studio_progress(1810)
+            self.assertIn("退修", str(send.call_args))
+            gateway.send_studio_progress(1811)
+            self.assertEqual(send.call_count, 4)
+            _ = jobs.update_one(
+                {"_id": job},
+                {
+                    "$set": {
+                        "state": "done",
+                        "intermediate": group,
+                        "shot_verdict": "revise",
+                    }
+                },
+            )
+            _ = jobs.update_one(
+                {"_id": group}, {"$set": {"clips": [job], "active": "b" * 16}}
+            )
+            gateway.send_studio_progress(1900)
+            gateway.send_studio_progress(1901)
+            self.assertEqual(send.call_count, 5)
+            self.assertIn("1/4", str(send.call_args))
+            self.assertIn("仍建议修改", str(send.call_args))
+            failed = "b" * 16
+            _ = jobs.insert_one(
+                {**scope, "_id": failed, "action": "render", "state": "failed"}
+            )
+            failed_folder = desk.inbox.parent / "production" / failed / failed
+            failed_folder.mkdir(parents=True)
+            _ = (failed_folder / "progress.json").write_text(
+                '{"stage":"generating","step":0}'
+            )
+            _ = jobs.update_one(
+                {"_id": group},
+                {
+                    "$set": {
+                        "state": "inspect",
+                        "notify": True,
+                        "detail": "整组已停止",
+                    }
+                },
+            )
+            gateway.send_studio_results()
+            self.assertIn("1/4", str(send.call_args))
+            self.assertIn("未自动重拍", str(send.call_args))
+            self.assertIn("第 2 镜", str(send.call_args))
+            self.assertIn("生成阶段", str(send.call_args))
+            gateway.send_studio_progress(2700)
+            self.assertEqual(send.call_count, 6)
+
     def test_progress_guards_and_backoff(self) -> None:
         desk = self.desk()
         user = 5_000_000_024
