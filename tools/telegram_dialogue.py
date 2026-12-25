@@ -628,7 +628,30 @@ def _series_confirmation(target: Document, count: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
+def image_plan(target: Document) -> bool:
+    return str(target.get("args", "")).partition(" ")[0] in {
+        "images", "series", "edit", "resume-images",
+    }
+
+
+def production_charge(target: Document) -> str:
+    notice = target.get("billing_notice")
+    if isinstance(notice, str) and notice.strip():
+        return notice
+    fee = "独立审片明确退修后每镜头最多自动补拍 1 次，补拍和断点续算另计费。"
+    shots = target.get("shot_briefs")
+    if is_string_list(shots) and shots:
+        fee = f"整组 {len(shots)} 个镜头一次确认，含补拍最多 {2 * len(shots)} 次拍摄。" + fee
+    elif image_plan(target):
+        fee = "整批图片计费制作，不自动补拍。"
+    elif not target.get("allow_retake"):
+        fee = "单次制作，断点续算另计费。"
+    return "按项目算力配置申请，获配后计费。" + fee
+
+
+def review(
+    ctl: Control, row: Document, intent: Intent, *, board: Document | None = None
+) -> tuple[str, str]:
     """Return a human confirmation summary and a binding to check again on click."""
     project = verify(ctl, row)
     action = intent.action
@@ -765,17 +788,23 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
             if target["principal_id"] != ctl.actor.principal:
                 raise PermissionError("Not your production")
             if op in ("render", "produce"):
-                if not desk.can_render or target["state"] != "done":
+                if (
+                    not desk.can_render
+                    or (board is not None and target != board)
+                    or target["state"] != "done"
+                    or target.get("withdrawn")
+                    or target.get("internal_plan")
+                    or target.get("group")
+                    or target.get("repair_of")
+                    or target.get("production")
+                ):
                     raise StudioError("分镜未就绪或没有制作权限，请先核对进度。")
                 if op == "produce":
-                    if not target.get("shot_briefs") or target.get("group_id"):
+                    if not desk.library or not target.get("shot_briefs") or target.get("group_id"):
                         raise StudioError("请使用未确认过的分镜组。")
                 elif (
                     target.get("action") not in ("plan", "first", "reference", "remix")
                     or not target.get("plan_hash")
-                    or target.get("production")
-                    or target.get("repair_of")
-                    or target.get("group")
                 ):
                     raise StudioError("请使用尚未开拍的独立分镜或图片计划。")
                 target_args = str(target.get("args", ""))
@@ -798,27 +827,11 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                             "旧分镜未绑定系列，不能直接开拍。请指定系列及剧情重新规划。"
                         )
                 description = target_args[:380]
-                fee = (
-                    "独立审片明确退修后每镜头最多自动补拍 1 次，补拍和断点续算另计费。"
-                )
                 if op == "produce":
                     shots = target["shot_briefs"]
                     if not is_string_list(shots) or not 2 <= len(shots) <= 6:
                         raise StudioError("分镜组需要 2 至 6 个镜头。")
                     description = _series_confirmation(target, len(shots)) + description
-                    fee = (
-                        f"整组 {len(shots)} 个镜头一次确认，含补拍最多 {2 * len(shots)} 次拍摄。"
-                        + fee
-                    )
-                elif str(target.get("args", "")).split()[:1] in (
-                    ["images"],
-                    ["series"],
-                    ["edit"],
-                    ["resume-images"],
-                ):
-                    fee = "整批图片计费制作，不自动补拍。"
-                elif not target.get("allow_retake"):
-                    fee = "单次制作，断点续算另计费。"
                 binding = DriveProject(
                     ctl.db, project, ctl.context(project).project
                 ).binding()
@@ -827,9 +840,7 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                 description += (
                     "\n" + str(target.get("text", "")).split(" CONFIRM")[0][:1600]
                 )
-                charge = target.get("billing_notice")
-                if not isinstance(charge, str) or not charge.strip():
-                    charge = "按项目算力配置申请，获配后计费。" + fee
+                charge = production_charge(target)
                 return (
                     f"确认计费制作 · {key}\n{charge}\n{description}\n视频上传项目 Drive 待验收，人工通过后归档。图片按筛选结果交付。",
                     digest(
@@ -840,6 +851,9 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                                 for k in (
                                     "plan_hash",
                                     "inputs_hash",
+                                    "preflight_hash",
+                                    "text",
+                                    "detail",
                                     *(
                                         ("billing_notice",)
                                         if "billing_notice" in target

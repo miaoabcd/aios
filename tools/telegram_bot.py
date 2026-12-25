@@ -142,6 +142,31 @@ def _manual_result(control: Control, project: str, run: str, chat: int) -> objec
         return f"成果未通过核验。请核对执行证据后重新获取结果。\n任务 {run}"
 
 
+def _confirmation(
+    reply: Document,
+    intent: dialogue.Intent,
+    question: str,
+    seal: str,
+    label: str = "确认执行",
+) -> Document:
+    token = os.urandom(12).hex()
+    reply["reply_markup"] = {
+        "inline_keyboard": [
+            [
+                {"text": text, "callback_data": f"talk/{token}/{code}"}
+                for text, code in ((label, "ok"), ("修改", "edit"), ("取消", "cancel"))
+            ]
+        ]
+    }
+    return {
+        "intent": intent.model_dump(),
+        "seal": seal,
+        "summary": question,
+        "expires": time.time() + 900,
+        "token": token,
+    }
+
+
 def _command_reply(address: Document, cmd: str, result: object, *, raw: bool = False,
                    as_document: bool = False, page: int = 1, run: str = "") -> Document:
     if isinstance(result, str) and not raw:
@@ -537,17 +562,28 @@ class Gateway:
             ctl = self.control(chat)
             project, _ = self.chat_preferences(ctl, chat, ctl.projects())
             rows = self.db.bot_commands
-            row = rows.find_one(
-                {
-                    "bot_id": self.access.bot_id,
-                    "chat": chat,
-                    "project": project,
-                    "principal": ctl.actor.principal,
-                    "status": "PREPARED",
-                    "offer.token": token,
-                    "offer.expires": {"$gt": time.time()},
-                }
-            )
+            binding: Document = {
+                "bot_id": self.access.bot_id,
+                "chat": chat,
+                "project": project,
+                "principal": ctl.actor.principal,
+                "offer.token": token,
+                "offer.expires": {"$gt": time.time()},
+            }
+            row = rows.find_one({**binding, "status": "PREPARED"})
+            if not row:
+                # A completed storyboard is a Bot notification, not a user turn.
+                sent = self.db.bot_deliveries.find_one(
+                    {
+                        "chat_id": chat,
+                        "message_id": number,
+                        "status": "SENT",
+                        **{f"board.{k}": v for k, v in binding.items()},
+                    }
+                )
+                if sent:
+                    row = document(sent["board"])
+                    row.update(number=number, prefs={})
             if not row or not self.db.bot_deliveries.find_one(
                 {
                     "_id": self.delivery_id(string_field(row, "_id")),
@@ -675,29 +711,10 @@ class Gateway:
                 ):
                     raise StudioError("方案已发生变化或确认已过期，请重新核对。")
                 if question and not approved:
-                    token = os.urandom(12).hex()
-                    fields["offer"] = {
-                        "intent": intent.model_dump(),
-                        "seal": seal,
-                        "summary": question,
-                        "expires": time.time() + 900,
-                        "token": token,
-                    }
                     reply = respond(
                         f"{project} · 请确认操作\n{question}\n15 分钟内有效。"
                     )
-                    reply["reply_markup"] = {
-                        "inline_keyboard": [
-                            [
-                                {"text": label, "callback_data": f"talk/{token}/{code}"}
-                                for label, code in (
-                                    ("确认执行", "ok"),
-                                    ("修改", "edit"),
-                                    ("取消", "cancel"),
-                                )
-                            ]
-                        ]
-                    }
+                    fields["offer"] = _confirmation(reply, intent, question, seal)
                     if intent.action in ("pick", "pitches"):
                         turn.update(operation=intent.action, args=intent.args)
                     elif intent.action not in dialogue.ADMIN:
@@ -878,7 +895,8 @@ class Gateway:
         )
 
     def deliver(
-        self, key: str, payload: Document, *, receipt_only: bool = False
+        self, key: str, payload: Document, *, receipt_only: bool = False,
+        board: Document | None = None,
     ) -> str:
         # Telegram has no idempotency header. Uncertain deliveries stay on the ledger.
         ident = self.delivery_id(key)
@@ -927,6 +945,7 @@ class Gateway:
             {
                 "$set": {
                     "status": "SENT",
+                    **({"board": board} if board else {}),
                     "message_id": document(result).get("message_id")
                     if is_document(result)
                     else None,
@@ -2394,17 +2413,79 @@ class Gateway:
         )
         return True
 
+    def board_confirmation(
+        self, desk: Desk, job: Document, chat: int
+    ) -> tuple[Document, Document] | None:
+        if not self.conversational or job["state"] != "done" or not desk.can_render:
+            return None
+        if job.get("shot_briefs") and job["action"] == "library" and desk.library:
+            operation = "library produce"
+        elif job.get("plan_hash") and job["action"] in (
+            "plan",
+            "first",
+            "reference",
+            "remix",
+        ):
+            if dialogue.image_plan(job):
+                return None
+            operation = "render"
+        else:
+            return None
+        key = string_field(job, "_id")
+        board: Document = {
+            "_id": f"studio/{key}",
+            "chat": chat,
+            "bot_id": self.access.bot_id,
+            "project": desk.project,
+            "workspace_key": desk.key,
+            "principal": job["principal_id"],
+            "dialog_epoch": job.get("epoch"),
+        }
+        intent = dialogue.Intent(action="studio", args=f"{operation} {key}")
+        try:
+            question, seal = dialogue.review(desk.ctl, board, intent, board=job)
+        except (KeyError, PermissionError, ValueError):
+            return None
+        if not question:
+            return None
+        content = (
+            str(job.get("text", ""))
+            .rstrip()
+            .removesuffix(f"/studio {operation} {key} CONFIRM")
+            .strip()
+        )
+        body = "\n".join(
+            filter(
+                None,
+                (
+                    f"{desk.project} · 分镜已就绪，尚未开拍 · {key}",
+                    dialogue.production_charge(job),
+                    f"请核对分镜后再确认。卡片 15 分钟内有效，过期可发送「确认开拍 {key}」重新获取。",
+                    str(job.get("detail", "")),
+                    content,
+                ),
+            )
+        )
+        reply = _command_reply({"chat_id": chat}, "/studio", body)
+        board["offer"] = _confirmation(
+            reply, intent, question, seal, "确认开拍（计费）"
+        )
+        return reply, board
+
     def send_studio_results(self) -> None:
         for row in self.db.studio_jobs.find(
             {"bot": self.access.bot_id, "notify": True}
         ).limit(20):
             try:
-                with self.studio_recipient(row) as (chat, _desk):
+                with self.studio_recipient(row) as (chat, desk):
                     key = string_field(row, "_id")
                     event = f"studio/{key}"
+                    board = None
                     reply: Document = _command_reply(
                         {"chat_id": chat}, "/studio", receipt(row)
                     )
+                    if card := self.board_confirmation(desk, row, chat):
+                        reply, board = card
                     if row["state"] in ("inspect", "failed") and not row.get("acceptance"):
                         body = receipt(row)
                         if not row.get("creative_decision"):
@@ -2443,7 +2524,7 @@ class Gateway:
                                 ]
                             },
                         }
-                    if self.deliver(event, reply) == "RETRY":
+                    if self.deliver(event, reply, board=board) == "RETRY":
                         continue
             except (ValueError, PermissionError):
                 pass

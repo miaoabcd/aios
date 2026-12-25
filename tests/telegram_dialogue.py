@@ -269,6 +269,145 @@ class ConversationTests(ManagementFixture):
             g.message(message(711, 4, "/studio list"))
             self.assertEqual(model.call_count, 3)
 
+    @staticmethod
+    def press_card(g: Gateway, button: Document, chat: int, number: int) -> None:
+        g.message(
+            {
+                "callback_query": {
+                    "from": {"id": chat, "is_bot": False},
+                    "id": "abc",
+                    "message": {
+                        "message_id": number,
+                        "chat": {"id": chat, "type": "private"},
+                        "from": {"id": g.access.bot_id},
+                    },
+                    "data": button["callback_data"],
+                }
+            }
+        )
+
+    def test_ready_board_offers_paid_shoot_without_a_second_prompt(self):
+        g = self.gateway(9842)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        job = desk.submit("library sequence 2 cats", "board", chat=711, bot=9842)
+        key = string_field(job, "_id")
+        _ = jobs.update_one(
+            {"_id": key},
+            {
+                "$set": {
+                    "state": "done",
+                    "notify": True,
+                    "shot_briefs": ["one", "two"],
+                    "text": f"分镜内容\n/studio library produce {key} CONFIRM",
+                }
+            },
+        )
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 89}) as send,
+            patch.object(ModelManager, "decide") as model,
+        ):
+            g.send_studio_results()
+            g.send_studio_results()
+            send.assert_called_once()
+            fields = cast(Document, send.call_args.args[1])
+            self.assertIn("分镜内容", str(fields["text"]))
+            self.assertIn("最多 4 次拍摄", str(fields["text"]))
+            self.assertNotIn("CONFIRM", str(fields["text"]))
+            buttons = cast(
+                list[list[Document]],
+                document(fields["reply_markup"])["inline_keyboard"],
+            )
+            self.assertIn("确认开拍", str(buttons[0][0]["text"]))
+            self.assertEqual(jobs.count_documents({"bot": 9842}), 1)
+
+            self.press_card(g, buttons[0][0], 712, 89)
+            self.press_card(g, buttons[0][0], 711, 90)
+            self.assertFalse(g.dialogue_next())
+            self.press_card(g, buttons[0][0], 711, 89)
+            self.press_card(g, buttons[0][0], 711, 89)
+            self.assertTrue(g.dialogue_next())
+            self.assertFalse(g.dialogue_next())
+            self.assertEqual(
+                jobs.count_documents({"args": f"produce {key} CONFIRM"}), 1
+            )
+            model.assert_not_called()
+
+    def test_single_shoot_card_checks_changes_and_omits_children(self):
+        g = self.gateway(9843)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        with patch.object(g.bot, "call", return_value={"message_id": 81}) as send:
+            for case in ("group", "withdrawn", "repair_of", "eligible"):
+                job = desk.submit("plan cat", case, chat=711, bot=9843)
+                fields: Document = {
+                    "state": "done",
+                    "notify": True,
+                    "plan_hash": "a" * 64,
+                    "text": "猫" * 4000,
+                    "billing_notice": "本次按秒计费",
+                }
+                if case != "eligible":
+                    fields[case] = True
+                _ = jobs.update_one({"_id": job["_id"]}, {"$set": fields})
+                g.send_studio_results()
+                sent = cast(Document, send.call_args.args[1])
+                if case != "eligible":
+                    self.assertNotIn("reply_markup", sent)
+                    continue
+                self.assertIn("本次按秒计费", str(sent["caption"]))
+                buttons = cast(
+                    list[list[Document]],
+                    document(sent["reply_markup"])["inline_keyboard"],
+                )
+                _ = jobs.update_one(
+                    {"_id": job["_id"]}, {"$set": {"billing_notice": "价格已变"}}
+                )
+                self.press_card(g, buttons[0][0], 711, 81)
+                self.assertTrue(g.dialogue_next())
+                self.assertEqual(
+                    jobs.count_documents({"action": "render", "parent": job["_id"]}), 0
+                )
+
+    def test_board_card_expiry_edit_cancel_and_single_shoot(self):
+        g = self.gateway(9844)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        for number, choice in enumerate(("expired", "edit", "cancel", "ok"), 91):
+            job = desk.submit("plan cat", choice, chat=711, bot=9844)
+            _ = jobs.update_one(
+                {"_id": job["_id"]},
+                {
+                    "$set": {
+                        "state": "done",
+                        "notify": True,
+                        "plan_hash": "b" * 64,
+                        "text": "小猫挥手",
+                    }
+                },
+            )
+            with patch.object(
+                g.bot, "call", return_value={"message_id": number}
+            ) as send:
+                g.send_studio_results()
+                sent = cast(Document, send.call_args.args[1])
+                buttons = cast(
+                    list[list[Document]],
+                    document(sent["reply_markup"])["inline_keyboard"],
+                )
+                button = buttons[0][{"edit": 1, "cancel": 2}.get(choice, 0)]
+                if choice == "expired":
+                    _ = self.db.bot_deliveries.update_one(
+                        {"_id": g.delivery_id(f"studio/{job['_id']}")},
+                        {"$set": {"board.offer.expires": 0}},
+                    )
+                self.press_card(g, button, 711, number)
+                self.assertEqual(g.dialogue_next(), choice != "expired")
+                self.assertEqual(
+                    jobs.count_documents({"parent": job["_id"], "action": "render"}),
+                    int(choice == "ok"),
+                )
+
     def test_paid_action_bound_to_user_message_and_single_click(self):
         from tools.telegram_dialogue import Intent
 
@@ -690,7 +829,7 @@ class ConversationTests(ManagementFixture):
                                 "from": {"id": 9841}},
                 }})
                 self.assertEqual(jobs.count_documents({"bot": 9841}), 1 if num == 38 else 2)
-            self.assertEqual(jobs.count_documents({"action": "render"}), 0)
+            self.assertEqual(jobs.count_documents({"bot": 9841, "action": "render"}), 0)
             self.assertEqual(jobs.count_documents({"args": {"$regex": "^sequence 2 dance.*换个结尾"}}), 1)
 
     def test_drive_only_acceptance_and_callbacks(self):
@@ -865,7 +1004,7 @@ class ConversationTests(ManagementFixture):
                 ),
                 1,
             )
-            self.assertFalse(self.db.studio_jobs.find_one({"action": "render"}))
+            self.assertFalse(self.db.studio_jobs.find_one({"bot": 9814, "action": "render"}))
             self.assertEqual(
                 g.chat_preferences(g.control(711), 711, ["other", "p"])[0], "other"
             )
