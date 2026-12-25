@@ -13,6 +13,142 @@ from tools.telegram_bot import Bot, Gateway
 
 
 class ConversationTests(ManagementFixture):
+    def test_owned_serial_direct_story_instead_of_unbound_plan(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9821)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        root = desk.submit("library serial list", "series")
+        _ = jobs.update_one(
+            {"_id": root["_id"]},
+            {"$set": {"state": "done", "serial_root": {"name": "小院"}}},
+        )
+        sid = string_field(root, "_id")
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 88}),
+            patch.object(
+                ModelManager,
+                "decide",
+                return_value=Intent(
+                    action="studio", args="plan 为《小院》第二集规划分镜，笨拙的华尔兹"
+                ),
+            ) as model,
+        ):
+            g.message(message(711, 1, "嗯，第二集吧，笨拙的华尔兹，仅规划，不开拍"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            job = jobs.find_one({"bot": 9821})
+            assert job is not None
+            self.assertEqual(job["action"], "library")
+            self.assertTrue(str(job["args"]).startswith(f"serial story {sid} 20 "))
+            self.assertIn("华尔兹", str(job["args"]))
+            model.return_value = Intent(action="studio", args="plan 猫弹琴")
+            g.message(message(711, 2, "《小院》第三集，15秒，猫弹琴"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            self.assertEqual(
+                jobs.count_documents({"args": {"$regex": f"^serial story {sid} 15 "}}),
+                1,
+            )
+            _ = jobs.insert_one(
+                {
+                    **root,
+                    "_id": "b" * 16,
+                    "request": "other",
+                    "state": "done",
+                    "serial_root": {"name": "花园"},
+                }
+            )
+            g.message(message(711, 3, "接着拍下一集，猫弹琴"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            self.assertEqual(jobs.count_documents({"bot": 9821}), 2)
+            g.message(message(711, 4, "另做一条独立短片，猫弹琴"))
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(jobs.count_documents({"bot": 9821, "action": "plan"}), 1)
+
+    def test_no_guessing_a_series_or_reusing_a_standalone_episode(self):
+        from core.emergency import epoch
+        from core.studio import StudioError
+        from tools.telegram_dialogue import Intent, review
+
+        gateway = self.gateway(9823)
+        ctl = gateway.control(711)
+        desk = Desk(ctl, "p")
+        roots: list[Document] = []
+        for name in ("小院", "花园"):
+            root = desk.submit("library serial list", name)
+            fields: Document = {"state": "done", "serial_root": {"name": name}}
+            _ = self.db.studio_jobs.update_one({"_id": root["_id"]}, {"$set": fields})
+            roots.append({**root, **fields})
+        guessed = Intent(
+            action="studio", args=f"library serial story {roots[0]['_id']} 20 小猫跳舞"
+        )
+        with patch.object(ModelManager, "decide", return_value=guessed):
+            gateway.message(message(711, 1, "下一集，跳舞"))
+            self.assertTrue(gateway.dialogue_next())
+            self.assertFalse(self.db.studio_jobs.find_one({"bot": 9823}))
+        old = desk.submit("plan 《小院》第二集，跳舞", "old")
+        _ = self.db.studio_jobs.update_one(
+            {"_id": old["_id"]}, {"$set": {"state": "done", "plan_hash": "a" * 64}}
+        )
+        row: Document = {
+            "project": "p",
+            "prompt": "开拍",
+            "dialog_epoch": epoch(),
+            "workspace_key": desk.key,
+            "principal": ctl.actor.principal,
+        }
+        with self.assertRaises(StudioError):
+            _ = review(ctl, row, Intent(action="studio", args=f"render {old['_id']}"))
+
+    def test_episode_confirmation_lists_bound_assets(self):
+        from core.emergency import epoch
+        from core.studio import StudioError
+        from tools.telegram_dialogue import Intent, review
+
+        ctl = self.gateway(9822).control(711)
+        desk = Desk(ctl, "p")
+        row: Document = {
+            "project": "p",
+            "dialog_epoch": epoch(),
+            "workspace_key": desk.key,
+            "principal": ctl.actor.principal,
+            "prompt": "确认整组",
+        }
+        seq = desk.submit("library serial story " + "a" * 16 + " 10 waltz", "story")
+        key = string_field(seq, "_id")
+        jobs = self.db.studio_jobs
+        _ = jobs.update_one(
+            {"_id": key}, {"$set": {"state": "done", "shot_briefs": ["hd a", "hd b"]}}
+        )
+        intent = Intent(action="studio", args="library produce " + key)
+        with self.assertRaises(StudioError):
+            _ = review(ctl, row, intent)
+        _ = jobs.update_one(
+            {"_id": key},
+            {
+                "$set": {
+                    "episode": {
+                        "world": {
+                            "name": "小院",
+                            "scene": "c" * 16,
+                            "cast": {"豆包": {"photo": "d" * 16}},
+                        },
+                        "roles": [["豆包"], []],
+                        "seconds": 10,
+                        "motion": {"title": "waltz.mp4", "shot": 2},
+                    }
+                }
+            },
+        )
+        summary, seal = review(ctl, row, intent)
+        for text in ("小院", "豆包", "c" * 16, "群像", "waltz.mp4"):
+            self.assertIn(text, summary)
+        _ = jobs.update_one({"_id": key}, {"$set": {"episode.world.scene": "b" * 16}})
+        self.assertNotEqual(review(ctl, row, intent)[1], seal)
+
     def test_studio_provider_quote_bound_to_confirmation(self):
         from core.emergency import epoch
         from tools.telegram_dialogue import Intent, review

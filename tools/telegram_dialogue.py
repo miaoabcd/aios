@@ -79,6 +79,7 @@ library suggest 创意、plan pick 推荐编号 序号、library actors、librar
 当前附件：asset 登记；analyze 分析视频；用户要求直接用附件做分镜时 first @ 创意、reference @ 创意，@ 指当前附件。已登记素材用 first 图片编号 创意、reference 图片编号,视频编号 创意、analyze 视频编号。remix 分析编号 1至3的序号 补充说明。
 library sequence 2至6的数字 [wan] [actor 演员编号] 故事 生成整组分镜。修改单个镜头也要保留组内其他镜头和原顺序，重建完整新版本。render 已完成分镜编号、library produce 分镜组编号 仅在明确要求开拍时请求确认。
 视频连续剧用 library serial，区别于图片 plan series 和文章选题。视频系列列表见 video_serials。library serial list、library serial show 系列编号、library serial ideas 系列编号 [要求] 每批给三个故事，换一批也用 ideas。library serial plan 候选批次编号 序号1至3 时长秒数6至30 [补充要求] 仅规划，使用 suggestions 对应的批次编号；没指定时长可用20秒。优先使用引用消息内的候选批次，只有一个明确系列时可用其最新候选。选故事不代表开拍。切勿猜编号。
+用户已指定系列剧情（包括续集、重做）直接用 library serial story 系列编号 时长秒数6至30 完整剧情和要求，默认20秒，不用候选批次，不得转成普通 plan、sequence 或 task。保留指定动作、场景与音频要求。只有明确选择候选时才用 serial plan。系列不明确先询问。
 library serial create 本人验收成片编号 场景图片编号 系列名 | 场景风格 | 首集剧情、library serial cast 系列编号 演员卡编号,演员卡编号、library serial scene 系列编号 场景图编号 完整场景风格。缺少素材先询问。
 list 查近期；show 制作编号 查看真实进度；stop 制作编号、library halt 整组制作编号。library review [编号]、library preview/approve 编号、library revise 编号 修改意见、library reject 编号 放弃理由、library cut 编号,编号 natural、library post 编号 warm。
 多条记录可能是不同任务，优先当前引用及其后续制作编号。未完成的分镜应查询或等待，不可重复下单。"""
@@ -313,6 +314,72 @@ def public_task(
     return value
 
 
+def _episode_intent(
+    intent: Intent, prompt: str, serials: list[Document], quoted_args: str = ""
+) -> Intent:
+    """A named episode must not silently become a standalone clip."""
+    if intent.action != "studio" or not serials:
+        return intent
+    args = intent.args.strip()
+    story = args.startswith("library serial story ")
+    if not story and not args.startswith(
+        ("plan ", "library sequence ", "first ", "reference ", "remix ")
+    ):
+        return intent
+    if args.split()[:2] in (["plan", "images"], ["plan", "series"], ["plan", "edit"]):
+        return intent
+    if "CONFIRM" in args.split() or args.startswith("plan retake "):
+        return intent
+    part = re.compile(
+        r"第[零〇一二三四五六七八九十百两0-9]+集|[上下新这]一?集|续集|\bepisode\s*\d+",
+        re.IGNORECASE,
+    )
+    names = {
+        string_field(item, "_id"): string_field(document(item["serial_root"]), "name")
+        for item in serials
+    }
+
+    def matches(text: str) -> list[str]:
+        return [
+            sid
+            for sid, name in names.items()
+            if sid in text
+            or f"《{name}》" in text
+            or (
+                name.casefold() in text.casefold()
+                and (part.search(text) or "系列" in text)
+            )
+        ]
+
+    explicit = matches(prompt)
+    implied = matches(args)
+    if not (story or explicit or implied or part.search(prompt) or part.search(args)):
+        return intent
+    choices = explicit or matches(quoted_args)
+    if not choices and len(names) == 1:
+        choices = implied
+    if not choices and len(names) == 1 and "《" not in prompt + args:
+        choices = list(names)
+    if len(choices) != 1 or (implied and choices != implied):
+        raise StudioError("请明确要续拍的系列名或系列编号，尚未提交分镜。")
+    sid = choices[0]
+    if story:
+        if args.split()[3:4] != [sid]:
+            raise StudioError("系列编号与指定系列不一致，请核对。")
+        return intent
+    if not args.startswith(("plan ", "library sequence ")) or "@" in args.split():
+        raise StudioError("已有系列需要沿用场景和演员，请先说明附件用途。")
+    duration = re.search(
+        r"(?<![\d.])(\d+)\s*(?:秒|s\b|seconds?\b)", prompt, re.IGNORECASE
+    )
+    seconds = duration[1] if duration else "20"
+    brief = args.split(maxsplit=3 if args.startswith("library sequence ") else 1)[-1]
+    route = f"library serial story {sid} {seconds} {brief}"
+    if len(route) > 4000:
+        raise StudioError("系列剧情过长，请精简后重试。")
+    return Intent(action="studio", args=route)
+
+
 def decide(ctl: Control, row: Document) -> Intent:
     project = verify(ctl, row)
     db = ctl.db
@@ -520,7 +587,38 @@ def decide(ctl: Control, row: Document) -> Intent:
         "attachment": row.get("media"),
         "current": row["prompt"],
     }
-    return team.manager.decide(team.ctx.run_id, "public", material, Intent)
+    intent = team.manager.decide(team.ctx.run_id, "public", material, Intent)
+    return _episode_intent(
+        intent, string_field(row, "prompt"), serials, str(anchor.get("args", ""))
+    )
+
+
+def _series_confirmation(target: Document, count: int) -> str:
+    episode = target.get("episode")
+    if not is_document(episode):
+        if str(target.get("args", "")).startswith("serial "):
+            raise StudioError("缺少系列绑定，请重新生成系列分镜。")
+        return ""
+    world = document(episode["world"])
+    cast_list = document(world["cast"])
+    roles = episode.get("roles")
+    if not isinstance(roles, list) or len(cast(list[object], roles)) != count:
+        raise StudioError("缺少逐镜选角，请重新生成系列分镜。")
+    lines = [
+        f"《{world['name']}》· {episode['seconds']} 秒 · 场景图 {string_field(world, 'scene')}"
+    ]
+    for i, names in enumerate(cast(list[object], roles), 1):
+        if (
+            not is_string_list(names)
+            or len(names) > 2
+            or any(n not in cast_list for n in names)
+        ):
+            raise StudioError("系列演员与分镜不匹配，请重新规划。")
+        lines.append(f"镜头 {i} · " + ("、".join(names) or "群像（仅场景图）"))
+    motion = episode.get("motion")
+    if is_document(motion):
+        lines.append(f"动作参考 · 镜头 {motion['shot']} · {motion['title']}")
+    return "\n".join(lines) + "\n"
 
 
 def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
@@ -634,7 +732,7 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                 ctl.admin()
             if op == "serial":
                 verb = rest.partition(" ")[0]
-                if verb in ("list", "show", "ideas", "plan"):
+                if verb in ("list", "show", "ideas", "plan", "story"):
                     return "", ""
                 if verb in ("create", "cast", "scene"):
                     return "更新个人视频系列，已有分镜和成片保留。\n" + rest, args
@@ -673,7 +771,26 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                     or target.get("group")
                 ):
                     raise StudioError("请使用尚未开拍的独立分镜或图片计划。")
-                description = str(target.get("args", ""))[:380]
+                target_args = str(target.get("args", ""))
+                if op == "render" and target.get("action") == "plan" and desk.library:
+                    owned = list(
+                        ctl.db.studio_jobs.find(
+                            {
+                                **desk.scope,
+                                "principal_id": ctl.actor.principal,
+                                "action": "library",
+                                "state": "done",
+                                "serial_root": {"$exists": True},
+                            },
+                            {"serial_root.name": 1},
+                        )
+                    )
+                    standalone = Intent(action="studio", args="plan " + target_args)
+                    if _episode_intent(standalone, target_args, owned) != standalone:
+                        raise StudioError(
+                            "旧分镜未绑定系列，不能直接开拍。请指定系列及剧情重新规划。"
+                        )
+                description = target_args[:380]
                 fee = (
                     "独立审片明确退修后每镜头最多自动补拍 1 次，补拍和断点续算另计费。"
                 )
@@ -681,6 +798,7 @@ def review(ctl: Control, row: Document, intent: Intent) -> tuple[str, str]:
                     shots = target["shot_briefs"]
                     if not is_string_list(shots) or not 2 <= len(shots) <= 6:
                         raise StudioError("分镜组需要 2 至 6 个镜头。")
+                    description = _series_confirmation(target, len(shots)) + description
                     fee = (
                         f"整组 {len(shots)} 个镜头一次确认，含补拍最多 {2 * len(shots)} 次拍摄。"
                         + fee
