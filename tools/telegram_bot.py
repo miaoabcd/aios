@@ -73,6 +73,7 @@ from tools.telegram_schedules import schedule_command, topic_command
 from tools.telegram_supervisor import HELP as SUPERVISOR_HELP
 from tools.telegram_supervisor import Supervisor
 from tools.telegram_text import (
+    intervention,
     page_text,
     project_question,
     raw_request,
@@ -293,6 +294,24 @@ def _command_help(ctl: Control, chat: int) -> str:
     return "\n".join(lines)
 
 
+def _creative_plan(row: Document) -> str:
+    action = string_field(row, "action")
+    args = str(row.get("args", ""))
+    fix = row.get("suggested_fix")
+    if (row.get("state") != "failed" or not row.get("creative_decision") or row.get("group")
+            or not isinstance(fix, str) or not fix.strip() or not args or row.get("internal_plan")
+            or args.startswith(("retake ", "pick ")) or len(args) + len(fix) > 3950):
+        return ""
+    if action == "library":
+        if not args.startswith(("serial story ", "serial plan ", "sequence ")):
+            return ""
+        if args.startswith("serial story ") and len(args.partition(" story ")[2]) + len(fix) > 1980:
+            return ""
+    elif action not in ("plan", "reference", "first", "remix"):
+        return ""
+    return f"{action} {args}。按创意预审建议修改：{fix}"
+
+
 class BotRateLimited(ValueError):
     def __init__(self, delay: int):
         super().__init__("Bot API rate limit")
@@ -436,6 +455,10 @@ class Gateway:
         _ = db.studio_jobs.create_index(
             [("bot", 1), ("state", 1), ("created", 1)],
             partialFilterExpression={"action": "render"}, name="studio_progress",
+        )
+        _ = db.studio_jobs.create_index(
+            [("bot", 1), ("repair_alert", 1)], partialFilterExpression={"repair_alert": True},
+            name="studio_repairs",
         )
         _ = db.bot_jobs.create_index([("bot_id", 1), ("done", 1)])
         _ = db.bot_jobs.create_index([("bot_id", 1), ("chat", 1), ("project", 1), ("run_id", 1)],
@@ -735,7 +758,7 @@ class Gateway:
             reply = respond(str(exc))
         except WaitingMaster:
             reply = respond(
-                "主控模型暂不可用，未创建任务。可稍后重试，或使用已有命令。"
+                "主控模型暂不可用，未创建任务。建议稍后重发这条消息一次，或用 /help 查看命令。若仍失败，请管理员检查主备模型登录。"
             )
         except ProjectLimitReached:
             reply = respond("已达项目额度，请在额度恢复后重试。")
@@ -2091,6 +2114,40 @@ class Gateway:
     def send_studio_progress(self, now: float) -> None:
         if not self.access.bot_id:
             return
+        jobs = self.db.studio_jobs
+        repairs: Document = {
+            "bot": self.access.bot_id, "repair_alert": True, "epoch": epoch(),
+            "state": "running", "repair_round": {"$gt": 5}, "withdrawn": {"$ne": True},
+        }
+        for row in jobs.find(repairs).limit(20):
+            try:
+                check_running()
+                with self.studio_recipient(row) as (chat, desk):
+                    key = string_field(row, "_id")
+                    guard = {**repairs, "_id": key, "workspace": desk.key,
+                             "chat": chat, "principal_id": row["principal_id"]}
+                    if not jobs.find_one(guard, {"_id": 1}):
+                        continue
+                    note = (
+                        f"{desk.project} · 分镜返修已超过 5 轮\n"
+                        f"第 {row['repair_round']} 轮复审仍未通过。{str(row.get('detail', ''))[:380]}\n"
+                        "建议继续等待。无需回复，系统会继续返修和复审。"
+                        "返修只修改分镜，不增加拍摄次数。停止后不会继续后续镜头。\n"
+                        f"/studio stop {key}"
+                    )
+                    result = self.deliver(f"studio/{key}/repair", {
+                        "method": "sendMessage", "chat_id": chat, "text": note,
+                        "link_preview_options": {"is_disabled": True},
+                        "reply_markup": {"inline_keyboard": [[
+                            {"text": "停止返修", "callback_data": f"film/{key}/stop"}
+                        ]]},
+                    })
+                    if result != "RETRY":
+                        _ = jobs.update_one(guard, {"$unset": {"repair_alert": ""}})
+            except EmergencyStop:
+                return
+            except (ValueError, KeyError, PermissionError, ResourceBusy):
+                continue
         due: Document = {
             "bot": self.access.bot_id, "action": "render", "epoch": epoch(),
             "stop": {"$ne": True}, "withdrawn": {"$ne": True},
@@ -2102,7 +2159,6 @@ class Gateway:
                  "wait_notice_at": {"$not": {"$gt": now - WAIT_INTERVAL}}},
             ],
         }
-        jobs = self.db.studio_jobs
         for row in jobs.find(due):
             try:
                 check_running()
@@ -2168,7 +2224,7 @@ class Gateway:
     def film_button(self, callback: Document) -> None:
         sender, msg = callback.get("from"), callback.get("message")
         match = re.fullmatch(
-            r"film/([a-f0-9]{16})/(approve|edit|drop)", str(callback.get("data", ""))
+            r"film/([a-f0-9]{16})/(approve|edit|drop|stop|replan)", str(callback.get("data", ""))
         )
         if (
             not match
@@ -2191,16 +2247,48 @@ class Gateway:
         ):
             return
         key, choice = match.groups()
+        event = f"studio/{key}"
+        if choice != "replan":
+            event += "/repair" if choice == "stop" else "/acceptance"
         try:
             if not self.db.bot_deliveries.find_one(
                 {
-                    "_id": self.delivery_id(f"studio/{key}/acceptance"),
+                    "_id": self.delivery_id(event),
                     "chat_id": chat,
                     "message_id": number,
                     "status": "SENT",
                 }
             ):
-                raise FilmNotice("无法核实这条消息，请使用原私聊中的最新验收卡。")
+                raise FilmNotice("无法核实这条消息，请使用原私聊中的最新操作卡。")
+            if choice == "replan":
+                check_running()
+                original = self.db.studio_jobs.find_one({
+                    "_id": key, "chat": chat, "bot": self.access.bot_id, "epoch": epoch(),
+                    "creative_decision": True, "withdrawn": {"$ne": True}, "state": "failed",
+                })
+                if not original or not (command := _creative_plan(original)):
+                    raise FilmNotice("原分镜已不可用，请查看最新记录。")
+                with self.studio_recipient(original) as (_, source):
+                    revised = source.submit(command, f"replan/{key}", chat=chat, bot=self.access.bot_id)
+                    new_id = string_field(revised, "_id")
+                _ = self.deliver(f"studio/{key}/replanned", {
+                    "method": "sendMessage", "chat_id": chat, "reply_parameters": {"message_id": number},
+                    "text": f"已按建议提交分镜规划，未开拍。查看进度 /studio show {new_id}",
+                })
+                raise FilmNotice("已提交重新规划，无需重复点击。")
+            if choice == "stop":
+                check_running()
+                item = self.db.studio_jobs.find_one({
+                    "_id": key, "chat": chat, "bot": self.access.bot_id,
+                    "repair_round": {"$gt": 5}, "epoch": epoch(), "withdrawn": {"$ne": True},
+                })
+                if not item:
+                    raise FilmNotice("此返修已失效，请查看制作台。")
+                with self.studio_recipient(item) as (_, target):
+                    ended = target.submit("stop " + key, f"stop-repair/{key}")
+                if ended["state"] == "cancelled":
+                    raise FilmNotice("返修已停止。")
+                raise FilmNotice("这轮返修已经结束，请查看最新分镜状态。")
             desk = self.pending_film(self.control(chat), chat, key)
             if choice == "edit":
                 status = self.deliver(
@@ -2317,6 +2405,16 @@ class Gateway:
                     reply: Document = _command_reply(
                         {"chat_id": chat}, "/studio", receipt(row)
                     )
+                    if row["state"] in ("inspect", "failed") and not row.get("acceptance"):
+                        body = receipt(row)
+                        if not row.get("creative_decision"):
+                            body += (f"\n建议先查看记录 /studio show {key}，核对原因后回复这条消息说明要调整的地方。"
+                                     "如涉及计费，请先核对已有结果，避免重复开拍。")
+                        reply = _command_reply({"chat_id": chat}, "/studio", body)
+                    if _creative_plan(row):
+                        reply["reply_markup"] = {"inline_keyboard": [[{
+                            "text": "按建议重新规划", "callback_data": f"film/{key}/replan",
+                        }]]}
                     if (
                         row.get("acceptance")
                         and row["state"] == "inspect"
@@ -2353,22 +2451,19 @@ class Gateway:
                 {"_id": row["_id"], "state": row["state"]}, {"$unset": {"notify": ""}}
             )
 
-    def scheduled_blocker(self, run: str, status: Document) -> str | None:
-        """A final-only watcher may break silence when automatic progress has stopped."""
-        reason = {
-            "waiting_worker": "Worker 不可用，请检查实例、角色和浏览器预检",
-            "waiting_master": "主控规划未完成，请检查规划模型",
-            "waiting_budget": "项目额度不足，请检查限额",
-            "waiting_policy": "资料策略限制了执行，请核对项目策略",
-        }.get(str(status.get("status")))
-        if not reason or "login_engine" in status:
+    def intervention_notice(self, run: str, status: Document) -> str | None:
+        """Allow a final-only watcher to report actionable stops, never transient planning."""
+        state = str(status.get("status"))
+        if state not in ("waiting_worker", "waiting_master", "waiting_budget", "waiting_policy", "paused"):
+            return None
+        if "login_engine" in status:
             return None
         if "scheduler" not in status and not self.db.team_requests.find_one({
-            "_id": run, "admitted": {"$ne": True}, "status": status["status"],
+            "_id": run, "admitted": {"$ne": True}, "status": state,
             "planning.state": {"$in": ["finished", "failed"]}, "login_engine": {"$exists": False},
         }, {"_id": 1}):
             return None
-        return reason
+        return intervention(state, run)
 
     def refresh(self) -> None:
         if self.supervisor:
@@ -2430,8 +2525,7 @@ class Gateway:
                     pending: Document = {}
                     if quiet and not terminal:
                         pending = owner.team(project, watched).status()
-                        if "schedule_key" in row:
-                            blocker = self.scheduled_blocker(ctx.run_id, pending)
+                        blocker = self.intervention_notice(ctx.run_id, pending)
                         if not blocker and pending.get("status") not in ("waiting_site", "cancelled", "needs_reconciliation"):
                             _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
                             continue
@@ -2446,7 +2540,7 @@ class Gateway:
                     terminal = terminal or report.get("status") == "cancelled"
                     if blocker:
                         reply = {**address, "method": "sendMessage",
-                                 "text": f"项目 {project} 的定时任务未交付。{blocker}，处理后在控制台恢复原任务。\n任务 {ctx.run_id}"}
+                                 "text": f"项目 {project} 的任务未交付。\n{blocker}"}
                     elif report.get("status") == "completed":
                         final_result = True
                         terminal = True
@@ -2474,14 +2568,15 @@ class Gateway:
                         else:
                             notice = "\n".join((
                                 f"项目 {project} 的 Worker 申请访问 {snapshot['origin']}。批准后此项目的浏览器可再次访问。",
-                                f"查看申请 /approval {site['reference']}",
+                                f"建议先查看申请 /approval {site['reference']}",
+                                f"同意 /approve {site['reference']} 或拒绝 /reject {site['reference']}",
                             ))
                         reply = {**address, "method": "sendMessage", "text": notice}
                     else:
                         reply = {
                             **address,
                             "method": "sendMessage",
-                            "text": "任务状态 " + string_field(report, "status"),
+                            "text": intervention(string_field(report, "status"), ctx.run_id) or "任务状态 " + string_field(report, "status"),
                         }
                 else:
                     reply = build_reply(self.db, self.routes(ctl, chat, project), req, raise_verification=True)

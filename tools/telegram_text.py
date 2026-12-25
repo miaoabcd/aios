@@ -55,6 +55,22 @@ def _plain(value: object, depth: int = 0) -> str:
     return str(value)
 
 
+def intervention(state: str, run: str) -> str:
+    if state == "needs_reconciliation":
+        return (f"任务 {run} 的执行记录需要核对。可能已有外部写入。\n"
+                f"建议先查看 /logs {run}，请管理员在控制台核对结果并决定恢复或关闭。请勿重新提交。")
+    reason = {
+        "waiting_master": "主控暂不可用。建议先检查主备模型登录和服务状态。",
+        "waiting_worker": "Worker 暂不可用。建议先核对登录、角色、可用实例及浏览器状态。",
+        "waiting_policy": "资料策略阻止了执行。建议请管理员核对项目允许的资料等级和模型。",
+        "waiting_budget": "项目额度不足。建议等待额度恢复或联系管理员调整限额。",
+        "paused": "任务已暂停。建议确认是否继续原任务。",
+    }.get(state)
+    if not reason:
+        return ""
+    return f"{reason}\n处理后继续原任务 /resume {run}\n如需停止 /stop {run}"
+
+
 def readable(cmd: str, value: object) -> str:
     if cmd == "/agents" and isinstance(value, list):
         lines: list[str] = []
@@ -69,8 +85,13 @@ def readable(cmd: str, value: object) -> str:
         return overview_text(value)
     if cmd == "/use" and "project" in value:
         return f"已切换到项目 {value['project']}。"
+    if cmd in ("/status", "/result", "/resume", "/pause") and value.get("run_id"):
+        help_text = intervention(str(value.get("status")), str(value["run_id"]))
+        if help_text:
+            details = {k: v for k, v in value.items() if k not in ("status", "run_id")}
+            return help_text + ("\n" + _plain(details) if details else "")
     if cmd in ("/status", "/result") and value.get("status") == "polish_failed":
-        return f"正文润色失败。本轮未送审，未上传。{value.get('reason', '')}\n任务 {value['run_id']}"
+        return f"正文润色失败。本轮未送审，未上传。{value.get('reason', '')}\n建议核对润色技能和模型后重新提交修订要求。也可保留原稿，不再处理。\n任务 {value['run_id']}"
     if cmd in ("/result", "/status") and isinstance(value.get("post_reviews"), list):
         posts = cast(list[Document], value["post_reviews"])
         drive = document(value["google_drive"]) if is_document(value.get("google_drive")) else {}
@@ -108,6 +129,7 @@ def readable(cmd: str, value: object) -> str:
                 lines.append("退稿等待上传到 Google Drive。")
             else:
                 lines.append("Drive 退稿归档状态：" + str(state) + (" · " + str(drive["error"]) if drive.get("error") else ""))
+        lines.append("建议回复这条消息，说明要保留的观点和修改方向，或保留退稿，不再处理。")
         if value.get("run_id"):
             lines.append("任务 " + str(value["run_id"]))
         return "\n\n".join(lines)

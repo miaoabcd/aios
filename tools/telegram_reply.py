@@ -12,6 +12,7 @@ from pymongo.errors import PyMongoError
 
 from core.documents import Document, string_field
 from tools.telegram_ingress import TelegramRoutes, bound_telegram_message
+from tools.telegram_text import intervention
 from workflows.plans import LocalPlanSubmission, ResultVerificationError, TaskNotFound
 from workflows.verification import VerifierError
 
@@ -77,9 +78,9 @@ def build_reply(
         elif status == "worker_unavailable":
             role = _ROLE_NAMES[string_field(result, "role")]
             reason = _WORKER_REASONS[string_field(result, "reason")]
-            text = f"计划未受理：指定的{role} Worker {reason}。"
+            text = f"计划未受理：指定的{role} Worker {reason}。建议核对岗位与登录后重新提交。"
         else:
-            text = _STATUS_TEXT[status]
+            text = intervention(status, context.run_id) or _STATUS_TEXT[status]
     return {**address, "method": "sendMessage", "text": f"{text}\n任务 {context.run_id}"}
 
 

@@ -247,7 +247,7 @@ class SubmissionTests(AuthenticatedMongoTestCase):
                 self.assertTrue(rejected.isError)
                 self.assertIn("not registered", str(rejected.content))
             self.assertEqual(receive_update(self.db, routes, update), received)
-            expect_reply("计划未受理：指定的实现 Worker 未注册。")
+            expect_reply("计划未受理：指定的实现 Worker 未注册。建议核对岗位与登录后重新提交。")
             async with self.gateway(telegram_request=request_id, read_only=True) as restarted:
                 for query in ("get_task_status", "get_task_result"):
                     result = await restarted.call_tool(query, {})
@@ -261,7 +261,7 @@ class SubmissionTests(AuthenticatedMongoTestCase):
             disabled = reviewer.rename(self.root / "disabled")
             async with self.gateway(telegram_request=request_id) as gateway:
                 self.assertTrue((await gateway.call_tool("submit_plan", plan)).isError)
-                expect_reply("计划未受理：指定的审核 Worker 缺少可执行的 CLI。")
+                expect_reply("计划未受理：指定的审核 Worker 缺少可执行的 CLI。建议核对岗位与登录后重新提交。")
                 _ = disabled.rename(reviewer)
                 accepted = await gateway.call_tool("submit_plan", plan)
                 if accepted.isError or accepted.structuredContent is None:

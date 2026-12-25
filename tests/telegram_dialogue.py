@@ -146,6 +146,11 @@ class ConversationTests(ManagementFixture):
         summary, seal = review(ctl, row, intent)
         for text in ("小院", "豆包", "c" * 16, "群像", "waltz.mp4"):
             self.assertIn(text, summary)
+        _ = jobs.update_one({"_id": key}, {"$set": {"episode.text_only": ["豆包"]}})
+        changed, new_seal = review(ctl, row, intent)
+        self.assertIn("豆包（仅文字）", changed)
+        self.assertNotEqual(new_seal, seal)
+        seal = new_seal
         _ = jobs.update_one({"_id": key}, {"$set": {"episode.world.scene": "b" * 16}})
         self.assertNotEqual(review(ctl, row, intent)[1], seal)
 
@@ -619,6 +624,74 @@ class ConversationTests(ManagementFixture):
                 "choice",
                 self.db.editorial_ballots.find_one({"reference": "b100"}) or {},
             )
+
+    def test_repair_alert_is_scoped_and_stoppable(self):
+        g = self.gateway(9835)
+        desk = Desk(g.control(711), "p")
+        row = desk.submit("library sequence 2 cats", "seq", chat=711, bot=9835)
+        key = str(row["_id"])
+        jobs = self.db.studio_jobs
+        _ = jobs.update_one({"_id": key}, {"$set": {
+            "state": "running", "repair_round": 6, "repair_alert": True,
+            "detail": "镜头遮挡，调整站位",
+        }})
+        with patch.object(g.bot, "call", return_value={"message_id": 87}) as send:
+            g.send_studio_progress(100)
+            g.send_studio_progress(101)
+            self.assertEqual(send.call_count, 1)
+            fields = cast(Document, send.call_args.args[1])
+            self.assertIn("第 6 轮", str(fields["text"]))
+            self.assertIn("继续", str(fields["text"]))
+            self.assertIn("停止返修", str(fields["reply_markup"]))
+            def press(chat: int, number: int):
+                g.message({"callback_query": {
+                    "id": "press", "data": f"film/{key}/stop",
+                    "from": {"id": chat, "is_bot": False},
+                    "message": {"message_id": number, "chat": {"id": chat, "type": "private"},
+                                "from": {"id": 9835}},
+                }})
+            press(712, 87)
+            press(711, 88)
+            self.assertEqual(desk.find(key)["state"], "running")
+            _ = self.db.bot_preferences.update_one(
+                {"_id": "9835/711"}, {"$set": {"project": "other"}}
+            )
+            press(711, 87)
+            press(711, 87)
+            self.assertEqual(desk.find(key)["state"], "cancelled")
+            self.assertEqual(jobs.count_documents({"bot": 9835}), 1)
+
+    def test_blocked_replies_include_action(self):
+        from tools.telegram_text import readable
+        for state in ("waiting_master", "waiting_worker", "waiting_policy", "waiting_budget", "needs_reconciliation", "polish_failed"):
+            text = readable("/result", {"run_id": "r001", "status": state})
+            self.assertIn("r001", text)
+            self.assertIn("建议", text)
+            self.assertNotIn(state, text)
+
+    def test_creative_advice_never_renders(self):
+        g = self.gateway(9841)
+        desk = Desk(g.control(711), "p")
+        job = desk.submit("library sequence 2 dance", "creative", chat=711, bot=9841)
+        key = str(job["_id"])
+        jobs = self.db.studio_jobs
+        _ = jobs.update_one({"_id": key}, {"$set": {
+            "state": "failed", "creative_decision": True, "suggested_fix": "保留舞步，换个结尾",
+            "notify": True, "detail": "请决定",
+        }})
+        with patch.object(g.bot, "call", return_value={"message_id": 37}) as send:
+            g.send_studio_results()
+            self.assertIn("按建议重新规划", str(send.call_args))
+            for num in (38, 37, 37):
+                g.message({"callback_query": {
+                    "id": "fix", "data": f"film/{key}/replan",
+                    "from": {"id": 711, "is_bot": False},
+                    "message": {"message_id": num, "chat": {"id": 711, "type": "private"},
+                                "from": {"id": 9841}},
+                }})
+                self.assertEqual(jobs.count_documents({"bot": 9841}), 1 if num == 38 else 2)
+            self.assertEqual(jobs.count_documents({"action": "render"}), 0)
+            self.assertEqual(jobs.count_documents({"args": {"$regex": "^sequence 2 dance.*换个结尾"}}), 1)
 
     def test_drive_only_acceptance_and_callbacks(self):
         g = self.gateway(9813)

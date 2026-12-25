@@ -48,7 +48,7 @@ HELP = """项目制作台
 /studio remix <分析编号> <1–3> [补充要求] 生成原创分镜
 /studio list 查看近期记录
 /studio show <编号> 查看完整结果
-/studio stop <制作编号> 停止排队或制作
+/studio stop <制作编号> 停止排队、分镜技术返修或制作
 只提交可以交给项目模型的公开素材，上传上限 20 MiB。"""
 CONFIRM = "/studio render <分镜编号> CONFIRM 确认计费制作，请先核对分镜和计费说明。"
 
@@ -195,7 +195,20 @@ class Desk:
         if cmd == "stop":
             row = self.find(args)
             if row["action"] != "render":
-                raise StudioError("停止命令需要制作编号。")
+                if "repair_round" not in row or row.get("withdrawn") or row.get("epoch") != epoch():
+                    raise StudioError("请指定正在返修的分镜或制作编号。")
+                if row["principal_id"] != actor.principal:
+                    raise PermissionError("Not your repair")
+                with membership_access(actor.principal, self.project, shared=True), action_window():
+                    _ = self.ctl.db.studio_jobs.update_one(
+                        {**self.scope, "_id": args, "state": "running", "epoch": epoch(),
+                         "withdrawn": {"$ne": True}, "principal_id": actor.principal,
+                         "repair_round": {"$gte": 0}},
+                        {"$set": {"state": "cancelled", "detail": "已停止分镜返修。当前调用结果将丢弃，不会启动后续镜头。",
+                                  "notify": bool(row.get("chat"))},
+                         "$unset": {"repair_alert": "", "repair": ""}},
+                    )
+                return self.find(args)
             if row["state"] not in FINISHED:
                 _ = self.ctl.db.studio_jobs.update_one(
                     {

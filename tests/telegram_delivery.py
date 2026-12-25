@@ -230,9 +230,14 @@ class TelegramDeliveryTests(ManagementFixture):
         ):
             for _ in statuses:
                 gateway.refresh()
-        self.assertEqual([cast(Document, c.args[1])["text"] for c in send.call_args_list], [
-            "任务状态 queued", "任务状态 paused", "任务状态 queued"
-        ])
+        notices = [str(cast(Document, c.args[1])["text"]) for c in send.call_args_list]
+        self.assertEqual(len(notices), 3)
+        self.assertEqual(notices[0], "任务状态 queued")
+        self.assertEqual(notices[2], notices[0])
+        run = gateway.control(711).context("p", req).run_id
+        self.assertIn("已暂停", notices[1])
+        self.assertIn(f"/resume {run}", notices[1])
+        self.assertIn(f"/stop {run}", notices[1])
         self.assertEqual((self.db.bot_jobs.find_one({"_id": req}) or {})["notice_version"], 3)
 
     def test_rate_limit_retries_command_and_attachment_after_deadline(self):

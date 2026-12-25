@@ -79,8 +79,9 @@ library suggest 创意、plan pick 推荐编号 序号、library actors、librar
 当前附件：asset 登记；analyze 分析视频；用户要求直接用附件做分镜时 first @ 创意、reference @ 创意，@ 指当前附件。已登记素材用 first 图片编号 创意、reference 图片编号,视频编号 创意、analyze 视频编号。remix 分析编号 1至3的序号 补充说明。
 library sequence 2至6的数字 [wan] [actor 演员编号] 故事 生成整组分镜。修改单个镜头也要保留组内其他镜头和原顺序，重建完整新版本。render 已完成分镜编号、library produce 分镜组编号 仅在明确要求开拍时请求确认。
 视频连续剧用 library serial，区别于图片 plan series 和文章选题。视频系列列表见 video_serials。library serial list、library serial show 系列编号、library serial ideas 系列编号 [要求] 每批给三个故事，换一批也用 ideas。library serial plan 候选批次编号 序号1至3 时长秒数6至30 [补充要求] 仅规划，使用 suggestions 对应的批次编号；没指定时长可用20秒。优先使用引用消息内的候选批次，只有一个明确系列时可用其最新候选。选故事不代表开拍。切勿猜编号。
-用户已指定系列剧情（包括续集、重做）直接用 library serial story 系列编号 时长秒数6至30 完整剧情和要求，默认20秒，不用候选批次，不得转成普通 plan、sequence 或 task。保留指定动作、场景与音频要求。只有明确选择候选时才用 serial plan。系列不明确先询问。
+用户已指定系列剧情（包括续集、重做）直接用 library serial story 系列编号 时长秒数6至30 完整剧情和要求，默认20秒，不用候选批次，不得转成普通 plan、sequence 或 task。保留指定动作、场景与音频要求。明确要求不附某角色的照片时，保留其姓名和描述，并在剧情中原样标注「姓名（仅文字）」，不能把角色删掉。只有明确选择候选时才用 serial plan。系列不明确先询问。
 library serial create 本人验收成片编号 场景图片编号 系列名 | 场景风格 | 首集剧情、library serial cast 系列编号 演员卡编号,演员卡编号、library serial scene 系列编号 场景图编号 完整场景风格。缺少素材先询问。
+拍前技术返修进行中无需用户确认，用户要求停止返修时用 stop 返修分镜编号。创意需用户决定时先给建议和明确回复方式，用户明确同意后按原项目、系列、角色、时长和用户意见重新规划，不能代替开拍确认。
 list 查近期；show 制作编号 查看真实进度；stop 制作编号、library halt 整组制作编号。library review [编号]、library preview/approve 编号、library revise 编号 修改意见、library reject 编号 放弃理由、library cut 编号,编号 natural、library post 编号 warm。
 多条记录可能是不同任务，优先当前引用及其后续制作编号。未完成的分镜应查询或等待，不可重复下单。"""
 
@@ -229,6 +230,8 @@ def studio_item(desk: Desk, key: str) -> Document:
             "parent",
             "active",
             "replacement",
+            "repair_round",
+            "creative_decision",
         )
         if k in item
     }
@@ -601,6 +604,9 @@ def _series_confirmation(target: Document, count: int) -> str:
         return ""
     world = document(episode["world"])
     cast_list = document(world["cast"])
+    textual = episode.get("text_only", [])
+    if not is_string_list(textual) or not set(textual) <= set(cast_list):
+        raise StudioError("系列参考图策略不完整，请重新规划。")
     roles = episode.get("roles")
     if not isinstance(roles, list) or len(cast(list[object], roles)) != count:
         raise StudioError("缺少逐镜选角，请重新生成系列分镜。")
@@ -614,7 +620,8 @@ def _series_confirmation(target: Document, count: int) -> str:
             or any(n not in cast_list for n in names)
         ):
             raise StudioError("系列演员与分镜不匹配，请重新规划。")
-        lines.append(f"镜头 {i} · " + ("、".join(names) or "群像（仅场景图）"))
+        actors = [name + ("（仅文字）" if name in textual else "") for name in names]
+        lines.append(f"镜头 {i} · " + ("、".join(actors) or "群像（仅场景图）"))
     motion = episode.get("motion")
     if is_document(motion):
         lines.append(f"动作参考 · 镜头 {motion['shot']} · {motion['title']}")
