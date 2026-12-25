@@ -18,6 +18,7 @@ from pymongo.errors import DuplicateKeyError
 from core.documents import Document, document, is_document, load_document, string_field
 from core.emergency import private_state_dir
 from core.locks import ResourceBusy, locked
+from core.native_login import login_path, private_login
 from core.project_budget import (
     ProjectBudget,
     ProjectLimitReached,
@@ -25,10 +26,43 @@ from core.project_budget import (
     refund_model_charge,
 )
 from core.team_policy import DataClass, Management, ModelCallLimit, Profile, digest
+from workers.login_retry import generation
 
 PROBE = "health probe"
+_CLI_LOGIN_RETRY = 30
+_NATIVE_CLI = ("claude_cli", "codex_cli")
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def _login_revision(profile: Profile) -> tuple[str, int] | None:
+    """Use the worker's file identity check without opening the login."""
+    if profile.auth not in _NATIVE_CLI:
+        return None
+    with suppress(OSError, ValueError):
+        path = login_path(profile.auth.removesuffix("_cli"))
+        if private_login(path):
+            version = generation(path)
+            return digest(version), version[2]
+    return None
+
+
+def _cooling_down(profile: Profile, health: Document, *, probing: bool) -> bool:
+    now = time.time()
+    if float(str(health.get("until", 0))) <= now:
+        return False
+    if profile.auth not in _NATIVE_CLI or health.get("state") != "AUTH_REQUIRED":
+        return True
+    checked = float(str(health.get("checked", 0)))
+    if probing or now - checked >= _CLI_LOGIN_RETRY:
+        return False
+    current = _login_revision(profile)
+    if current is None:
+        return True
+    if "login_revision" not in health:
+        # Records written before the upgrade only have a wall-clock timestamp.
+        return current[1] <= checked * 1_000_000_000
+    return current[0] == health["login_revision"]
 
 
 def _charge(call_id: object) -> str:
@@ -558,7 +592,7 @@ class ModelManager:
                     and primary
                     and primary.quota_group == p.quota_group
                 )
-                or float(str(health.get("until", 0))) > time.time()
+                or _cooling_down(p, health, probing=probe is not None)
             ):
                 continue
             previous_fault = ""
@@ -598,6 +632,7 @@ class ModelManager:
                 sent = False
                 tokens: int | None = None
                 actual: str | None = None
+                revision: tuple[str, int] | None = None
                 daily_group = self.daily_group_key(p.quota_group)
                 with _reservation_lock(daily_group, shared=True):
                     try:
@@ -673,6 +708,7 @@ class ModelManager:
                         ).matched_count:
                             raise ModelFault("RESERVATION_LOST")
                         sent = True
+                        revision = _login_revision(p)
                         body, tokens, actual = self._call(p, payload)
                         choices = body.get("choices")
                         if not isinstance(choices, list) or not choices:
@@ -758,7 +794,10 @@ class ModelManager:
                 if answer is not None:
                     _ = self.db.model_health.update_one(
                         {"_id": self.health_key(name, p)},
-                        {"$set": {"state": "ok", "checked": time.time(), "until": 0}},
+                        {
+                            "$set": {"state": "ok", "checked": time.time(), "until": 0},
+                            "$unset": {"login_revision": ""},
+                        },
                         upsert=True,
                     )
                     return answer
@@ -777,22 +816,21 @@ class ModelManager:
                     "RATE_LIMIT",
                     "BUDGET_EXHAUSTED",
                 )
+                checked = time.time()
+                delay = plan.health_seconds if state == "AUTH_REQUIRED" else 1
+                update: Document = {}
+                if state == "AUTH_REQUIRED" and p.auth in _NATIVE_CLI:
+                    delay = min(delay, _CLI_LOGIN_RETRY)
+                    update["login_revision"] = revision[0] if revision else None
+                update.update(
+                    state=state,
+                    checked=checked,
+                    until=0
+                    if state == "BUDGET_EXHAUSTED"
+                    else checked + max(fault.retry, delay),
+                )
                 _ = self.db.model_health.update_one(
-                    {"_id": self.health_key(name, p)},
-                    {
-                        "$set": {
-                            "state": state,
-                            "checked": time.time(),
-                            "until": 0
-                            if state == "BUDGET_EXHAUSTED"
-                            else time.time()
-                            + max(
-                                fault.retry,
-                                plan.health_seconds if state == "AUTH_REQUIRED" else 1,
-                            ),
-                        }
-                    },
-                    upsert=True,
+                    {"_id": self.health_key(name, p)}, {"$set": update}, upsert=True
                 )
                 break
         raise WaitingMaster("WAITING_MASTER")

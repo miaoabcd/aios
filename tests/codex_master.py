@@ -1,15 +1,18 @@
 """Exercise the Codex native planning protocol, failover and administrator model edits."""
 
 import hashlib
+import os
+import time
 from pathlib import Path
 from typing import ClassVar
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from api.main import application
 from core.control import Access
 from core.documents import load_document
-from core.model_manager import ModelManager, WaitingMaster
+from core.model_manager import ModelFault, ModelManager, WaitingMaster
 from core.team_policy import Agent, Management, Proposal, digest
 from tests.control_runtime import ManagementFixture
 from tests.team_runtime import provider
@@ -17,6 +20,106 @@ from tools.hermes_team import ManagementCall
 
 
 class CodexMasterTests(ManagementFixture):
+    def cli_manager(self, engine: str) -> tuple[ModelManager, Path]:
+        config = Management.model_validate(
+            {
+                "version": "login-recovery",
+                "primary": engine,
+                "agents": {},
+                "profiles": {
+                    engine: {
+                        "provider": engine,
+                        "model": engine + "-test",
+                        "auth": engine + "_cli",
+                        "quota_group": engine + "-" + self.root.name,
+                        engine + "_executable": "/opt/" + engine,
+                    }
+                },
+            }
+        )
+        sandbox = self.root / ("dummy-" + engine)
+        key = "CODEX_HOME" if engine == "codex" else "CLAUDE_CONFIG_DIR"
+        previous = os.environ.get(key)
+        if previous is None:
+            self.addCleanup(os.environ.pop, key, None)
+        else:
+            self.addCleanup(os.environ.__setitem__, key, previous)
+        os.environ[key] = str(sandbox)
+        login = sandbox / ("auth.json" if engine == "codex" else ".credentials.json")
+        login.parent.mkdir(parents=True, exist_ok=True)
+        login.touch(mode=0o600)
+        return ModelManager(self.db, config), login
+
+    def test_cli_relogin_retries_next_request_without_resetting_limits(self):
+        answer = (
+            {
+                "choices": [
+                    {"message": {"content": '{"kind":"question","mode":"single"}'}}
+                ]
+            },
+            2,
+            "test",
+        )
+        for name in ("claude", "codex"):
+            manager, login = self.cli_manager(name)
+            ident = manager.health_key(name, manager.profile(name))
+            with patch.object(
+                manager, "_call", side_effect=[ModelFault("AUTH_REQUIRED"), answer]
+            ) as send:
+                for request in ("expired", "unchanged"):
+                    with self.assertRaises(WaitingMaster):
+                        _ = manager.decide(request, "public", {}, Proposal)
+                self.assertEqual(send.call_count, 1)
+                replacement = login.with_suffix(".new")
+                replacement.touch(mode=0o600)
+                _ = replacement.replace(login)
+                _ = manager.decide("new-login", "public", {}, Proposal)
+                self.assertEqual(send.call_count, 2)
+                self.assertIsNotNone(
+                    self.db.model_health.find_one({"_id": ident, "state": "ok"})
+                )
+            with patch.object(
+                manager, "_call", side_effect=ModelFault("RATE_LIMIT", 300)
+            ) as send:
+                with self.assertRaises(WaitingMaster):
+                    _ = manager.decide("limited", "public", {}, Proposal)
+                login.touch()
+                with self.assertRaises(WaitingMaster):
+                    _ = manager.decide(
+                        "still-limited", "public", {}, Proposal, probe=name
+                    )
+                self.assertEqual(send.call_count, 1)
+
+    def test_old_auth_sleep_and_same_login_probe(self):
+        manager, login = self.cli_manager("codex")
+        ident = manager.health_key("codex", manager.profile("codex"))
+        now = time.time()
+        for elapsed, probe in ((2, None), (31, None), (0, "codex")):
+            _ = self.db.model_health.replace_one(
+                {"_id": ident},
+                {
+                    "_id": ident,
+                    "state": "AUTH_REQUIRED",
+                    "checked": now - elapsed,
+                    "until": now + 3500,
+                },
+                upsert=True,
+            )
+            if elapsed == 31:
+                os.utime(login, (now - 100, now - 100))
+            with (
+                patch.object(
+                    manager, "_call", side_effect=ModelFault("AUTH_REQUIRED")
+                ) as send,
+                self.assertRaises(WaitingMaster),
+            ):
+                _ = manager.decide("test", "public", {}, Proposal, probe=probe)
+            self.assertEqual(send.call_count, 1)
+            health = self.db.model_health.find_one({"_id": ident}) or {}
+            self.assertLessEqual(
+                float(str(health["until"])) - float(str(health["checked"])), 30
+            )
+
     def test_worker_changes_keep_verified_master_selections(self):
         policy = Management.model_validate(
             {
