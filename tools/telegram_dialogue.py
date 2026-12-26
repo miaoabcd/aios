@@ -818,6 +818,14 @@ def review(
                 if op == "produce":
                     if not desk.library or not target.get("shot_briefs") or target.get("group_id"):
                         raise StudioError("请使用未确认过的分镜组。")
+                    # The producer only sets group_id when it picks up the order.
+                    # A second card may arrive while the first is still queued.
+                    order = ctl.db.studio_jobs.find_one({
+                        **desk.scope, "principal_id": ctl.actor.principal, "action": "library",
+                        "args": f"produce {key} CONFIRM", "state": {"$in": ["queued", "running"]},
+                    }, {"_id": 1})
+                    if order:
+                        raise StudioError(f"整组开拍已受理，未重复提交。查看进度 /studio show {order['_id']}")
                 elif (
                     target.get("action") not in ("plan", "first", "reference", "remix")
                     or not target.get("plan_hash")
@@ -868,6 +876,7 @@ def review(
                                     "plan_hash",
                                     "inputs_hash",
                                     "preflight_hash",
+                                    *(("board_seal", "rehearsal") if "board_seal" in target else ()),
                                     "text",
                                     "detail",
                                     *(

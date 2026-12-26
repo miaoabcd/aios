@@ -62,8 +62,51 @@ class SupervisorTests(ManagementFixture):
         gateway.message(message(711, 6, "/sv_stop"))
         self.assertTrue(supervisor.cancelled(supervisor.active() or {}))
         gateway.message(message(711, 7, "/sv new"))
-        self.assertFalse(supervisor.mode())
+        self.assertTrue(supervisor.mode())
         self.assertFalse(supervisor.cancelled(supervisor.rows.find_one({**supervisor.scope, "number": 7}) or {}))
+
+    def test_followup_steers_only_owner_turn_and_survives_replay(self):
+        supervisor, gateway = self.bridge()
+        gateway.message(message(711, 1, "/sv 做检查"))
+        self.assertTrue(Supervisor(self.db, supervisor.file, supervisor.binding).mode())
+        steer, event, find = Mock(), Mock(), Mock()
+        session = Mock(spec=Session, thread="thread", start=Mock(return_value="ours"),
+                       answer=steer, event=event, find=find)
+        def events():
+            for _ in range(2):
+                gateway.message(message(711, 2, "再核实一次"))
+            yield None
+            steer.assert_called_once()
+            turn, client, text = cast(tuple[str, str, str], steer.call_args.args)
+            self.assertEqual((turn, text), ("ours", "再核实一次"))
+            find.return_value = {"status": "completed", "items": [
+                {"type": "userMessage"}, {"type": "userMessage", "clientId": client},
+                {"type": "agentMessage", "phase": "final_answer", "text": "checked"}]}
+            yield {"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "ours"}}}
+        event.side_effect = events()
+        with patch("tools.telegram_supervisor.time", Mock(wraps=time, monotonic=Mock(side_effect=range(1, 100)))):
+            supervisor.dispatch(supervisor.active() or {}, session, Event())
+        self.assertIsNone(supervisor.active())
+        self.assertIsNotNone(supervisor.rows.find_one({**supervisor.scope, "sv_out.text": "checked"}))
+        gateway.message(message(711, 3, "/sv_exit"))
+        self.assertFalse(supervisor.mode())
+
+    def test_plain_reply_only_answers_async_question(self):
+        supervisor, gateway = self.bridge()
+        gateway.message(message(711, 1, "/sv 开始"))
+        row = supervisor.active() or {}
+        for number, ids in ((2, []), (3, ["1"])):
+            _ = supervisor.rows.update_one({"_id": row["_id"]}, {"$set": {
+                "status": "SV_RUNNING", "turn": "ours",
+                "sv_question": {"ids": ids, "async": bool(ids), "code": "q", "until": 9999999999},
+            }})
+            gateway.message(message(711, number, "继续"))
+            current = supervisor.active() or {}
+            if ids:
+                self.assertEqual(document(current["sv_answer"])["text"], "继续")
+            else:
+                self.assertNotIn("sv_answer", current)
+        self.assertEqual(supervisor.rows.count_documents({**supervisor.scope, "status": "SV_QUEUED"}), 0)
 
     def test_revocation_before_send_and_emergency_cancellation(self):
         supervisor, gateway = self.bridge()
@@ -184,6 +227,27 @@ class SupervisorTests(ManagementFixture):
         with patch("tools.telegram_supervisor.time", Mock(wraps=time, monotonic=Mock(side_effect=range(1, 100)))):
             supervisor.dispatch(row, session, Event())
         self.assertIsNotNone(supervisor.rows.find_one({**supervisor.scope, "sv_out.text": "blue"}))
+
+    def test_async_reply_survives_restart_without_replaying_rpc(self):
+        supervisor, gateway = self.bridge()
+        gateway.message(message(711, 1, "/sv plan"))
+        row = supervisor.active() or {}
+        _ = supervisor.rows.update_one({"_id":row["_id"]}, {"$set":{
+            "status":"SV_RUNNING", "turn":"ours",
+            "sv_question":{"code":"blue", "async":True, "ids":["1"], "until":9999999999},
+        }})
+        gateway.message(message(711, 2, "先用浅蓝\n再改成深蓝"))
+        answer = Mock(side_effect=TimeoutError)
+        session = Mock(spec=Session, thread="thread", answer=answer,
+                       find=Mock(return_value={"id":"ours","status":"inProgress"}),
+                       event=Mock(side_effect=InterruptedError))
+        with self.assertRaises(TimeoutError):
+            supervisor.dispatch(supervisor.active() or {}, session, Event())
+        answer.assert_called_once()
+        self.assertNotIn("sv_answer", supervisor.active() or {})
+        with self.assertRaises(InterruptedError):
+            supervisor.dispatch(supervisor.active() or {}, session, Event())
+        answer.assert_called_once()
 
     def test_only_correlated_turns_and_nonsecret_questions(self):
         binding = Binding(bot=1, owner=1, principal="admin", thread=uuid4(), cwd=Path.cwd())

@@ -20,7 +20,7 @@ from core.supervisor import ROWS, Binding, Session, binding_for, final_text
 
 HELP = (
     "全局 Supervisor（仅绑定的超级用户）\n"
-    "/sv 进入持续对话，/sv <内容> 单次提问\n"
+    "/sv 或 /sv <内容> 进入持续对话，工作中可直接追加文字\n"
     "/sv_status 查看状态，/sv_stop 停止本入口正在执行和排队的请求\n"
     "/sv_exit 退出持续对话，已提交的工作继续运行。"
 )
@@ -51,7 +51,7 @@ def question(method: str, params: Document, nonce: str) -> tuple[str, list[str]]
             ids.append(str(len(ids) + 1))
             lines.append(string_field(q, "title"))
             lines.extend(f"• {s}" for s in TypeAdapter(list[str]).validate_python(q.get("options") or []))
-        lines.append(f"回复 /sv_answer {nonce} 答案，多题按顺序每行一个答案。")
+        lines.append(f"可直接回复文字，或用 /sv_answer {nonce} 答案。多题按顺序每行一个答案。")
         return "\n".join(lines), ids
     if method == "item/tool/requestUserInput":
         questions = ROWS.validate_python(params["questions"])
@@ -133,7 +133,7 @@ class Supervisor:
         elif cmd == "/sv_status":
             count = self.rows.count_documents({**self.scope, "status": {"$in": list(ACTIVE)}})
             state = self.state if count else "本入口空闲"
-            reply = f"Supervisor · {'持续对话' if mode else '单次模式'} · {state}\n未结束的请求 {count} 条。"
+            reply = f"Supervisor · {'持续对话' if mode else '项目模式'} · {state}\n未结束的请求 {count} 条。"
         elif cmd == "/sv_stop" and not args:
             fields["sv_stop"] = True
             reply = "已请求停止本入口此前提交的工作。不会停止本机单独发起的任务。"
@@ -141,13 +141,24 @@ class Supervisor:
             reply = self.answer(args, cmd, number)
         elif cmd == "/sv":
             active = self.active()
+            fields["sv_mode"] = True
             if stopped():
                 reply = "控制器已急停，未提交。"
             elif active and active.get("sv_question"):
-                reply = "请按当前提问中的带编号命令回答，或用 /sv_stop 停止。"
+                pending = document(active["sv_question"])
+                if pending.get("async") and pending.get("ids"):
+                    reply = self.answer(f"{pending['code']} {args}", "/sv_answer", number)
+                else:
+                    reply = "当前需要带编号的答复或审批。普通文字未提交，请使用问题下方的命令。"
             else:
                 fields.update(status="SV_QUEUED", prompt=args, client=uuid4().hex, created=time.time())
-                reply = "Supervisor 已接收。当前对话忙时会排队，完成后在这里回复。"
+                if active and active["status"] == "SV_RUNNING" and not self.cancelled(active):
+                    fields["sv_follow"] = active["_id"]
+                    reply = "已收到补充。会尝试追加到本轮，若本轮已经结束则排到下一轮。"
+                else:
+                    reply = "Supervisor 已接收。当前对话忙时会排队，完成后在这里回复。"
+            if not mode:
+                reply += "\n已进入持续对话，直接发文字即可。用 /sv_exit 回到项目。"
         else:
             reply = HELP
         with suppress(DuplicateKeyError):
@@ -166,7 +177,9 @@ class Supervisor:
         result: Document
         if is_string_list(ids) and ids and cmd == "/sv_answer" and len(parts) == 2:
             values = parts[1].splitlines()
-            if len(values) != len(ids) or not all(v.strip() for v in values):
+            if not (pending.get("async") and len(ids) == 1) and (
+                len(values) != len(ids) or not all(v.strip() for v in values)
+            ):
                 return "请按题目顺序每行填写一个答案。"
             if pending.get("async"):
                 result = {"text": parts[1], "client": uuid4().hex}
@@ -269,16 +282,49 @@ class Supervisor:
                 self.complete(row, saved)
                 return
             turn = string_field(saved, "id")
-            _ = self.rows.update_one(query, {"$set": {"status": "SV_RUNNING", "turn": turn},
-                                             "$unset": {"sv_question": "", "sv_answer": ""}})
+            updates: Document = {"$set": {"status": "SV_RUNNING", "turn": turn}}
+            # RPC approval IDs belong to the lost socket. Text questions belong
+            # to the verified turn and can still receive their answer.
+            pending = row.get("sv_question")
+            if not is_document(pending) or not pending.get("async"):
+                updates["$unset"] = {"sv_question": "", "sv_answer": ""}
+            _ = self.rows.update_one(query, updates)
             _ = session.status(resume=True)
         self.watch(row, session, turn, finished)
+
+    def steer_next(self, row: Document, session: Session, turn: str) -> None:
+        # Never attach a message to a turn started by a different client.
+        follow = self.rows.find_one(
+            {**self.scope, "status": "SV_QUEUED", "number": {"$gt": row["number"]}},
+            sort=[("number", 1)],
+        )
+        if not follow or follow.get("sv_follow") != row["_id"]:
+            return
+        client = string_field(follow, "client")
+        with action_window():
+            if self.cancelled(row) or self.cancelled(follow):
+                return
+            # Claim before the RPC. A lost response must not start another turn.
+            if not self.rows.update_one(
+                {"_id": follow["_id"], "status": "SV_QUEUED", "client": client},
+                {"$set": {"status": "SV_DONE"}, "$unset": {"prompt": ""}},
+            ).matched_count:
+                return
+            _ = self.rows.update_one({"_id": row["_id"]}, {"$addToSet": {"sv_steers": client}})
+            try:
+                session.answer(turn, client, string_field(follow, "prompt"))
+            except (OSError, ValueError, WebSocketException):
+                self.note(follow, "无法确认补充文字是否进入本轮。请核对本机会话，未自动重发。")
+                raise
 
     def watch(self, row: Document, session: Session, turn: str, finished: Event) -> None:
         self.state = "执行中"
         interrupted = False
         check_at = 0.0
-        request: object = None
+        pending = row.get("sv_question")
+        request: object = pending.get("code") if is_document(pending) and pending.get("async") else None
+        if request is not None:
+            self.state = "等待答复"
         query = {"_id": row["_id"], **self.scope, "status": "SV_RUNNING", "turn": turn}
         heartbeat = time.monotonic() + 10
         while not finished.is_set():
@@ -289,7 +335,9 @@ class Supervisor:
                     session.interrupt(turn)
                     interrupted = True
                     self.state = "停止中"
-                if request is not None and not interrupted:
+                if request is None and not interrupted:
+                    self.steer_next(row, session, turn)
+                elif request is not None and not interrupted:
                     current = self.rows.find_one(query, {"sv_answer": 1, "sv_question": 1}) or {}
                     if "sv_answer" in current:
                         with action_window():
@@ -297,8 +345,17 @@ class Supervisor:
                                 result = document(current["sv_answer"])
                                 if document(current["sv_question"]).get("async"):
                                     client = string_field(result, "client")
-                                    _ = self.rows.update_one(query, {"$addToSet": {"sv_steers": client}})
-                                    session.answer(turn, client, string_field(result, "text"))
+                                    claimed = self.rows.update_one(
+                                        {**query, "sv_answer.client": client},
+                                        {"$addToSet": {"sv_steers": client},
+                                         "$unset": {"sv_question": "", "sv_answer": ""}},
+                                    )
+                                    if claimed.matched_count:
+                                        try:
+                                            session.answer(turn, client, string_field(result, "text"))
+                                        except (OSError, ValueError, WebSocketException):
+                                            self.note(row, "无法确认答复是否进入本轮。请核对本机会话，未自动重发。")
+                                            raise
                                 else:
                                     session.send({"id": request, "result": result})
                         _ = self.rows.update_one(query, {"$unset": {"sv_question": "", "sv_answer": ""}})

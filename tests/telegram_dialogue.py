@@ -1,5 +1,7 @@
 """Natural messages use the same scoped operations as slash commands."""
 
+import time
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
@@ -369,6 +371,87 @@ class ConversationTests(ManagementFixture):
                     jobs.count_documents({"action": "render", "parent": job["_id"]}), 0
                 )
 
+    def test_video_cards_survive_delay_and_unrelated_messages(self):
+        g = self.gateway(9845)
+        desk = Desk(g.control(711), "p")
+        for number, group in ((81, False), (85, True)):
+            command = "library sequence 2 cats" if group else "plan cat"
+            key = string_field(desk.submit(command, str(number), chat=711, bot=9845), "_id")
+            fields: Document = {"state": "done", "notify": True, "text": "分镜"}
+            fields.update({"shot_briefs": ["a", "b"]} if group else {"plan_hash": "a" * 64})
+            _ = self.db.studio_jobs.update_one({"_id": key}, {"$set": fields})
+            with patch.object(g.bot, "call", return_value={"message_id": number}) as send:
+                g.send_studio_results()
+                sent = cast(Document, send.call_args.args[1])
+                button = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])[0][0]
+                g.message(message(711, number + 1, "/studio list"))
+                g.message(message(711, number + 2, "/chat_reset"))
+                with patch("tools.telegram_bot.time", SimpleNamespace(time=lambda: time.time() + 86400)):
+                    self.press_card(g, button, 711, number)
+                    self.assertTrue(g.dialogue_next())
+                    self.press_card(g, button, 711, number)
+                    self.assertFalse(g.dialogue_next())
+                self.assertNotIn("15 分钟", str(sent["text"]))
+                args = ("produce " if group else "") + key + " CONFIRM"
+                self.assertEqual(self.db.studio_jobs.count_documents({"args": args}), 1)
+
+    def test_image_confirmation_still_expires(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9846)
+        desk = Desk(g.control(711), "p")
+        key = string_field(desk.submit("plan images cat", "image"), "_id")
+        _ = self.db.studio_jobs.update_one(
+            {"_id": key}, {"$set": {"state": "done", "plan_hash": "a" * 64}}
+        )
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 2}) as send,
+            patch.object(ModelManager, "decide", return_value=Intent(action="studio", args="render " + key)),
+        ):
+            g.message(message(711, 1, "开始制作图片"))
+            self.assertTrue(g.dialogue_next())
+            g.send_replies()
+            sent = cast(Document, send.call_args.args[1])
+            self.assertIn("15 分钟", str(sent["text"]))
+            button = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])[0][0]
+            with patch("tools.telegram_bot.time", SimpleNamespace(time=lambda: time.time() + 901)):
+                self.press_card(g, button, 711, 2)
+                self.assertFalse(g.dialogue_next())
+            self.assertEqual(self.db.studio_jobs.count_documents({"action": "render", "parent": key}), 0)
+
+    def test_two_cards_for_one_board_do_not_duplicate_or_revive_a_shoot(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9847)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        for number, choice in enumerate(("ok", "cancel", "edit", "changed"), 1):
+            first = number * 10
+            key = string_field(desk.submit("library sequence 2 cats", choice, chat=711, bot=9847), "_id")
+            _ = jobs.update_one({"_id": key}, {"$set": {
+                "state": "done", "notify": True, "shot_briefs": ["a", "b"], "board_seal": "v1",
+            }})
+            with (
+                patch.object(g.bot, "call", return_value={"message_id": first}) as send,
+                patch.object(ModelManager, "decide", return_value=Intent(action="studio", args="library produce " + key)),
+            ):
+                g.send_studio_results()
+                sent = cast(Document, send.call_args.args[1])
+                original = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])[0][0]
+                send.return_value = {"message_id": first + 2}
+                g.message(message(711, first + 1, "请重新确认开拍"))
+                self.assertTrue(g.dialogue_next())
+                g.send_replies()
+                sent = cast(Document, send.call_args.args[1])
+                newer = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])[0]
+                self.press_card(g, newer[{"cancel": 2, "edit": 1}.get(choice, 0)], 711, first + 2)
+                if choice == "changed":
+                    _ = jobs.update_one({"_id": key}, {"$set": {"board_seal": "v2"}})
+                self.assertTrue(g.dialogue_next())
+                self.press_card(g, original, 711, first)
+                _ = g.dialogue_next()
+                self.assertEqual(jobs.count_documents({"args": f"produce {key} CONFIRM"}), int(choice == "ok"), choice)
+
     def test_board_card_expiry_edit_cancel_and_single_shoot(self):
         g = self.gateway(9844)
         desk = Desk(g.control(711), "p")
@@ -645,7 +728,7 @@ class ConversationTests(ManagementFixture):
             self.assertIn("研究园艺入门", material)
             self.assertNotIn("绝不传递", material)
 
-    def test_group_confirmation_invalidated_by_change_and_new_request(self):
+    def test_group_confirmation_rechecks_changes_but_survives_new_topic(self):
         from tools.telegram_dialogue import Intent
 
         g = self.gateway(9810)
@@ -706,8 +789,10 @@ class ConversationTests(ManagementFixture):
             document(callback["callback_query"])["data"] = data
             document(document(callback["callback_query"])["message"])["message_id"] = 5
             g.message(message(711, 6, "新话题"))
-            g.message(callback)
-            self.assertFalse(g.dialogue_next())
+            with patch("tools.telegram_bot.time", SimpleNamespace(time=lambda: time.time() + 86400)):
+                g.message(callback)
+                self.assertTrue(g.dialogue_next())
+            self.assertEqual(self.db.studio_jobs.count_documents({"args": f"produce {key} CONFIRM"}), 1)
 
     def test_plan_only_and_read_receipt(self):
         from tools.telegram_dialogue import Intent
@@ -828,7 +913,10 @@ class ConversationTests(ManagementFixture):
             failed = desk.submit("plan hd dance", "shot" + action)
             anchor = str(failed["_id"])
             _ = jobs.update_one(
-                {"_id": anchor}, {"$set": {"group": key, "state": "failed"}}
+                {"_id": anchor}, {"$set": {
+                    "group": key, "state": "failed", "detail": "人物站位冲突",
+                    "creative_decision": True, "suggested_fix": "让出走道",
+                }}
             )
             _ = jobs.update_one(
                 {"_id": seq["_id"]},
@@ -837,6 +925,9 @@ class ConversationTests(ManagementFixture):
                         "shot_briefs": ["hd dance", "hd sit"],
                         "state": "done",
                         "group_id": key,
+                        "board_seal": "sealed",
+                        "rehearsal": {"id": "preview-123"},
+                        "episode": {"pitch": {"title": "The little courtyard"}},
                     }
                 },
             )
@@ -848,6 +939,7 @@ class ConversationTests(ManagementFixture):
                         "notify": True,
                         "active": anchor,
                         "clips": [],
+                        "approved_board": "sealed",
                         "sequence_id": seq["_id"],
                         "detail": "整组已停止",
                         "resume_id": "a" * 16,
@@ -887,6 +979,10 @@ class ConversationTests(ManagementFixture):
                 )[0]
                 self.assertEqual(len(buttons), 3)
                 self.assertIn("计费", str(fields["text"]))
+                for clue in ("The little courtyard", "人物站位冲突", "让出走道", "重新规划", "只修改第 1 镜",
+                             "https://drive.google.com/file/d/preview-123/view"):
+                    self.assertIn(clue, str(fields["text"]))
+                self.assertEqual(fields["link_preview_options"], {"is_disabled": True})
                 self.assertNotIn("_recovery", fields)
                 self.press_card(g, buttons[0], 712, base)
                 self.press_card(g, buttons[0], 711, base + 1)

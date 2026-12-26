@@ -484,10 +484,11 @@ class Desk:
             if row["state"] != "queued":
                 return None
             changed = now
+        replacement = state.get("download_replacements") == 1 and changed >= created
         if row["state"] == "rendering":
             if state.get("state") != "rendering" or changed < created:
                 return None
-            if row.get("start_notice"):
+            if row.get("start_notice") and (not replacement or row.get("replacement_started")):
                 detail = string_field(row, "detail").strip()
                 if not detail or len(detail) > 512:
                     return None
@@ -502,14 +503,15 @@ class Desk:
                     f"制作用量提醒 · {title}\n{detail}\n"
                     f"查看进度 /studio show {key}\n停止制作 /studio stop {key}"
                 )
-            # Rendering is recorded before the metering check. Wait for the measured rate.
+            # An unsuitable allocation can have a measured rate before hardware inspection.
             billing = load_document(
                 attachment_bytes(root, prefix + "billing.json", 4096)
             )
             rate = billing.get("rate")
             gpu = state.get("gpu")
             if (
-                not isinstance(rate, (int, float))
+                billing.get("hardware_pending")
+                or not isinstance(rate, (int, float))
                 or isinstance(rate, bool)
                 or not math.isfinite(rate)
                 or rate <= 0
@@ -518,6 +520,11 @@ class Desk:
             ):
                 return None
             minutes, seconds = divmod(int(min(changed, now) - created), 60)
+            if replacement:
+                return "started/replacement", (
+                    f"模型下载恢复 · 新实例 {gpu} 已就绪，当前费率 {rate:g} CU/小时。\n"
+                    f"{title}\n查看进度 /studio show {key}"
+                )
             return "started", (
                 f"🎬 已开始制作 · {gpu}\n{title}\n"
                 f"排队约 {minutes} 分钟 {seconds} 秒，当前费率 {rate:g} CU/小时。\n"
@@ -525,6 +532,12 @@ class Desk:
             )
         if state and state.get("state") not in WAITING:
             return None
+        if replacement and not row.get("download_notice"):
+            return "download_recovery", (
+                f"{title} · 模型下载重试未成功，本次未开始推理。\n"
+                "原实例已核实释放，正在自动申请一次替代实例。获配后另行计费，无需再次确认。\n"
+                f"停止制作 /studio stop {key}"
+            )
         last = float(str(row.get("wait_notice_at", created)))
         if not math.isfinite(last) or now - max(created, last) < WAIT_INTERVAL:
             return None
@@ -532,6 +545,14 @@ class Desk:
         count = (
             f"已申请 {attempts} 次。" if type(attempts) is int and attempts > 0 else ""
         )
+        rejected, card = state.get("ineligible_count"), state.get("last_ineligible")
+        if type(rejected) is int and rejected > 0 and changed >= created:
+            latest = (
+                f"（最近为 {card}）"
+                if isinstance(card, str) and re.fullmatch(r"[A-Za-z0-9 ._-]{1,32}", card)
+                else ""
+            )
+            count += f"已释放 {rejected} 次不符合要求的显卡{latest}，短暂获配可能计费。\n"
         return f"wait/{int(last)}", (
             f"⏳ 已等待 {int((now - created) // 60)} 分钟\n{title}\n"
             f"{count}仍在等待算力，系统会自动继续，无需重新提交。\n"

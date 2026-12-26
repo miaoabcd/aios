@@ -12,7 +12,7 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 ### 用 Telegram 管理任务
 
-绑定全局 Supervisor 后，指定超级用户可在 Bot 私聊中发 `/sv`，直接续接本机的 Codex 对话。用 `/sv <内容>` 单次提问，或用 `/sv_exit` 退出持续对话。它独立于项目 Worker 池，沿用该 Codex 会话的权限。详见[使用与审批](doc/User_Manual.md#supervisor)。
+绑定全局 Supervisor 后，指定超级用户可在 Bot 私聊中发 `/sv`，直接续接本机的 Codex 对话。也可以用 `/sv <内容>` 直接开始持续对话。工作期间可补充文字，用 `/sv_exit` 返回项目。它独立于项目 Worker 池，沿用该 Codex 会话的权限。详见[使用与审批](doc/User_Manual.md#supervisor)。
 
 例如，你可以在手机上发送 `/task internal 在项目报表网站选择上月，读取合计数并整理三项主要变化`，再用 `/tasks` 查看任务，或用 `/screenshot` 查看任务获准访问的桌面。
 
@@ -46,7 +46,7 @@ Telegram 按用户 ID 白名单接受私聊。Web 控制台显示项目、任务
 
 在 Telegram 选择项目后，可直接问项目用途、Worker 分工和定时任务，也可发送 `/project`。回复默认显示正文，`/json /project` 查看原始数据。
 
-**聊天和命令可以混用。** 先说「只讨论，给我两个短片创意」，再说「把第二个做成三镜头分镜」。也可以回复某条旧方案要求修改，随时用 `/studio list` 查进度。自然对话按用户、私聊和项目工作区隔离，默认按公开资料处理。聊天发起计费开拍或修改共享配置时，先核对确认卡片。发「新话题」或 `/chat_reset` 重新开始。[对话示例与确认规则](doc/User_Manual.md#telegram-dialogue)
+**聊天和命令可以混用。** 先说「只讨论，给我两个短片创意」，再说「把第二个做成三镜头分镜」。也可以回复某条旧方案要求修改，随时用 `/studio list` 查进度。自然对话按用户、私聊和项目工作区隔离，默认按公开资料处理。聊天发起计费开拍或修改共享配置时，先核对确认卡片。视频开拍卡片不设固定时限，点击时会重新核对当前项目、权限、分镜和费用。发「新话题」或 `/chat_reset` 重新开始。[对话示例与确认规则](doc/User_Manual.md#telegram-dialogue)
 
 项目成员可通过 Web 或 Telegram 创建每日或按星期执行的任务，指定当地时间、时区、任务说明和资料等级，并查看下次提交时间及上次运行成果。配好长文计划后，已分配该项目的普通成员和项目超级用户可在 Telegram 用 `/topics` 查看共享主题位，发送 `/topic weekly-reading` 后直接描述主题。项目超管可用 `/manage worker` 和 `/manage schedule` 调整实例、职责、工作流及共享计划，包括其他创建者共享给项目的计划。每次触发都按创建者的项目权限进入普通任务队列。[定时任务操作指南](doc/User_Manual.md#daily-schedules)
 
@@ -78,7 +78,7 @@ Source packs can have their own skill list. Projects can assign separate workers
 
 ### Managing work from Telegram
 
-The optional global Supervisor lets one designated administrator continue a pinned local Codex conversation in a private bot chat. Send `/sv` to enter that conversation, `/sv <message>` for a single request, or `/sv_exit` to leave. The Supervisor uses the session’s existing permissions and runs independently of project worker pools. See the [operator guide](doc/User_Manual.md#supervisor).
+The optional global Supervisor lets one designated administrator continue a pinned local Codex conversation in a private bot chat. Send `/sv` or `/sv <message>` to stay in that conversation. You can add instructions while the Supervisor works. Send `/sv_exit` to return to project chat. The Supervisor uses the session’s existing permissions and runs independently of project worker pools. See the [operator guide](doc/User_Manual.md#supervisor).
 
 From your phone, for example, send `/task internal Read last month’s figures on the project website and summarize the three largest changes.` Use `/tasks` to check the job or `/screenshot` to inspect a desktop you are authorized to view.
 
@@ -110,7 +110,7 @@ A deployment operator can enable Google Drive delivery for a project from the tr
 
 After selecting a project in Telegram, ask about its purpose, workers and schedules or send `/project`. Replies appear as text. Use `/json /project` to request raw data.
 
-**Use conversation and commands in the same chat.** Ask for two ideas, follow up with “Storyboard the second one in three shots,” then use `/studio list` to check progress. Reply to an earlier proposal to revise it. Context stays within your private chat, identity and project workspace. Conversation uses the public data policy. Review the confirmation card before a paid shoot or a shared configuration change requested in chat. Use `/chat_reset` for a fresh topic.
+**Use conversation and commands in the same chat.** Ask for two ideas, follow up with “Storyboard the second one in three shots,” then use `/studio list` to check progress. Reply to an earlier proposal to revise it. Context stays within your private chat, identity and project workspace. Conversation uses the public data policy. Review the confirmation card before a paid shoot or a shared configuration change requested in chat. Video shoot cards have no fixed deadline. The bot rechecks the project, permissions, storyboard and cost terms before starting a shoot. Use `/chat_reset` for a fresh topic.
 
 Project members can schedule work daily or on selected weekdays from the dashboard or Telegram, select a local time, time zone and data class, and inspect the next submission and previous run. Assigned members and project administrators share the topic schedules configured for their project. In Telegram, send `/topics` to see them, then `/topic weekly-reading` followed by a plain-language brief to set or replace that topic. Each occurrence enters the regular task queue under its creator’s current project permissions. For example, `/schedule daily digest 09:00 Asia/Shanghai Summarize yesterday’s public news` creates a daily briefing. [Scheduling guide (Chinese)](doc/User_Manual.md#daily-schedules)
 

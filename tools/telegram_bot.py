@@ -157,12 +157,37 @@ def _manual_result(control: Control, project: str, run: str, chat: int) -> objec
         return f"成果未通过核验。请核对执行证据后重新获取结果。\n任务 {run}"
 
 
+_SHOOT_VALIDITY = "开拍卡片不设时限。请在原项目使用，分镜或费用变更后需重新确认。"
+
+
+def _video_shoot(ctl: Control, project: str, intent: dialogue.Intent) -> str | None:
+    if intent.action != "studio":
+        return None
+    match = re.fullmatch(r"(render|library produce) ([a-f0-9]{16})", intent.args.strip())
+    if not match:
+        return None
+    operation, key = match.groups()
+    target = Desk(ctl, project).find(key)
+    if operation == "library produce":
+        return key if target["action"] == "library" and target.get("shot_briefs") else None
+    return key if target.get("plan_hash") and not dialogue.image_plan(target) else None
+
+
+def _offer_valid(offer: Document, shoot: str | None) -> bool:
+    # Preserve the deadline printed on previously issued cards.
+    if "expires" in offer:
+        return float(str(offer["expires"])) > time.time()
+    return bool(shoot and offer.get("shoot") == shoot)
+
+
 def _confirmation(
     reply: Document,
     intent: dialogue.Intent,
     question: str,
     seal: str,
     label: str = "确认执行",
+    *,
+    shoot: str | None = None,
 ) -> Document:
     token = os.urandom(12).hex()
     reply["reply_markup"] = {
@@ -177,7 +202,7 @@ def _confirmation(
         "intent": intent.model_dump(),
         "seal": seal,
         "summary": question,
-        "expires": time.time() + 900,
+        **({"shoot": shoot, "issued": time.time()} if shoot else {"expires": time.time() + 900}),
         "token": token,
     }
 
@@ -601,10 +626,8 @@ class Gateway:
             binding: Document = {
                 "bot_id": self.access.bot_id,
                 "chat": chat,
-                "project": project,
                 "principal": ctl.actor.principal,
                 "offer.token": token,
-                "offer.expires": {"$gt": time.time()},
             }
             row = rows.find_one({**binding, "status": "PREPARED"})
             if not row:
@@ -629,8 +652,26 @@ class Gateway:
                 }
             ):
                 raise ValueError("Unbound callback")
-            _ = dialogue.verify(ctl, row)
-            if rows.find_one(
+            if dialogue.verify(ctl, row) != project:
+                notice = "请切回原项目，再使用该项目的确认卡片。"
+                raise ValueError("Different selected project")
+            offer = document(row["offer"])
+            shoot = None
+            if "expires" not in offer:
+                intent = dialogue.Intent.model_validate(offer["intent"])
+                shoot = _video_shoot(ctl, project, intent)
+            if not _offer_valid(offer, shoot):
+                notice = "确认已过期，请重新发起操作。"
+                raise ValueError("Expired or invalid offer")
+            if shoot:
+                if rows.find_one({
+                    **dialogue.scope(row), "shoot": shoot,
+                    "decision": {"$in": ["cancel", "edit"]},
+                    "dialog_time": {"$gte": offer["issued"]},
+                }):
+                    notice = "这版开拍确认已取消或进入修改。请重新核对分镜。"
+                    raise ValueError("Withdrawn video confirmation")
+            elif rows.find_one(
                 {
                     "bot_id": self.access.bot_id,
                     "chat": chat,
@@ -654,7 +695,8 @@ class Gateway:
                 "command": "",
                 "dialog_epoch": row["dialog_epoch"],
                 "decision": choice,
-                "approved_offer": row["offer"],
+                **({"shoot": shoot} if shoot else {}),
+                "approved_offer": offer,
                 "status": "DIALOG_QUEUED",
                 "prompt": "确认" if choice == "ok" else choice,
                 "dialog_time": time.time(),
@@ -665,7 +707,9 @@ class Gateway:
                 "cancel": "已取消本次操作。",
                 "edit": "请直接回复修改要求。",
             }[choice]
-        except (PermissionError, ValueError, KeyError, DuplicateKeyError):
+        except DuplicateKeyError:
+            notice = "这张卡片已经处理过，请查看私聊回执。"
+        except (PermissionError, ValueError, KeyError):
             pass
         with suppress(ValueError):
             _ = self.bot.call(
@@ -728,7 +772,7 @@ class Gateway:
                 ):
                     raise PermissionError("Request withdrawn")
                 selected, _ = self.chat_preferences(ctl, chat, ctl.projects())
-                if selected != project or rows.find_one(
+                superseded = not row.get("shoot") and rows.find_one(
                     {
                         "bot_id": row["bot_id"],
                         "chat": chat,
@@ -736,21 +780,25 @@ class Gateway:
                         "command": {"$in": ["/chat_reset", "/use"]},
                     },
                     {"_id": 1},
-                ):
+                )
+                if selected != project or superseded:
                     raise StudioError("已切换项目或话题，之前的对话没有继续执行。")
                 question, seal = dialogue.review(ctl, row, intent)
+                shoot = _video_shoot(ctl, project, intent) if question else None
                 if approved and (
                     not question
                     or approved["seal"] != seal
                     or approved["summary"] != question
-                    or float(str(approved["expires"])) < time.time()
+                    or not _offer_valid(approved, shoot)
                 ):
                     raise StudioError("方案已发生变化或确认已过期，请重新核对。")
                 if question and not approved:
-                    reply = respond(
-                        f"{project} · 请确认操作\n{question}\n15 分钟内有效。"
+                    validity = _SHOOT_VALIDITY if shoot else "15 分钟内有效。"
+                    reply = respond(f"{project} · 请确认操作\n{question}\n{validity}")
+                    fields["offer"] = _confirmation(
+                        reply, intent, question, seal,
+                        "确认开拍（计费）" if shoot else "确认执行", shoot=shoot,
                     )
-                    fields["offer"] = _confirmation(reply, intent, question, seal)
                     if intent.action in ("pick", "pitches"):
                         turn.update(operation=intent.action, args=intent.args)
                     elif intent.action not in dialogue.ADMIN:
@@ -2222,6 +2270,8 @@ class Gateway:
                 {"action": "render", "state": "reviewing", "start_notice": True,
                  "repair_plan": {"$exists": False}, "review_notice": {"$ne": True}},
                 {"action": "render", "state": "rendering", "start_notice": {"$ne": True}},
+                {"action": "render", "state": {"$in": WAITING}, "start_notice": True,
+                 "download_notice": {"$ne": True}},
                 {"action": "render", "state": "rendering", "usage_alert": True, "usage_notice": {"$ne": True}},
                 {"action": "render", "state": "rendering", "progress_at": {"$lte": now - PROGRESS_INTERVAL}},
                 {"action": "render", "state": "rendering", "start_notice": True,
@@ -2259,7 +2309,11 @@ class Gateway:
                             fields[event + "_notice"] = True
                         else:
                             fields["progress_at"] = now
-                            if event == "started":
+                            if event == "download_recovery":
+                                fields.update(download_notice=True, start_notice=False, wait_notice_at=now)
+                            elif event == "started/replacement":
+                                fields.update(download_notice=True, start_notice=True, replacement_started=True)
+                            elif event == "started":
                                 fields["start_notice"] = True
                             elif event == "usage":
                                 fields["usage_notice"] = True
@@ -2391,15 +2445,42 @@ class Gateway:
             else [("继续剪辑", "resume")]
         )
         actions.append(("放弃制作", "abandon"))
-        fee = (
-            f"从第 {len(clips) + 1} 镜继续，保留已有镜头。剩余 {left} 镜，预审通过后申请算力，获配后计费。"
-            + "每镜独立退修最多补拍一次，已用次数保留。补拍和断点续算另计费。"
-            if left
-            else "全部镜头已保存，只重试合片，不重新申请拍摄算力。"
+        index = len(clips) + 1
+        stage = {"plan": "分镜与预审", "render": "拍摄", "library": "后期"}.get(
+            str(child.get("action")), "制作"
         )
-        note = f"{desk.project} · 整组已停止 · {key}\n{progress}\n{fee}\n放弃会结束本组，保留原文件。"
-        body = receipt(row)
-        reply.update(_command_reply({"chat_id": chat}, "/studio", note + "\n" + body))
+        episode = seq.get("episode")
+        pitch = episode.get("pitch") if is_document(episode) else None
+        title = pitch.get("title") if is_document(pitch) else None
+        name = f"《{title}》" if isinstance(title, str) and title.isprintable() and 0 < len(title) <= 100 else ""
+        lines = [f"{desk.project} · {name}整组已停止 · {key}", progress + "未自动重拍。"]
+        detail = str(child.get("detail") or row.get("text") or "").strip()
+        if child.get("creative_decision"):
+            # The standalone planning prompt does not apply to a paid group.
+            detail = detail.partition("请回复本消息")[0].strip()
+            fix = str(child.get("suggested_fix") or "").strip()
+            if fix and fix not in detail:
+                detail += f"\n建议修改为 {fix[:360]}"
+        if not detail:
+            detail = "尚未确认中断原因，请先核对记录，暂缓重试。"
+        lines.append(f"{stage}中断 · {detail[:760]}")
+        preview = seq.get("rehearsal")
+        if (row.get("approved_board") and row["approved_board"] == seq.get("board_seal")
+                and not seq.get("withdrawn") and is_document(preview)):
+            file_id = preview.get("id")
+            if isinstance(file_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", file_id):
+                lines.append(f"原定预演 https://drive.google.com/file/d/{file_id}/view")
+        if left:
+            lines.extend([
+                f"继续制作 · 保留已保存镜头，重新规划并预审第 {index} 镜。剩余 {left} 镜，获配后计费，本镜可能从头生成。",
+                f"修改后继续 · 只修改第 {index} 镜，提交意见后另行确认计费。",
+                "每镜独立退修最多补拍一次，已用次数保留。补拍和断点续算另计费。",
+            ])
+        else:
+            lines.append("继续剪辑 · 全部镜头已保存，只重试合片，不重新申请拍摄算力。")
+        lines.extend(["放弃制作 · 结束本组，保留原文件。", f"中断记录 /studio show {child['_id']}"])
+        reply.update(_command_reply({"chat_id": chat}, "/studio", "\n".join(lines)))
+        reply["link_preview_options"] = {"is_disabled": True}
         reply["_recovery"] = {
             "key": key,
             "active": anchor,
@@ -2748,7 +2829,7 @@ class Gateway:
                 (
                     f"{desk.project} · 分镜已就绪，尚未开拍 · {key}",
                     dialogue.production_charge(job),
-                    f"请核对分镜后再确认。卡片 15 分钟内有效，过期可发送「确认开拍 {key}」重新获取。",
+                    _SHOOT_VALIDITY,
                     str(job.get("detail", "")),
                     content,
                 ),
@@ -2756,7 +2837,7 @@ class Gateway:
         )
         reply = _command_reply({"chat_id": chat}, "/studio", body)
         board["offer"] = _confirmation(
-            reply, intent, question, seal, "确认开拍（计费）"
+            reply, intent, question, seal, "确认开拍（计费）", shoot=key
         )
         return reply, board
 

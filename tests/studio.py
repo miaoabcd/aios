@@ -318,7 +318,7 @@ class DeskTests(ManagementFixture):
             client.send_studio_progress(created + 5400)
             self.assertEqual(send.call_count, 2)
             _ = jobs.update_one(query, {"$set": {"state": "rendering"}})
-            for invalid in ("{", '{"rate":0}', '{"rate":NaN}'):
+            for invalid in ("{", '{"rate":0}', '{"rate":NaN}', '{"rate":13.1,"hardware_pending":true}'):
                 _ = billing.write_text(invalid)
                 client.send_studio_progress(created + 5401)
             self.assertEqual(send.call_count, 2)
@@ -462,6 +462,33 @@ class DeskTests(ManagementFixture):
             gateway.send_studio_progress(2700)
             self.assertEqual(send.call_count, 6)
 
+    def test_download_recovery_notification_once(self) -> None:
+        desk = self.desk()
+        job = "12345678abcde111"
+        row: Document = {
+            "_id": job, **desk.scope, "principal_id": desk.ctl.actor.principal,
+            "action": "render", "state": "requesting", "created": 1000.0,
+            "start_notice": True, "epoch": epoch(), "chat": 711, "bot": 740,
+        }
+        _ = self.db.studio_jobs.insert_one(row)
+        bot = Bot("fixture", "http://127.0.0.1")
+        auth = Access(tokens={}, telegram={"711": desk.ctl.actor}, bot_id=740)
+        folder = desk.inbox.parent / "production" / job / job
+        folder.mkdir(parents=True)
+        _ = (folder / "state.json").write_text('{"state":"requesting","download_replacements":1}')
+        with patch.object(bot, "call", return_value={"message_id": 19}) as sent:
+            for now in (1010, 1011):
+                Gateway(self.db, desk.ctl.cfg, desk.ctl.policy, auth, bot).send_studio_progress(now)
+            sent.assert_called_once()
+            self.assertIn("模型下载", str(sent.call_args))
+            self.assertIn("计费", str(sent.call_args))
+            _ = self.db.studio_jobs.update_one({"_id":job},{"$set":{"state":"rendering"}})
+            _ = (folder / "state.json").write_text('{"state":"rendering","download_replacements":1,"gpu":"G4"}')
+            _ = (folder / "billing.json").write_text('{"rate":12}')
+            Gateway(self.db, desk.ctl.cfg, desk.ctl.policy, auth, bot).send_studio_progress(1020)
+            self.assertEqual(sent.call_count, 2)
+            self.assertIn("12 CU/小时", str(sent.call_args))
+
     def test_progress_guards_and_backoff(self) -> None:
         desk = self.desk()
         user = 5_000_000_024
@@ -482,6 +509,11 @@ class DeskTests(ManagementFixture):
             "chat": user,
             "bot": 73,
         }
+        folder = desk.inbox.parent / "production" / query["_id"] / query["_id"]
+        folder.mkdir(parents=True)
+        _ = (folder / "state.json").write_text(
+            '{"state":"waiting_gpu","attempts":6,"ineligible_count":3,"last_ineligible":"A100"}'
+        )
         with patch.object(
             bot, "call", side_effect=[BotRateLimited(10), {"message_id": 1}]
         ) as send:
@@ -513,6 +545,9 @@ class DeskTests(ManagementFixture):
                 "150 分钟",
                 string_field(document(cast(object, send.call_args.args[1])), "text"),
             )
+            self.assertIn("已释放 3 次", str(send.call_args))
+            self.assertIn("A100", str(send.call_args))
+            self.assertIn("可能计费", str(send.call_args))
             mark_stopped()
             client.send_studio_progress(14000.0)
             self.assertEqual(send.call_count, 2)
