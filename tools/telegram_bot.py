@@ -2439,12 +2439,7 @@ class Gateway:
         except (ValueError, KeyError, PermissionError):
             return
         key = string_field(row, "_id")
-        actions = (
-            [("继续制作（计费）", "resume"), ("修改后继续", "amend")]
-            if left
-            else [("继续剪辑", "resume")]
-        )
-        actions.append(("放弃制作", "abandon"))
+        actions = [("继续制作（计费）", "resume"), ("修改后继续", "amend"), ("放弃制作", "abandon")]
         index = len(clips) + 1
         stage = {"plan": "分镜与预审", "render": "拍摄", "library": "后期"}.get(
             str(child.get("action")), "制作"
@@ -2464,20 +2459,26 @@ class Gateway:
         if not detail:
             detail = "尚未确认中断原因，请先核对记录，暂缓重试。"
         lines.append(f"{stage}中断 · {detail[:760]}")
+        if not left:
+            # A post-production incident is not a new shooting decision.
+            lines.extend([
+                "无需重新开拍或选择剪辑。请由维护者核对中断记录，从故障阶段恢复。",
+                f"中断记录 /studio show {child['_id']}",
+            ])
+            reply.update(_command_reply({"chat_id": chat}, "/studio", "\n".join(lines)))
+            reply["link_preview_options"] = {"is_disabled": True}
+            return
         preview = seq.get("rehearsal")
         if (row.get("approved_board") and row["approved_board"] == seq.get("board_seal")
                 and not seq.get("withdrawn") and is_document(preview)):
             file_id = preview.get("id")
             if isinstance(file_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", file_id):
                 lines.append(f"原定预演 https://drive.google.com/file/d/{file_id}/view")
-        if left:
-            lines.extend([
-                f"继续制作 · 保留已保存镜头，重新规划并预审第 {index} 镜。剩余 {left} 镜，获配后计费，本镜可能从头生成。",
-                f"修改后继续 · 只修改第 {index} 镜，提交意见后另行确认计费。",
-                "每镜独立退修最多补拍一次，已用次数保留。补拍和断点续算另计费。",
-            ])
-        else:
-            lines.append("继续剪辑 · 全部镜头已保存，只重试合片，不重新申请拍摄算力。")
+        lines.extend([
+            f"继续制作 · 保留已保存镜头，重新规划并预审第 {index} 镜。剩余 {left} 镜，获配后计费，本镜可能从头生成。",
+            f"修改后继续 · 只修改第 {index} 镜，提交意见后另行确认计费。",
+            "每镜独立退修最多补拍一次，已用次数保留。补拍和断点续算另计费。",
+        ])
         lines.extend(["放弃制作 · 结束本组，保留原文件。", f"中断记录 /studio show {child['_id']}"])
         reply.update(_command_reply({"chat_id": chat}, "/studio", "\n".join(lines)))
         reply["link_preview_options"] = {"is_disabled": True}

@@ -893,6 +893,33 @@ class ConversationTests(ManagementFixture):
             self.assertIn("建议", text)
             self.assertNotIn(state, text)
 
+    def test_finished_shots_do_not_offer_another_cut_on_review_failure(self):
+        g = self.gateway(9863)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        seq = desk.submit("library sequence 2 dance", "seq")
+        group = desk.submit(f"library produce {seq['_id']} CONFIRM", "order", chat=711, bot=9863)
+        clips = [desk.submit("plan hd dance", f"shot-{i}")["_id"] for i in range(2)]
+        cut = desk.submit("library cut " + ",".join(map(str, clips)), "cut")
+        _ = jobs.update_one({"_id": seq["_id"]}, {"$set": {
+            "shot_briefs": ["hd dance", "hd sit"], "state": "done", "group_id": group["_id"],
+        }})
+        _ = jobs.update_one({"_id": cut["_id"]}, {"$set": {
+            "state": "failed", "master": True, "post_stage": "technical",
+            "group": group["_id"], "detail": "技术复审多次未完成，成片已保存。",
+        }})
+        _ = jobs.update_one({"_id": group["_id"]}, {"$set": {
+            "state": "inspect", "active": cut["_id"], "clips": clips,
+            "sequence_id": seq["_id"], "notify": True,
+        }})
+        with patch.object(g.bot, "call", return_value={"message_id": 123}) as send:
+            g.send_studio_results()
+        fields = cast(Document, send.call_args.args[1])
+        self.assertIn("技术复审", str(fields["text"]))
+        self.assertIn("成片已保存", str(fields["text"]))
+        self.assertNotIn("继续剪辑", str(fields))
+        self.assertNotIn("reply_markup", fields)
+
     def test_group_recovery_buttons_are_bound_to_one_interruption(self):
         from tools.telegram_dialogue import Intent
 
