@@ -478,7 +478,7 @@ Telegram 中只接收最终成果的任务如需人工介入，仍会收到提�
 
 正文上限按 [X 加权字符规则](https://docs.x.com/fundamentals/counting-characters) 计算。例如上限设为 250，两个换行与一个网址再占 25，全篇最多 275。控制器会检查审核员放行的稿件，若格式、长度或来源匹配有误，该篇进入原有返修流程。已受理的任务保留原有规则。
 
-**逐项审核与 Drive 归档。** 设置 `editorial.review_each_post=true`，在 `files` 中列出固定的 Markdown 稿件和一份来源说明，`schedule_files` 留空。可选的 `editorial.post_character_limit` 限制每篇字符数；省略表示采用任务制作要求。可用 `editorial.source_index_name` 自定义归档的来源索引文件名，省略沿用成品的来源文件名。
+**逐项审核与 Drive 归档。** 设置 `editorial.review_each_post=true`，在 `files` 中列出 1–10 篇固定的 Markdown 稿件，另加一份 Markdown 来源说明，`schedule_files` 留空。其他成品的 `files` 最多列出 10 个文件。可选的 `editorial.post_character_limit` 限制每篇字符数，省略表示采用任务制作要求。可用 `editorial.source_index_name` 自定义归档的来源索引文件名，省略沿用成品的来源文件名。
 
 **成品目录和日期的顺序。** 每种成品可在顶层选用一个目录字段。以 `Reading Briefs` 为例，启用日期归档时，`delivery_parent` 对应 `项目/Reading Briefs/YYYY-MM-DD/`，`delivery_subfolder` 对应 `项目/YYYY-MM-DD/Reading Briefs/`。未启用日期归档时，两者都直接在项目下建立成品目录。省略两者时沿用绑定目录及其日期规则。受理后修改配置只影响新任务。旧任务重试沿用原文件 ID 和位置。
 

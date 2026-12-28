@@ -99,7 +99,7 @@ class ProjectProduct(PolicyModel):
     stage_skills: dict[Role, tuple[SkillName, ...]] | None = Field(default=None, exclude_if=_absent)
     names: tuple[Label, ...] = Field(min_length=1, max_length=12)
     instructions: str = Field(min_length=1, max_length=1600)
-    files: tuple[FileName, ...] = Field(min_length=1, max_length=10)
+    files: tuple[FileName, ...] = Field(min_length=1, max_length=11)
     schedule_files: tuple[Pattern, ...] = Field(default=(), max_length=12)
     browser: Annotated[str, Field(pattern=r"^browser:[A-Za-z0-9_-]{1,80}$")] | None = None
 
@@ -124,6 +124,8 @@ class ProjectProduct(PolicyModel):
             if (self.editorial.designer or self.schedule_files or len(notes) != 1 or len(self.files) < 2
                     or any(not n.endswith(".md") for n in self.files)):
                 raise ValueError("Per-post review requires fixed Markdown posts and one source note")
+        elif len(self.files) > 10:
+            raise ValueError("Only per-post review can add a source note to ten files")
         return self
 
     def workflow(self, task: TeamRequest) -> TeamRequest:

@@ -58,6 +58,19 @@ SHAPE = {
 
 
 class LinkedPostTests(TestCase):
+    def test_only_per_post_review_can_add_a_source_index_to_ten_files(self):
+        posts = tuple(f"post-{i:02}.md" for i in range(1, 11))
+        team = EditorialTeam(writer="writer", fact_checker="checker", review_each_post=True)
+        linked = ProjectProduct(names=("batch",), instructions="Write", browser="browser:alpha",
+                                editorial=team, files=(*posts, "sources.md"))
+        self.assertEqual(len(linked.files), 11)
+        with self.assertRaises(ValueError):
+            _ = ProjectProduct(names=("batch",), instructions="Write", files=linked.files)
+        for files in ((*posts, "extra.md"), (*posts, "extra.md", "sources.md")):
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                _ = ProjectProduct(names=("batch",), instructions="Write", files=files,
+                                   browser="browser:alpha", editorial=team)
+
     def test_weighted_body_and_single_verified_source(self):
         link = URL + "?id=" + "x" * 320
         note = f"[Original]({link}) and {URL}/other"
@@ -200,7 +213,9 @@ class EditorialRuntimeTests(CollaborationFixture):
             update={"home": self.root / "art"}
         )
         (self.root / "art").mkdir()
-        posts = ("one.md", "two.md", "three.md", "four.md", "five.md")
+        posts: tuple[str, ...] = ("one.md", "two.md", "three.md", "four.md", "five.md")
+        if scout:
+            posts += ("six.md", "seven.md", "eight.md", "nine.md", "ten.md")
         writing_skills = ("trends",) if polish and per_post else ("openings",) if polish else ("polish", "openings") if long else ("polish",)
         art_skills = ("visuals",) if long and polish else ()
         package = Package.read(b"---\nname: copyedit\ndescription: Revise\n---\nEdit prose.", archive=False)
@@ -519,20 +534,22 @@ class EditorialRuntimeTests(CollaborationFixture):
                 refresh.assert_not_called()
             if per_post:
                 first = team.result()
-                self.assertIn("4/5 篇通过", readable("/result", first))
+                self.assertIn(f"{len(posts) - 1}/{len(posts)} 篇通过", readable("/result", first))
+                ids = list("abcdefghij"[:len(posts)])
                 with (
                     patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
                         '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
                     patch.object(OAuthGrant, "access", return_value="test"),
                     patch.object(DriveProject, "day_folder", return_value="day"),
                     patch.object(DriveProject, "rejected_folder", return_value="rejected"),
-                    patch.object(Drive, "allocate", return_value=["a", "b", "c", "d", "e", "notes"]),
+                    patch.object(Drive, "allocate", return_value=[*ids, "notes"]),
                     patch.object(Drive, "upload") as upload,
                 ):
                     self.assertTrue(deliver_next(self.db, self.cfg, "p"))
-                    self.assertEqual([c.args[:3] for c in upload.call_args_list], [
-                        ("a", "day", "01-one.md"), ("b", "day", "02-two.md"), ("c", "day", "03-three.md"),
-                        ("d", "rejected", "审核失败-04-four.md"), ("e", "day", "05-five.md"), ("notes", "day", "References.md")])
+                    expected_uploads = [(ids[i-1], "day", f"{i:02}-{name}") for i, name in enumerate(posts, 1)]
+                    expected_uploads[3] = ("d", "rejected", "审核失败-04-four.md")
+                    self.assertEqual([c.args[:3] for c in upload.call_args_list],
+                                     [*expected_uploads, ("notes", "day", "References.md")])
                 team.retry_post("04", "request-a")
                 team.retry_post("04", "request-a")
                 self.assertEqual(self.dispatch(team), "completed")
@@ -553,12 +570,12 @@ class EditorialRuntimeTests(CollaborationFixture):
                     drive = document(final["google_drive"])
                     self.assertIsNone(drive["workspace_error"])
                     saved = [team.ctx.project / n for n in cast(list[str], drive["workspace_files"])]
-                    self.assertEqual(len(saved), 6)
+                    self.assertEqual(len(saved), len(posts) + 1)
                     self.assertEqual(saved[3].read_text(), (team.ws.root / "deliverables/draft-polished-3/four.md").read_text())
                     self.assertIn("04 · four · 通过", saved[-1].read_text())
-                self.assertIn("5/5 篇通过", readable("/result", final))
+                self.assertIn(f"{len(posts)}/{len(posts)} 篇通过", readable("/result", final))
                 self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])],
-                                 [reviewed_stage(i) for i in (1, 1, 1, 3, 1)])
+                                 [reviewed_stage(3 if name == "four.md" else 1) for name in posts])
                 self.assertEqual(stages, [stage for i in range(1, 4) for stage in
                                          dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-posts-{i}"])])
                 return team
@@ -711,9 +728,11 @@ class EditorialRuntimeTests(CollaborationFixture):
             _ = team.result()
 
     def test_preselection_precedes_only_first_draft(self):
-        with patch("workflows.collaboration.read_research", return_value=[{"event": "test"}]) as reader:
+        events = [{"event": f"story {i}"} for i in range(10)]
+        with patch("workflows.collaboration.read_research", return_value=events) as reader:
             _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True, polish="required", scoped_skills=True, scout=True)
             reader.assert_called_once()
+            self.assertEqual(reader.call_args.args[5]["minimum"], 10)
 
     def test_short_posts_require_independent_approval(self):
         team = self.run_edition(long=False)
