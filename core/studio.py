@@ -317,6 +317,8 @@ class Desk:
             )
             budget.model_policy().check_data("public")
             if cmd == "render":
+                if not source.get("plan_hash") or source.get("awaiting_preparation"):
+                    raise StudioError("当前记录尚无可制作的分镜，请先完成定妆。")
                 binding = DriveProject(self.ctl.db, self.project, ctx.project).binding()
                 if not binding:
                     raise StudioError("请先绑定项目 Drive 交付目录。")

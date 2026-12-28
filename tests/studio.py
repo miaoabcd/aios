@@ -237,7 +237,13 @@ class DeskTests(ManagementFixture):
                 page.get_by_role("button", name="生成分镜和提示词").click()
                 expect(page.get_by_text("原创分镜", exact=True)).to_be_visible()
                 _ = self.db.studio_jobs.update_one(
-                    desk.scope, {"$set": {"state": "done", "plan_hash": "verified"}}
+                    desk.scope, {"$set": {"state": "done", "kind": "preparation", "plan_hash": "image"}}
+                )
+                # Studio polls every five seconds. Allow a complete poll and response.
+                expect(page.get_by_role("button", name="确认定妆（计费）")).to_be_visible(timeout=12000)
+                expect(page.get_by_role("button", name="确认开拍（计费）")).to_have_count(0)
+                _ = self.db.studio_jobs.update_one(
+                    desk.scope, {"$set": {"state": "done", "plan_hash": "verified"}, "$unset": {"kind": ""}}
                 )
                 page.get_by_role("button", name="确认开拍（计费）").click()
                 expect(page.get_by_text("将按分镜所列方式计费。", exact=False)).to_be_visible()

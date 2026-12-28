@@ -252,7 +252,11 @@ export function Studio() {
                   key={job.id}
                 >
                   <div className="flex gap-3 flex-wrap">
-                    <strong>{names[job.action]}</strong>
+                    <strong>
+                      {job.kind === "preparation"
+                        ? "角色定妆"
+                        : names[job.action]}
+                    </strong>
                     <code>{job.id}</code>
                     <span>{job.label}</span>
                   </div>
@@ -318,6 +322,7 @@ export function Studio() {
                       job.action,
                     ) &&
                     data.can_render &&
+                    job.kind !== "awaiting_preparation" &&
                     !job.production && (
                       <div>
                         <Button
@@ -325,9 +330,16 @@ export function Studio() {
                           onClick={async () => {
                             if (
                               await confirm({
-                                title: "确认开拍 " + job.id + "？",
+                                title:
+                                  (job.kind === "preparation"
+                                    ? "确认定妆 "
+                                    : "确认开拍 ") +
+                                  job.id +
+                                  "？",
                                 body:
-                                  "将按分镜所列方式计费。请先核对制作方案和费用。\n" +
+                                  (job.kind === "preparation"
+                                    ? "只计费制作定妆图，通过后继续规划，视频需另行确认。\n"
+                                    : "将按分镜所列方式计费。请先核对制作方案和费用。\n") +
                                   job.detail +
                                   "\n" +
                                   (job.action === "first" ||
@@ -335,14 +347,19 @@ export function Studio() {
                                     ? "将向云端制作服务提交处理后的素材。"
                                     : "") +
                                   data.help.split("\n").at(-1),
-                                action: "确认开拍",
+                                action:
+                                  job.kind === "preparation"
+                                    ? "确认定妆"
+                                    : "确认开拍",
                                 danger: true,
                               })
                             )
                               await send("render " + job.id + " CONFIRM");
                           }}
                         >
-                          确认开拍（计费）
+                          {job.kind === "preparation"
+                            ? "确认定妆（计费）"
+                            : "确认开拍（计费）"}
                         </Button>
                       </div>
                     )}

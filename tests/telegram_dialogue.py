@@ -395,6 +395,26 @@ class ConversationTests(ManagementFixture):
                 args = ("produce " if group else "") + key + " CONFIRM"
                 self.assertEqual(self.db.studio_jobs.count_documents({"args": args}), 1)
 
+    def test_preparation_only_confirms_stills(self):
+        g = self.gateway(9872)
+        desk = Desk(g.control(711), "p")
+        key = string_field(desk.submit("plan images rabbit", "image", chat=711, bot=9872), "_id")
+        _ = self.db.studio_jobs.update_one({"_id": key}, {"$set": {
+            "state": "done", "plan_hash": "a" * 64, "notify": True,
+            "preparation_for": "f" * 16, "billing_notice": "仅定妆图计费",
+            "text": f"预审通过后再确认开拍\n/studio render {key} CONFIRM",
+        }})
+        with patch.object(g.bot, "call", return_value={"message_id": 99}) as send:
+            g.send_studio_results()
+            reply = cast(Document, send.call_args.args[1])
+            buttons = cast(list[list[Document]], document(reply["reply_markup"])["inline_keyboard"])
+            self.assertIn("定妆", str(buttons[0][0]["text"]))
+            self.assertIn("仅定妆图计费", str(reply["text"]))
+            self.assertNotIn("确认开拍（计费）", str(buttons))
+            self.press_card(g, buttons[0][0], 711, 99)
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(self.db.studio_jobs.count_documents({"action": "render", "parent": key}), 1)
+
     def test_image_confirmation_still_expires(self):
         from tools.telegram_dialogue import Intent
 

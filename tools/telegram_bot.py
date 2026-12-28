@@ -170,7 +170,9 @@ def _video_shoot(ctl: Control, project: str, intent: dialogue.Intent) -> str | N
     target = Desk(ctl, project).find(key)
     if operation == "library produce":
         return key if target["action"] == "library" and target.get("shot_briefs") else None
-    return key if target.get("plan_hash") and not dialogue.image_plan(target) else None
+    if dialogue.image_plan(target) and not target.get("preparation_for"):
+        return None
+    return key if target.get("plan_hash") else None
 
 
 def _offer_valid(offer: Document, shoot: str | None) -> bool:
@@ -793,11 +795,14 @@ class Gateway:
                 ):
                     raise StudioError("方案已发生变化或确认已过期，请重新核对。")
                 if question and not approved:
+                    preparing = shoot and Desk(ctl, project).find(shoot).get("preparation_for")
                     validity = _SHOOT_VALIDITY if shoot else "15 分钟内有效。"
+                    if preparing:
+                        validity = "仅确认定妆图。视频须另行确认，此卡在原项目内使用。"
                     reply = respond(f"{project} · 请确认操作\n{question}\n{validity}")
                     fields["offer"] = _confirmation(
                         reply, intent, question, seal,
-                        "确认开拍（计费）" if shoot else "确认执行", shoot=shoot,
+                        "确认定妆（计费）" if preparing else "确认开拍（计费）" if shoot else "确认执行", shoot=shoot,
                     )
                     if intent.action in ("pick", "pitches"):
                         turn.update(operation=intent.action, args=intent.args)
@@ -2788,6 +2793,7 @@ class Gateway:
     ) -> tuple[Document, Document] | None:
         if not self.conversational or job["state"] != "done" or not desk.can_render:
             return None
+        preparing = bool(job.get("preparation_for") and dialogue.image_plan(job))
         if job.get("shot_briefs") and job["action"] == "library" and desk.library:
             operation = "library produce"
         elif job.get("plan_hash") and job["action"] in (
@@ -2796,7 +2802,7 @@ class Gateway:
             "reference",
             "remix",
         ):
-            if dialogue.image_plan(job):
+            if dialogue.image_plan(job) and not preparing:
                 return None
             operation = "render"
         else:
@@ -2828,17 +2834,19 @@ class Gateway:
             filter(
                 None,
                 (
-                    f"{desk.project} · 分镜已就绪，尚未开拍 · {key}",
+                    f"{desk.project} · 定妆方案 · {key}" if preparing else f"{desk.project} · 分镜已就绪，尚未开拍 · {key}",
                     dialogue.production_charge(job),
-                    _SHOOT_VALIDITY,
+                    "本卡只确认出图，视频须另行确认。请在原项目使用。" if preparing else _SHOOT_VALIDITY,
                     str(job.get("detail", "")),
                     content,
                 ),
             )
         )
         reply = _command_reply({"chat_id": chat}, "/studio", body)
+        if reply["method"] == "sendMessage":
+            reply["link_preview_options"] = {"is_disabled": True}
         board["offer"] = _confirmation(
-            reply, intent, question, seal, "确认开拍（计费）", shoot=key
+            reply, intent, question, seal, "确认定妆（计费）" if preparing else "确认开拍（计费）", shoot=key
         )
         return reply, board
 
