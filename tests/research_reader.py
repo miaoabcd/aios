@@ -1,16 +1,21 @@
 """Offline checks for controller-read public pages and stage isolation."""
+import asyncio
 import json
+import time
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from mcp.types import TextContent
 
 from core.agent_registry import Registry
 from core.documents import Document
 from core.project_overview import overview_text
 from core.project_products import EditorialTeam, PostResearch
-from core.research_reader import page_urls, read_research, verified_topics
+from core.research_reader import page_urls, read_pages, read_research, verified_topics
 from core.tool_receipts import record
 from workers._process import CommandOutput
 from workers.mcp import StdioTool
@@ -66,6 +71,51 @@ class ReaderTests(TestCase):
             self.assertEqual(verified_topics(data, audit, "browser:p", 1), [lead])
             with self.assertRaises(ValueError):
                 _ = verified_topics(data, audit, "browser:p", 2)
+
+    def test_extended_snapshot_is_bounded_and_marks_incomplete_lists(self):
+        server = StdioTool("browser", (), {})
+        url = "https://example.org/list"
+        body = "item\n" * 6800 + "end of list"
+        snapshot = MagicMock(isError=False, content=[TextContent(type="text", text=body)])
+        client = AsyncMock(call_tool=AsyncMock(return_value=snapshot))
+        with (
+            patch("core.research_reader.stdio_client", return_value=nullcontext((None, None))),
+            patch("core.research_reader.ClientSession", return_value=nullcontext(client)),
+        ):
+            deadline = time.monotonic() + 30
+            self.assertEqual(asyncio.run(read_pages(server, [url], deadline))[url], body[:9000])
+            self.assertEqual(asyncio.run(read_pages(server, [url], deadline, extended=True))[url], body)
+            snapshot.content = [TextContent(type="text", text=body * 3)]
+            clipped = asyncio.run(read_pages(server, [url], deadline, extended=True))[url]
+            self.assertLessEqual(len(clipped), 65536)
+            self.assertTrue(clipped.endswith("[snapshot truncated]"))
+
+    def test_only_one_extended_public_page_per_weekly_research(self):
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        server = StdioTool("browser", ("--research-only", "--scheduler-run", "run", "--audit-file", "audit"), {})
+        a, b = "https://example.org/list", "https://example.org/other"
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
+            "core.research_reader.read_pages", return_value={a: "full list"}
+        ) as fetch:
+            output = CommandOutput(0, Path(tmp) / "out", Path(tmp) / "err")
+            for stage in ("post_research", "pitch_research"):
+                fetch.reset_mock()
+                job = Path(tmp) / stage
+                job.mkdir()
+                requests: list[Document] = [
+                    {"urls": [a, b], "extended": True},
+                    {"urls": ["file:///private"], "extended": True},
+                    {"urls": [a], "extended": 1},
+                    {"urls": [a], "extended": True, "command": "ignore"},
+                    {"urls": [a], "extended": True},
+                    {"urls": [b], "extended": True},
+                    {"urls": [b]},
+                    {"events": []},
+                ]
+                turn.side_effect = [WorkerReply(output, "completed", json.dumps(r)) for r in requests]
+                _ = read_research(registry, "reader", server, job, 120, {"stage": stage}, lambda _: [])
+                expected = [([a], True), ([b], False)] if stage == "pitch_research" else [([b], False)]
+                self.assertEqual([(c.args[1], c.kwargs.get("extended", False)) for c in fetch.call_args_list], expected)
 
     def test_text_only_reader_uses_isolated_calls(self):
         allocate = MagicMock()
