@@ -148,6 +148,7 @@ def indexes(db: Database[Document]) -> None:
     _ = db.editorial_ballots.create_index([("state", 1), ("next", 1)])
     _ = db.editorial_ballots.create_index([("workspace", 1), ("day", -1)])
     _ = db.editorial_ballots.create_index("reference", sparse=True, unique=True)
+    _ = db.editorial_ballots.create_index("batches.reference", sparse=True)
     _ = db.editorial_ballots.create_index("run_id", sparse=True)
     _ = db.editorial_ballots.create_index("notify_at", sparse=True)
     _ = db.editorial_ballots.create_index("refresh_notify_at", sparse=True)

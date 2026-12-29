@@ -5,6 +5,7 @@ import time
 import zipfile
 from contextlib import ExitStack
 from typing import Annotated
+from uuid import uuid4
 
 from pydantic import Field, TypeAdapter
 from pymongo.database import Database
@@ -16,7 +17,7 @@ from core.emergency import EmergencyStop, action_window, epoch, private_state_di
 from core.identifiers import Name
 from core.locks import ResourceBusy, locked
 from core.model_manager import WaitingMaster
-from core.pitch_research import Lead, Material, collect
+from core.pitch_research import Lead, Material, collect, pool_events
 from core.project_budget import ProjectLimitReached
 from core.project_products import ProjectProducts
 from core.project_schedules import (
@@ -118,13 +119,37 @@ def history(db: Database[Document], key: str) -> list[Document]:
             .sort("series_episode.number", -1).limit(24)]
 
 
+def reference_filter(reference: str) -> Document:
+    return {"$or": [{"reference": reference}, {"batches.reference": reference}]}
+
+
+def available_batches(board: Document) -> list[Document]:
+    if board["state"] not in ("ready", "queued", "failed"):
+        return []
+    batches = [b for b in TypeAdapter(list[Document]).validate_python(board.get("batches", []))
+               if b.get("snapshot") == board.get("snapshot")]
+    if board["state"] == "ready" and "batch_number" not in board:
+        batches.append({k: board[k] for k in ("reference", "choices", "snapshot", "choice_evidence") if k in board})
+    return batches
+
+
+def batch_view(board: Document, reference: str) -> Document | None:
+    batches = available_batches(board)
+    for number, batch in enumerate(batches, 1):
+        if batch["reference"] == reference:
+            return {**board, **batch, "state": "ready", "batch_number": number,
+                    "archived": reference != board.get("reference"), "batches": batches}
+    return None
+
+
 def format_pick_receipt(board: Document) -> str:
     choices = TypeAdapter(list[Pitch]).validate_python(board["choices"])
     choice = int(str(board["choice"]))
     pitch = choices[choice - 1]
     series = pitch.series
+    batch = f"第 {board['chosen_batch']} 批 · " if board.get("chosen_batch") else ""
     return (f"选题已确认\n{board['project']} · 系列 {series} · {board['day']}\n\n"
-            f"第 {choice} 题：《{pitch.title}》\n{pitch.angle}")
+            f"{batch}第 {choice} 题：《{pitch.title}》\n{pitch.angle}")
 
 
 def format_board(board: Document, *, notification: bool = False) -> str:
@@ -132,6 +157,8 @@ def format_board(board: Document, *, notification: bool = False) -> str:
     slot = string_field(board, "series") if "series" in board else ""
     label = f"系列 {slot} · " if slot else ""
     retry = "/pitches retry" + (" " + slot if slot else "")
+    batches = available_batches(board)
+    lookup = f"\n查看第 1 批 /pitches {slot} 1" if slot and batches else ""
     if notification and state != "ready" and "choice" in board:
         options = TypeAdapter(list[Pitch]).validate_python(board["choices"])
         lines = [f"{board['project']} · {board['day']} · {label}本周候选"]
@@ -147,31 +174,41 @@ def format_board(board: Document, *, notification: bool = False) -> str:
                 return label + f"本周已选《{pick.title}》，任务已受理。"
             return label + f"本周已选《{pick.title}》。" + ("正在等待该系列前一期完成交付。" if board.get("waiting_previous") else "即将安排任务。")
         topic = str(board.get("topic_label", ""))
-        lines = [f"{board['project']} · {board['day']} · {label}选题（{len(choices)} 选一）" + (f"\n{topic}" if topic else "")]
+        count = sum(len(TypeAdapter(list[Pitch]).validate_python(b["choices"])) for b in batches)
+        group = f"第 {board.get('batch_number', len(batches))} 批 · 共 {count} 题选一" if len(batches) > 1 else f"{len(choices)} 选一"
+        lines = [f"{board['project']} · {board['day']} · {label}选题（{group}）" + (f"\n{topic}" if topic else "")]
         for i, item in enumerate(choices, 1):
             suffix = "" if slot else f"（系列 {item.series}）"
             lines.append(f"{i}. {item.title}{suffix}\n{item.angle}\n/pick {board['reference']} {i}")
-        if slot:
+        if len(batches) > 1:
+            lines.append(f"查看第 1 到 {len(batches)} 批，例如 /pitches {slot} 1")
+        if slot and not board.get("archived"):
             lines.append(f"都不满意，给大家换一批\n/pitches refresh {board['reference']}")
         return "\n\n".join(lines)
     if state == "selection_failed":
         return label + f"本周已选题，暂未能提交任务。请发 {retry} 重试本次选择。"
+    progress = ""
+    partial = board.get("partial_research")
+    if is_document(partial):
+        progress = f"合格素材 {partial['count']} / {partial['required']}。"
     if state == "failed":
-        return label + f"本周选题暂未生成。可发 {retry} 重新生成。"
+        stage = "调研" if board.get("research_pending") else "选题策划"
+        return f"{board['project']} · {board['day']} · {label}{stage}未完成，自动重试已用完。{progress}\n继续重试 {retry}{lookup}"
+    label += progress
     if state == "withdrawn":
         return label + "本期已关闭，请等待下一期选题。"
     if board.get("attempts") and float(str(board.get("next", 0))) > time.time():
-        return label + "上次调研或策划未完成，已排队自动重试。"
+        return label + "上次调研或策划未完成，已排队自动重试。" + lookup
     if board.get("research_pending"):
         if board.get("researching"):
-            return label + "正在核查近期事件和关注度来源。"
+            return label + "正在核查近期事件和关注度来源。" + lookup
         if board.get("dedicated_research"):
-            return label + "调研已排队，等待独立调研 Worker 和临时浏览器。"
-        return label + "调研已排队，等待常规执行名额和项目浏览器。"
+            return label + "调研已排队，等待独立调研 Worker 和临时浏览器。" + lookup
+        return label + "调研已排队，等待常规执行名额和项目浏览器。" + lookup
     if board.get("research"):
-        return label + "已完成调研，等待主控生成候选。"
+        return label + "已完成调研，等待主控生成候选。" + lookup
     if board.get("refresh_reference"):
-        return label + "已排队，等待主控重新策划候选。"
+        return label + "已排队，等待主控重新策划候选。" + lookup
     return label + "本周的候选题正在准备中。"
 
 
@@ -192,18 +229,28 @@ def _refresh(ctl: Control, board: Document, guard: Document, *, callback: str | 
     pitches = TypeAdapter(list[Pitch]).validate_python(board["choices"])
     batch: list[Document] = [pitch.model_dump(exclude={"series"}) for pitch in pitches]
     research = board.get("research")
-    if is_document(research) and research.get("snapshot") == snapshot:
+    if not is_document(research) or research.get("snapshot") != snapshot:
+        research = None
+    if research is not None:
         for item, binding in zip(batch, bindings(board), strict=True):
             if binding.lead:
                 item.update(event=binding.lead.event, source=binding.lead.source)
             if binding.material:
                 item["material_key"] = binding.material.key
-    # Compete with /pick on the same ready reference. Invalidate all copies in one write.
+    # Preserve the choice-to-evidence mapping, not the entire research workspace.
+    batches = available_batches(board)
+    if research is None:
+        _ = batches[-1].pop("choice_evidence", None)
     fields: Document = {"state": "queued", "attempts": 0, "next": 0, "skipped": (skipped + batch)[-24:],
-                        "skipped_snapshot": snapshot, "refresh_reference": board["reference"],
+                        "skipped_snapshot": snapshot, "batches": batches, "refresh_reference": board["reference"],
                         "refresh_actor": ctl.actor.principal, "refresh_callback": callback}
-    if research:
+    if research is not None:
         fields["research_pending"] = True
+        used = {item.get("source") for item in batch}
+        unused = [e for e in TypeAdapter(list[Document]).validate_python(research["events"]) if e["source"] not in used]
+        if unused:
+            fields["partial_research"] = {"snapshot": snapshot, "events": unused,
+                                          "count": len(unused), "required": len(pitches)}
     saved = ctl.db.editorial_ballots.update_one(guard, {
         "$set": fields,
         "$inc": {"refresh_count": 1},
@@ -216,7 +263,7 @@ def _refresh(ctl: Control, board: Document, guard: Document, *, callback: str | 
 
 def refresh_receipt(board: Document) -> str:
     return (f"{board['project']} · {board['day']}\n"
-            f"换一批请求已受理，旧选项已失效。新候选会发给项目成员。\n{format_board(board)}"
+            f"换一批请求已受理，本期旧题仍可选，先选定的题目生效。新候选会发给项目成员。\n{format_board(board)}"
             f"\n查看进度 /pitches {board['series']}")
 
 
@@ -225,17 +272,23 @@ def choose(ctl: Control, project: str, command: str, args: str, *, callback: str
         key = ProjectWorkers.key(project, ctl.context(project).project)
         scope: Document = {"workspace": key, "project": project, "expires": {"$gt": time.time()}}
         words = args.split()
+        number = 0
         retry = words[:1] == ["retry"]
         refresh = command == "/pitches" and len(words) == 2 and words[0] == "refresh"
         if command == "/pick" or refresh:
             if not refresh and (len(words) != 2 or words[1] not in {str(i) for i in range(1, MAX_CHOICES + 1)}):
                 return "请从 /pitches 复制所选题目的 /pick 命令。"
-            board = ctl.db.editorial_ballots.find_one({**scope, "reference": words[1] if refresh else words[0]})
+            query = {"reference": words[1]} if refresh else reference_filter(words[0])
+            board = ctl.db.editorial_ballots.find_one({**scope, **query})
             if not board:
                 return "这条选题指令已失效，请用 /pitches 查看本期候选。"
         else:
             selector = words[1:] if retry else words
             if selector:
+                if not retry and len(selector) == 2 and selector[1].isdecimal() and len(selector[1]) <= 6:
+                    number = int(selector[1])
+                    if number:
+                        selector = selector[:1]
                 if len(selector) != 1:
                     return "用 /pitches 查看本周系列名称。"
                 scope["series"] = selector[0]
@@ -262,38 +315,57 @@ def choose(ctl: Control, project: str, command: str, args: str, *, callback: str
                 return "\n".join(lines)
             board = next(iter(boards.values()))
         guard: Document = {"_id": board["_id"], "state": board["state"], "expires": {"$gt": time.time()}}
-        if "reference" in board:
-            guard["reference"] = board["reference"]
+        guard["reference"] = board.get("reference")
+        guard["refresh_count"] = board.get("refresh_count")
         rows = plans(ctl.db, board)
-        if board["state"] == "ready" and signature(rows) != board.get("snapshot"):
+        if available_batches(board) and signature(rows) != board.get("snapshot"):
             _ = ctl.db.editorial_ballots.update_one(guard,
-                        {"$set": {"state": "queued", "next": 0, "attempts": 0}, "$unset": {"notify_at": ""}})
+                        {"$set": {"state": "queued", "next": 0, "attempts": 0},
+                         "$unset": {k: "" for k in ("notify_at", "reference", "batches", "partial_research", "choice_evidence", "choices")}})
             return "系列设置已变更，本周选题将重新生成。"
         if refresh:
             return _refresh(ctl, board, guard, callback=callback)
         if command == "/pitches":
+            if number and board["state"] in ("ready", "queued", "failed"):
+                batches = available_batches(board)
+                if number > len(batches):
+                    return "该批次尚不可用。请发 /pitches 查看本周选题。"
+                view = batch_view(board, string_field(batches[number - 1], "reference"))
+                if view:
+                    return format_board(view)
             if retry and board["state"] in ("failed", "selection_failed"):
                 step = "selected" if board["state"] == "selection_failed" else "queued"
                 reset: Document = {"$set": {"state": step, "next": 0, "attempts": 0}}
                 if step == "queued":
-                    reset["$unset"] = {"research": "", "choice_evidence": "", "refresh_notify_at": ""}
-                _ = ctl.db.editorial_ballots.update_one(guard, reset)
+                    reset["$unset"] = {"refresh_notify_at": "", "failure_key": "", "notify_at": ""}
+                if not ctl.db.editorial_ballots.update_one(guard, reset).modified_count:
+                    return "本期状态已更新，请发 /pitches 查看结果。"
                 return "已重新安排本次选择的任务。" if step == "selected" else "已重新安排本周选题。"
             return format_board(board)
-        if board["state"] != "ready":
+        if board["state"] not in ("ready", "queued", "failed"):
             return format_board(board)
-        choices = TypeAdapter(list[Pitch]).validate_python(board["choices"])
+        batches = available_batches(board)
+        index = next((i for i, b in enumerate(batches) if b["reference"] == words[0]), None)
+        if index is None:
+            return "这条选题指令已失效，请用 /pitches 查看本期候选。"
+        batch = batches[index]
+        choices = TypeAdapter(list[Pitch]).validate_python(batch["choices"])
         if int(words[1]) > len(choices):
             return "请选择本期候选中的编号。"
         pitch = choices[int(words[1]) - 1]
         chosen = rows[pitch.series]
-        saved = ctl.db.editorial_ballots.update_one(guard,
-            {"$set": {"state": "selected", "choice": int(words[1]), "picked_by": ctl.actor.principal, "series_key": series_key(chosen),
-                      "chosen_revision": signature({pitch.series: chosen}), "chosen_series": pitch.series, "selection_notify_at": 0, "next": 0, "attempts": 0}})
+        fields: Document = {**batch, "state": "selected", "choice": int(words[1]), "picked_by": ctl.actor.principal,
+                            "chosen_batch": index + 1, "series_key": series_key(chosen), "research_pending": False,
+                            "chosen_revision": signature({pitch.series: chosen}), "chosen_series": pitch.series,
+                            "selection_notify_at": 0, "next": 0, "attempts": 0}
+        update: Document = {"$set": fields}
+        if words[0] != board.get("reference"):
+            update["$unset"] = {k: "" for k in ("notify_at", "research", "researching", "partial_research", "failure_key", "refresh_notify_at")}
+        saved = ctl.db.editorial_ballots.update_one(guard, update)
         if not saved.modified_count:
             latest = ctl.db.editorial_ballots.find_one({**scope, "_id": board["_id"], "reference": words[0]})
             return format_board(latest) if latest else "本期状态已更新，请发 /pitches 查看结果。"
-        return format_board({**board, "state": "selected", "choice": int(words[1])})
+        return format_board({**board, **fields})
 
 
 def propose(ctl: Control, board: Document, rows: dict[str, Document]) -> Document:
@@ -363,10 +435,11 @@ def propose(ctl: Control, board: Document, rows: dict[str, Document]) -> Documen
     else:
         decision = team.manager.decide(team.ctx.run_id, grades.pop(), material, WeeklyPitches)
     titles = [p.title.casefold().strip() for p in decision.choices]
+    normalized = {" ".join(title.split()) for title in titles}
     excluded = {" ".join(string_field(item, "title").casefold().split()) for item in skipped}
-    if any(" ".join(title.split()) in excluded for title in titles):
+    if normalized & excluded:
         raise ValueError("Previously declined weekly choice")
-    if ({p.series for p in decision.choices} != set(rows) or len(titles) != count or len(set(titles)) != count
+    if ({p.series for p in decision.choices} != set(rows) or len(titles) != count or len(normalized) != count
             or any(ctl.db.workflow_runs.find_one({
                 "series_episode.key": series_key(rows[p.series]), "report.series_entry.pitch_key": title,
                 "queue.state": "done", "queue.outcome": "completed",
@@ -436,6 +509,17 @@ def produce(ctl: Control, board: Document, row: Document) -> Document:
     return {"state": "submitted", "waiting_previous": False}
 
 
+def _retry_fields(board: Document) -> Document:
+    attempts = int(str(board.get("attempts", 0))) + 1
+    fields: Document = {"attempts": attempts, "next": time.time() + min(3600, 60 * attempts)}
+    if attempts >= 3:
+        if board["state"] == "queued":
+            fields.update(state="failed", notify_at=0, failure_key=uuid4().hex)
+        else:
+            fields["state"] = "selection_failed"
+    return fields
+
+
 def prepare(ctl: Control, board: Document, rows: dict[str, Document], *, research: bool) -> Document:
     """Hand browser work to the execution pool. Reuse the same evidence for planner retries."""
     if "series" in board:
@@ -444,9 +528,23 @@ def prepare(ctl: Control, board: Document, rows: dict[str, Document], *, researc
             snapshot = signature(rows)
             dedicated = bool(spec.pitch_research.worker)
             if research and bool(board.get("dedicated_research")) == dedicated:
+                rules = spec.pitch_research
+                skipped = _skipped(board, snapshot)
+                partial = board.get("partial_research")
+                previous = pool_events(partial["events"], rules.days, skipped) if (
+                    is_document(partial) and partial.get("snapshot") == snapshot) else []
+                excluded = skipped + [{"source": e["source"], "event": e["event"]} for e in previous]
                 pool = collect(ctl, string_field(board, "project"), string_field(board, "_id"), spec,
-                               series=series_key(rows[string_field(board, "series")]), skipped=_skipped(board, snapshot))
-                return {"research": {**pool, "snapshot": snapshot}, "research_pending": False, "next": 0, "attempts": 0}
+                               series=series_key(rows[string_field(board, "series")]), skipped=excluded, saved=len(previous))
+                fresh = TypeAdapter(list[Document]).validate_python(pool["events"])
+                events = pool_events(previous + fresh, rules.days, skipped)[:rules.pool_size]
+                required = spec.candidate_count or 3
+                count = len(events) + len(TypeAdapter(list[Material]).validate_python(pool.get("materials", [])))
+                if count < required:
+                    return {**_retry_fields(board), "partial_research": {
+                        "snapshot": snapshot, "events": events, "count": count, "required": required}}
+                return {"research": {**pool, "events": events, "snapshot": snapshot},
+                        "research_pending": False, "next": 0, "attempts": 0}
             cache = board.get("research")
             if not is_document(cache) or cache.get("snapshot") != snapshot:
                 return {"research_pending": True, "dedicated_research": dedicated, "next": 0}
@@ -522,17 +620,11 @@ def work_next(db: Database[Document], cfg: Config, policy: Management, access: A
             with action_window():
                 if started == epoch() and (state != "queued" or (signature(plans(db, board)) == signature(rows) and time.time() < float(str(board["expires"])))):
                     result: Document = {"$set": changes}
-                    if changes.get("state") == "ready":
-                        result["$unset"] = {"refresh_notify_at": ""}
+                    if changes.get("state") == "ready" or "research" in changes:
+                        result["$unset"] = {"refresh_notify_at": "", "partial_research": "", "failure_key": ""}
                     _ = db.editorial_ballots.update_one(guard, result)
     except (ResourceBusy, EmergencyStop):
         return False
     except (ValueError, PermissionError, ProjectLimitReached, WaitingMaster, OSError, subprocess.SubprocessError, zipfile.BadZipFile):
-        attempts = int(str(board.get("attempts", 0))) + 1
-        fields: Document = {"attempts": attempts, "next": time.time() + min(3600, 60 * attempts)}
-        if attempts >= 3:
-            fields["state"] = "failed" if board["state"] == "queued" else "selection_failed"
-            if fields["state"] == "failed" and board.get("refresh_actor"):
-                fields["refresh_notify_at"] = 0
-        _ = db.editorial_ballots.update_one({"_id": ident, "state": board["state"]}, {"$set": fields})
+        _ = db.editorial_ballots.update_one({"_id": ident, "state": board["state"]}, {"$set": _retry_fields(board)})
     return True

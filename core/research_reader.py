@@ -123,8 +123,9 @@ def read_research(registry: Registry, worker: str, server: StdioTool, job: Path,
             result = load_document(reply.text)
             if "urls" not in result:
                 leads = accept(reply)
-                if all(pages.get(str(row[field])) for row in leads for field in ("source", "signal_url")):
-                    return leads
+                readable = [row for row in leads if all(pages.get(str(row[field])) for field in ("source", "signal_url"))]
+                if len(readable) == len(leads) or (readable and brief.get("stage") == "pitch_research"):
+                    return readable
                 raise ValueError("Missing readable snapshot")
             urls = [u for u in page_urls(result) if u not in pages]
         except ValueError:

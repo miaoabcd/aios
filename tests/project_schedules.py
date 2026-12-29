@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import cast
 from unittest.mock import patch
 
@@ -121,6 +121,9 @@ class ScheduleTests(ManagementFixture):
             self.assertEqual(research_result(reply, audit, "browser:p", start, end, 1, 5), [event.model_dump()])
             with self.assertRaisesRegex(ValueError, "Insufficient"):
                 _ = research_result(reply, audit, "browser:p", start, end, 2, 5)
+        malformed = json.dumps({"events": [{"event": "missing evidence"}, event.model_dump()]})
+        reply = WorkerReply(output, "completed", malformed)
+        self.assertEqual(research_result(reply, audit, "browser:p", start, end, 1, 5), [event.model_dump()])
         with self.assertRaisesRegex(ValueError, "did not complete"):
             _ = research_result(WorkerReply(output, "incomplete", data), audit, "browser:p", start, end, 1, 5)
 
@@ -225,7 +228,8 @@ class ScheduleTests(ManagementFixture):
         _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
         args = (self.db, owner.cfg, owner.policy, access)
         self.assertTrue(fire_due(*args))
-        events = [Lead(event=f"News {i}", event_at="2026-01-01", signal="Attention", signal_at="2026-01-02",
+        today = datetime.fromtimestamp(time.time() - 3600, tz=timezone.utc).isoformat(timespec="seconds")
+        events = [Lead(event=f"News {i}", event_at=today, signal="Attention", signal_at=today,
                        source=f"https://example.com/{i}", signal_url="https://example.org/rank", dilemma="Cost of living")
                   for i in range(1, 5)]
         def ideas(*ids: int) -> SourcedPitches:
@@ -261,7 +265,7 @@ class ScheduleTests(ManagementFixture):
         fresh = [e.model_copy(update={"event": f"New event {i}", "source": f"https://example.net/{i}"})
                  for i, e in enumerate(events, 1)]
         replacement = SourcedPitches(choices=[
-            SourcedPitch(series="news", title=f"Fresh {i}", subject="Current", angle="Cost", event_id=i) for i in (1, 2, 3)])
+            SourcedPitch(series="news", title=f"Fresh {i}", subject="Current", angle="Cost", event_id=i + 1) for i in (1, 2, 3)])
         with (patch("core.editorial_choices.collect", return_value={"events": [e.model_dump() for e in fresh]}) as again,
               patch("core.model_manager.ModelManager.decide", return_value=replacement)):
             self.assertFalse(work_next(*args))
@@ -270,10 +274,13 @@ class ScheduleTests(ManagementFixture):
             self.assertTrue(work_next(*args, research=True, dedicated=True))
             self.assertFalse(work_next(*args, research=True, dedicated=True))
             self.assertIn("News 4", str(again.call_args))
+            self.assertEqual(again.call_args.kwargs["saved"], 1)
+            cached = document((self.db.editorial_ballots.find_one({"workspace": key}) or {})["research"])
+            self.assertIn(events[1].model_dump(), TypeAdapter(list[Document]).validate_python(cached["events"]))
             self.assertTrue(work_next(*args))
         board = self.db.editorial_ballots.find_one({"workspace": key}) or {}
         self.assertNotEqual(board["reference"], ref)
-        self.assertIn("失效", choose(owner, "p", "/pick", ref + " 1"))
+        self.assertIn("Title 4", choose(owner, "p", "/pitches", "news 1"))
         _ = choose(owner, "p", "/pick", string_field(board, "reference") + " 2")
         self.assertTrue(work_next(*args))
         sent = self.db.editorial_ballots.find_one({"workspace": key}) or {}
@@ -281,6 +288,133 @@ class ScheduleTests(ManagementFixture):
         self.addCleanup(self.db.team_requests.delete_one, {"_id": sent["run_id"]})
         self.assertEqual(document(intake["series_episode"])["research"], fresh[1].model_dump())
         self.assertNotIn("News 4", str(intake))
+
+    def test_weekly_accumulation_failure_retry_and_history(self):
+        member, _, _ = self.member()
+        owner = self.control()
+        key = ProjectWorkers.key("p", owner.context("p").project)
+        access = Access(tokens={"x" * 64: owner.actor}, telegram={
+            "90": owner.actor, "91": member.actor, "92": Identity(principal="outsider"),
+            "93": Identity(principal="svc", service=True, projects=frozenset({"p"})),
+        }, bot_id=82297)
+        args = (self.db, owner.cfg, owner.policy, access)
+        gateway = Gateway(*args, Bot("fixture", "http://127.0.0.1"))
+        self.addCleanup(self.db.project_schedules.delete_many, {"workspace": key})
+        self.addCleanup(self.db.editorial_ballots.delete_many, {"workspace": key})
+        product = ProjectProduct(names=("news",), instructions="Write a reviewed article", files=("article.md", "sources.md"),
+                                 browser="browser:alpha", editorial=EditorialTeam(writer="writer", fact_checker="checker"))
+        _ = self.db.project_briefs.insert_one({"_id": key, "products": [product.model_dump(mode="json")]})
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": key})
+        spec = DailySchedule(weekdays=(1,), local_time="12:00", timezone="Australia/Sydney", weekly_selection=True,
+                             product="news", topic="Earning", task=TeamRequest(objective="Investigate", deliverable_kind="files"),
+                             pitch_research=PitchResearch(days=7, pool_size=12, worker="worker", skill="events", sha256="a" * 64))
+        _ = schedule(owner, "p", "longform-2", spec)
+        _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"next_at": 1}})
+        self.assertTrue(fire_due(*args))
+        self.assertTrue(work_next(*args))
+        scope: Document = {"workspace": key, "series": "longform-2"}
+        def board() -> Document:
+            return self.db.editorial_ballots.find_one(scope) or {}
+
+        today = datetime.fromtimestamp(time.time() - 3600, tz=timezone.utc).isoformat(timespec="seconds")
+        def event(i: int) -> Document:
+            return Lead(event=f"News {i}", source=f"https://source.org/story/{i}", event_at=today,
+                        signal="Reaction", signal_url="https://forum.org/thread", signal_at=today, dilemma="Choice").model_dump()
+
+        def research(*items: Document) -> None:
+            _ = self.db.editorial_ballots.update_one(scope, {"$set": {"next": 0}})
+            with patch("core.editorial_choices.collect", return_value={"events": list(items)}):
+                self.assertTrue(work_next(*args, research=True, dedicated=True))
+
+        def propose(i: int) -> str:
+            ideas = SourcedPitches(choices=[
+                SourcedPitch(series="longform-2", title=f"Story {i + n}", subject="News", angle="Decision", event_id=n+1)
+                for n in range(3)])
+            with patch("core.model_manager.ModelManager.decide", return_value=ideas):
+                self.assertTrue(work_next(*args))
+            return string_field(board(), "reference")
+
+        for _ in range(3):
+            _ = self.db.editorial_ballots.update_one(scope, {"$set": {"next": 0}})
+            with patch("core.editorial_choices.collect", side_effect=ValueError("internal detail")):
+                self.assertTrue(work_next(*args, research=True, dedicated=True))
+        with patch.object(gateway.bot, "call", return_value={"message_id": 40}) as send:
+            gateway.send_weekly_pitches()
+            gateway.send_weekly_pitches()
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("调研", str(send.call_args))
+            self.assertNotIn("internal detail", str(send.call_args))
+        self.assertIn("重新安排", choose(member, "p", "/pitches", "retry 2"))
+        research(event(1), event(2), {**event(20), "event_at": "2000-01-01"})
+        self.assertTrue(board()["research_pending"])
+        self.assertIn("2 / 3", choose(member, "p", "/pitches", "2"))
+        research({**event(1), "event": "Renamed", "source": "https://source.org/story/1?utm_source=again"},
+                 {**event(4), "event": " NEWS   2 "}, event(3))
+        self.assertEqual(document(board()["research"])["events"], [event(1), event(2), event(3)])
+        refs = [propose(1)]
+        for start in (4, 7):
+            self.assertIn("换一批", choose(member, "p", "/pitches", "refresh " + refs[-1]))
+            research(*(event(i) for i in range(start, start + 3)))
+            refs.append(propose(start))
+        self.assertEqual(len(set(refs)), 3)
+        for i in range(1, 4):
+            text = choose(member, "p", "/pitches", f"2 {i}")
+            self.assertIn(f"Story {i * 3}", text)
+            self.assertIn(f"/pick {refs[i - 1]} 2", text)
+        self.assertIn("9", choose(owner, "p", "/pitches", "2"))
+        self.assertIn("失效", choose(member, "p", "/pitches", "refresh " + refs[0]))
+        with patch.object(gateway.bot, "call", return_value={"message_id": 44}) as send:
+            gateway.send_weekly_pitches()
+            self.assertEqual(send.call_count, 2)
+            self.assertIn(f"pick/{refs[1]}/view", str(send.call_args))
+            callback: Document = {"id": "page", "from": {"id": 91, "is_bot": False},
+                "message": {"message_id": 44, "chat": {"type": "private", "id": 91}, "from": {"id": 82297}},
+                "data": f"pick/{refs[1]}/view"}
+            send.reset_mock()
+            gateway.message({"callback_query": callback})
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("Story 4", str(send.call_args_list[0]))
+            for ref in (refs[0], refs[2]):
+                self.assertIn(f"pick/{ref}/view", str(send.call_args_list[0]))
+            self.assertNotIn("/refresh", str(send.call_args_list[0]))
+            self.assertEqual(board()["state"], "ready")
+            send.reset_mock()
+            gateway.message({"callback_query": {**callback, "id": "no-access", "from": {"id": 92, "is_bot": False},
+                             "message": {"message_id": 44, "chat": {"type": "private", "id": 92}, "from": {"id": 82297}}}})
+            self.assertNotIn("Story 4", str(send.call_args_list))
+            self.assertEqual(board()["state"], "ready")
+        self.assertIn("换一批", choose(member, "p", "/pitches", "refresh " + refs[-1]))
+        for _ in range(3):
+            research(event(10))
+        self.assertEqual(board()["state"], "failed")
+        with patch.object(gateway.bot, "call", return_value={"message_id": 54}) as send:
+            gateway.send_weekly_pitches()
+            gateway.send_weekly_pitches()
+            gateway.send_refresh_receipt()
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("调研", str(send.call_args))
+            self.assertIn("/pitches retry longform-2", str(send.call_args))
+            self.assertIn("1 / 3", str(send.call_args))
+        self.assertIn("Story 2", choose(owner, "p", "/pitches", "2 1"))
+        self.assertIn("重新安排", choose(owner, "p", "/pitches", "retry 2"))
+        research(event(11), event(12))
+        self.assertEqual(document(board()["research"])["events"], [event(10), event(11), event(12)])
+        with patch.object(gateway.bot, "call", return_value={"message_id": 56}) as send:
+            gateway.message({"callback_query": {**callback, "id": "select", "data": f"pick/{refs[0]}/2"}})
+            self.assertIn("Story 2", str(send.call_args))
+            gateway.send_weekly_pitches(selection_receipt=True)
+            self.assertIn("第 1 批", str(send.call_args))
+            self.assertIn("Story 2", str(send.call_args))
+        self.assertEqual(board()["state"], "selected")
+        self.assertTrue(work_next(*args))
+        sent = board()
+        intake = self.db.team_requests.find_one({"_id": sent["run_id"]}) or {}
+        self.addCleanup(self.db.team_requests.delete_one, {"_id": sent["run_id"]})
+        self.assertEqual(document(intake["series_episode"])["research"], event(2))
+        self.assertFalse(work_next(*args))
+        _ = choose(owner, "p", "/pick", refs[2] + " 2")
+        self.assertEqual(board()["run_id"], sent["run_id"])
+        self.assertEqual(board()["picked_by"], member.actor.principal)
 
     def test_catalog_freezes_products_and_excludes_questions(self):
         ctl = self.control()
@@ -737,7 +871,7 @@ class ScheduleTests(ManagementFixture):
         self.assertEqual(board()["refresh_callback"], source)
         for field in ("choices", "reference", "choice", "notify_at", "selection_notify_at", "run_id"):
             self.assertNotIn(field, board())
-        self.assertIn("失效", choose(owner, "p", "/pick", ref + " 2"))
+        self.assertIn("Topic 2", choose(owner, "p", "/pitches", "science 1"))
         with patch("core.model_manager.ModelManager.decide", side_effect=[ideas(3), ideas(4)]) as planner:
             self.assertTrue(work_next(*args))
             self.assertIn("Topic 3", str(cast(Document, planner.call_args.args[2])))
@@ -863,6 +997,11 @@ class ScheduleTests(ManagementFixture):
         self.assertIn("换一批", choose(owner, "p", "/pitches", "refresh " + string_field(board, "reference")))
         fresh = self.db.editorial_ballots.find_one({"workspace": key}) or {}
         self.assertNotIn("Obsolete event", str(fresh))
+        _ = self.db.project_schedules.update_one({"workspace": key}, {"$set": {"spec.topic": "Sport"}})
+        old_ref = string_field(board, "reference")
+        self.assertIn("设置已变更", choose(owner, "p", "/pick", old_ref + " 1"))
+        self.assertNotIn("Book 1", choose(owner, "p", "/pitches", "books 1"))
+        self.assertIn("失效", choose(owner, "p", "/pick", old_ref + " 1"))
 
     def test_each_weekly_series_waits_for_its_own_choice_and_continues_its_delivered_issues(self):
         member, _, _ = self.member()

@@ -33,10 +33,13 @@ from core.documents import (
     string_field,
 )
 from core.editorial_choices import (
+    available_batches,
+    batch_view,
     choose,
     format_board,
     format_pick_receipt,
     plans,
+    reference_filter,
     refresh_receipt,
     signature,
 )
@@ -326,7 +329,8 @@ def _command_help(ctl: Control, chat: int) -> str:
         "/schedules 列出我的定时任务。/schedule daily 名称 HH:MM 时区 任务说明 创建每日计划；/schedule weekly 名称 2,5 HH:MM 时区 任务说明 创建每周计划。",
         "/schedule show|pause|resume|delete 名称 查看、暂停、恢复或删除。",
         "/pitches 查看各系列本周选题。/pitches <计划名> 查看该系列的候选，复制 /pick <本期标识> <编号> 选一篇开写。",
-        "都不满意时点「都不满意，换一批」或发 /pitches refresh <本期标识>，为该系列所有成员重选。",
+        "都不满意时点「都不满意，换一批」或发 /pitches refresh <本期标识>，本期旧题仍可选。",
+        "/pitches <计划名> <批次> 查看旧题。自动重试用完会收到通知，可发 /pitches retry <计划名>。",
         "/topics 查看当前项目的共享长文主题。项目成员可发 /topic <计划名> 后直接描述主题，或用 /topic clear <计划名> 清空。",
         "跟进任务",
         "/tasks 列出任务，/status 查看项目状态，/status <任务ID> 查看单个任务。",
@@ -359,6 +363,26 @@ def _command_help(ctl: Control, chat: int) -> str:
         )
     lines.extend(["", "随时发送 /help 可以再次查看。"])
     return "\n".join(lines)
+
+
+def _pitch_message(board: Document, chat: int) -> Document:
+    reply: Document = {"method": "sendMessage", "chat_id": chat, "text": format_board(board, notification=True)}
+    buttons: list[list[dict[str, str]]] = []
+    batches = available_batches(board)
+    if board["state"] == "ready":
+        ref = board["reference"]
+        choices = TypeAdapter(list[Document]).validate_python(board["choices"])
+        buttons.append([{"text": f"选 {i}", "callback_data": f"pick/{ref}/{i}"} for i in range(1, len(choices) + 1)])
+        if "series" in board and not board.get("archived"):
+            buttons.append([{"text": "都不满意，换一批", "callback_data": f"pick/{ref}/refresh"}])
+    number = int(str(board.get("batch_number", len(batches) if board["state"] == "ready" else len(batches) + 1)))
+    links = [{"text": f"查看第 {i} 批", "callback_data": f"pick/{batches[i-1]['reference']}/view"}
+             for i in (number - 1, number + 1) if 1 <= i <= len(batches)]
+    if links:
+        buttons.append(links)
+    if buttons:
+        reply["reply_markup"] = {"inline_keyboard": buttons}
+    return reply
 
 
 def _creative_plan(row: Document) -> str:
@@ -2031,7 +2055,7 @@ class Gateway:
             return
         chat, origin = msg.get("chat"), msg.get("from")
         user = sender.get("id")
-        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([1-9]|refresh)", str(callback.get("data", "")))
+        match = re.fullmatch(r"pick/(\d{4}-\d{2}-\d{2}-[0-9a-f]{20})/([1-9]|refresh|view)", str(callback.get("data", "")))
         if (not match or type(user) is not int or not is_document(chat) or chat.get("type") != "private" or chat.get("id") != user
                 or not is_document(origin) or origin.get("id") != self.access.bot_id or not isinstance(callback.get("id"), str)):
             return
@@ -2041,8 +2065,20 @@ class Gateway:
             if index == "refresh":
                 result = self.refresh_button(ctl, user, msg, reference, string_field(callback, "id"))
             else:
-                board = self.db.editorial_ballots.find_one({"reference": reference}, {"project": 1})
-                result = choose(ctl, string_field(board, "project"), "/pick", reference + " " + index) if board else "本批选题已失效，请查看最新候选。"
+                board = self.db.editorial_ballots.find_one({**reference_filter(reference), "expires": {"$gt": time.time()}})
+                result = "本批选题已失效，请查看最新候选。"
+                if board and index == "view":
+                    project = string_field(board, "project")
+                    with membership_access(ctl.actor.principal, project, shared=True):
+                        if ProjectWorkers.key(project, ctl.context(project).project) != board["workspace"]:
+                            raise PermissionError("Ballot workspace changed")
+                        view = batch_view(board, reference)
+                        if view and signature(plans(self.db, board)) == board.get("snapshot"):
+                            key = f"pitches/{reference}/{user}/view/{digest(callback['id'])}"
+                            outcome = self.deliver(key, _pitch_message(view, user))
+                            result = "已发送所选批次。" if outcome == "SENT" else "请在私聊查看，未收到可用 /pitches 查询。"
+                elif board:
+                    result = choose(ctl, string_field(board, "project"), "/pick", reference + " " + index)
         except (PermissionError, ValueError):
             result = "当前无法选择，请核对项目权限和本期状态。"
         try:
@@ -2124,18 +2160,20 @@ class Gateway:
         selected = ["selected", "submitted", "selection_failed"]
         pending: Document = {field: {"$lte": now}, "state": {"$in": selected}}
         if not selection_receipt:
-            pending.update(state={"$in": ["ready", *selected]}, expires={"$gt": now})
+            pending.update(state={"$in": ["ready", "failed", *selected]}, expires={"$gt": now})
         board = self.db.editorial_ballots.find_one(pending, sort=[(field, 1)])
         if not board:
             return
-        project, reference = string_field(board, "project"), string_field(board, "reference")
-        guard = {**pending, "_id": board["_id"], "reference": reference}
+        failed = board["state"] == "failed"
+        identity = "failure_key" if failed else "reference"
+        project, reference = string_field(board, "project"), string_field(board, identity)
+        guard = {**pending, "_id": board["_id"], identity: reference}
         if board["state"] == "ready" and signature(plans(self.db, board)) != board["snapshot"]:
             _ = self.db.editorial_ballots.update_one({**guard, "state": "ready"},
                         {"$set": {"state": "queued", "attempts": 0, "next": 0}, "$unset": {"notify_at": ""}})
             return
         retry = False
-        event = "pick-receipt" if selection_receipt else "pitches"
+        event = "pick-receipt" if selection_receipt else "pitch-failure" if failed else "pitches"
         for chat, actor in self.access.telegram.items():
             if actor.service:
                 continue
@@ -2151,15 +2189,8 @@ class Gateway:
                 current = self.db.editorial_ballots.find_one(guard if selection_receipt else {**guard, "expires": {"$gt": time.time()}})
                 if not current:
                     break
-                reply: Document = {"method": "sendMessage", "chat_id": int(chat),
-                                   "text": format_pick_receipt(current) if selection_receipt else format_board(current, notification=True)}
-                if current["state"] == "ready":
-                    document_choices = TypeAdapter(list[Document]).validate_python(current["choices"])
-                    buttons = [[{"text": f"选 {i}", "callback_data": f"pick/{reference}/{i}"}
-                                for i in range(1, len(document_choices) + 1)]]
-                    if "series" in current:
-                        buttons.append([{"text": "都不满意，换一批", "callback_data": f"pick/{reference}/refresh"}])
-                    reply["reply_markup"] = {"inline_keyboard": buttons}
+                reply: Document = ({"method": "sendMessage", "chat_id": int(chat), "text": format_pick_receipt(current)}
+                                   if selection_receipt else _pitch_message(current, int(chat)))
                 outcome = self.deliver(f"{event}/{reference}/{chat}", reply)
                 retry = retry or outcome in ("RETRY", "SENDING")
         _ = self.db.editorial_ballots.update_one(guard, {"$set": {field: now + 15}} if retry else {"$unset": {field: ""}})

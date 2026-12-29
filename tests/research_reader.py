@@ -81,3 +81,12 @@ class ReaderTests(TestCase):
             self.assertIn("Page text", cast(str, turn.call_args.args[1]))
             self.assertEqual(turn.call_args.kwargs["effort"], "high")
             self.assertNotIn("tools", turn.call_args.kwargs)
+            job = job / "partial"
+            job.mkdir()
+            turn.side_effect = [WorkerReply(output, "completed", raw) for raw in
+                                ('{"urls":["https://example.org","https://example.com"]}', '{"events":[]}')]
+            fetch.return_value = {"https://example.org": "One", "https://example.com": "Two"}
+            good: Document = {"source": "https://example.org", "signal_url": "https://example.com"}
+            result = read_research(registry, "reader", server, job, 120, {"stage": "pitch_research"},
+                                   lambda _: [good, {**good, "source": "https://example.net"}])
+            self.assertEqual(result, [good])

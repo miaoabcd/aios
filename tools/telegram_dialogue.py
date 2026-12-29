@@ -12,6 +12,7 @@ from pydantic import Field
 
 from core.control import Control
 from core.documents import Document, document, is_document, is_string_list, string_field
+from core.editorial_choices import batch_view, plans, reference_filter, signature
 from core.emergency import epoch
 from core.google_drive import DriveProject
 from core.project_overview import project_overview
@@ -69,7 +70,7 @@ project、projects、skills、agents、tasks、schedules、topics、pitches 为�
 status/result/stop/pause/resume 用真实任务 ID。查询状态和结果必须调用实际查询。已暂停任务继续用 resume，已完成任务不可 resume。
 task 仅用于明确要交给项目 Worker 的工作。args 写完整独立任务，保留用户原文与上下文约束，不把咨询、审批、配置、发帖、删除、付款或制作台操作转为 task。
 deliver 仅明确要求制作文件时使用 files 加任务描述，明确交付文字用 report 加描述。普通对话不交付。
-retry_post 参数为任务ID和退稿编号，仅限已退稿。pick 为选题批次编号和序号。pitches refresh 批次编号表示换一批。
+retry_post 参数为任务ID和退稿编号，仅限已退稿。pick 为选题批次编号和序号。pitches refresh 批次编号表示换一批。pitches 系列名 批次序号可回看旧题，回复某一批选题时沿用该批编号。
 topic 为计划名和完整主题。schedule 可 show、pause、resume、delete 计划名，或 daily 名 HH:MM 时区 任务、weekly 名 1,3 HH:MM 时区 任务。
 超管 manage 为 worker 实例名 修改要求 或 schedule 计划名 修改要求。purpose 修改项目用途。assign/unassign 为当前项目名和用户ID。不能代替用户同意任何审批。
 不要把暂时偏好变为永久配置。需要长期改变时先明确目标和具体内容。不能执行的事项说明限制，禁止编造命令。"""
@@ -274,13 +275,13 @@ def quoted(ctl: Control, row: Document, desk: Desk, after: int) -> Document:
         if key.startswith(("pitches/", "pick-receipt/", "refresh/")):
             board = db.editorial_ballots.find_one(
                 {
-                    "reference": key.split("/")[1],
+                    **reference_filter(key.split("/")[1]),
                     "workspace": desk.key,
                     "project": desk.project,
                 }
             )
             if board:
-                return {"board": board["reference"], "series": board.get("series")}
+                return {"board": key.split("/")[1], "series": board.get("series")}
     turn = db.bot_commands.find_one(
         {
             **scope(row),
@@ -734,12 +735,15 @@ def review(
             {
                 "project": project,
                 "workspace": row["workspace_key"],
-                "reference": ref,
+                **(reference_filter(ref) if action == "pick" else {"reference": ref}),
                 "expires": {"$gt": time.time()},
-                "state": "ready",
-            },
-            {"series": 1, "choices": 1},
+                "state": {"$in": ["ready", "queued", "failed"]} if action == "pick" else "ready",
+            }
         )
+        if board and board.get("snapshot") and signature(plans(ctl.db, board)) != board["snapshot"]:
+            raise StudioError("系列设置已变更，请查看本期候选。")
+        if board and action == "pick":
+            board = batch_view(board, ref)
         if not board or not isinstance(choices := board.get("choices"), list):
             raise StudioError("这批选题已失效或已有人选择，请查看最新候选。")
         options = cast(list[object], choices)
@@ -752,7 +756,7 @@ def review(
                 f"为全项目选择 {label} 第 {parts[1]} 题并启动工作流？\n《{title}》"
             )
         else:
-            question = f"为全项目刷新 {label} 的候选？当前这批题将失效。"
+            question = f"为全项目刷新 {label} 的候选？本期旧题仍可选。"
         return question, digest([args, options])
     if action == "studio":
         desk = Desk(ctl, project)
