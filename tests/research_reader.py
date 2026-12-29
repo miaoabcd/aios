@@ -148,3 +148,22 @@ class ReaderTests(TestCase):
             result = read_research(registry, "reader", server, job, 120, {"stage": "pitch_research"},
                                    lambda _: [good, {**good, "source": "https://example.net"}])
             self.assertEqual(result, [good])
+
+    def test_reader_tries_a_second_selection_and_keeps_a_verified_shortfall(self):
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        server = StdioTool("browser", ("--research-only", "--scheduler-run", "run", "--audit-file", "audit"), {})
+        fact, fallback, signal = "https://example.org/report", "https://example.org/list", "https://example.org/video"
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
+            "core.research_reader.read_pages", return_value={fact:"Data",fallback:"Rank"}
+        ):
+            for i, last in enumerate((fallback,signal)):
+                job = Path(tmp)/str(i)
+                job.mkdir()
+                output = CommandOutput(0, job/"out", job/"err")
+                raw = [json.dumps({"urls":[fact,fallback]}), "{}", '{"updated":true}']
+                turn.side_effect = [WorkerReply(output, "completed", text) for text in raw]
+                brief: Document = {"stage":"post_research","project_signals":[{"url":signal}],"feed_minimum":1}
+                leads = read_research(registry,"reader",server,job,120,brief,
+                    lambda reply, last=last, raw=raw:[{"source":fact,"signal_url":last if reply.text==raw[-1] else fallback}])
+                self.assertEqual(leads,[{"source":fact,"signal_url":last}])
+                self.assertIn("shortfall",cast(str,turn.call_args.args[1]))

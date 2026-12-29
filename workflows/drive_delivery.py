@@ -232,6 +232,8 @@ def deliver_posts(team: Collaboration, project: DriveProject, binding: FolderBin
             files.append(item)
         index_name = str(delivery.get("source_index_name", "热点与来源.md"))
         notes = ["# " + Path(index_name).stem]
+        if isinstance(coverage := result.get("source_coverage"),str):
+            notes.append(coverage)
         rejected_folder = ""
         for post in reviews:
             slot, title = string_field(post, "slot"), string_field(post, "title")

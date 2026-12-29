@@ -36,6 +36,7 @@ RequiredPolish = PinnedSkill
 
 
 class PostResearch(PolicyModel):
+    feed_minimum: int | None = Field(default=None, strict=True, ge=1, le=10, exclude_if=_absent)
     worker: Name
     skills: tuple[SkillName, ...] = Field(min_length=1, max_length=16)
 
@@ -120,6 +121,9 @@ class ProjectProduct(PolicyModel):
         if self.editorial and not self.browser:
             raise ValueError("Reviewed publications require a project browser")
         if self.editorial and self.editorial.review_each_post:
+            research = self.editorial.post_research
+            if research and research.feed_minimum and research.feed_minimum >= len(self.files):
+                raise ValueError("A source target cannot exceed the post count")
             notes = [n for n in self.files if source_note(n)]
             if (self.editorial.designer or self.schedule_files or len(notes) != 1 or len(self.files) < 2
                     or any(not n.endswith(".md") for n in self.files)):

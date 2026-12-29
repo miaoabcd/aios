@@ -98,6 +98,8 @@ def readable(cmd: str, value: object) -> str:
         files = {str(f.get("slot")): f for f in cast(list[Document], drive.get("files", []))}
         passed = sum(p["verdict"] == "pass" for p in posts)
         lines = [f"逐篇审核 · {passed}/{len(posts)} 篇通过"]
+        if isinstance(coverage := value.get("source_coverage"), str):
+            lines.append(coverage)
         for p in posts:
             slot = str(p["slot"])
             decision = "通过" if p["verdict"] == "pass" else "退稿"

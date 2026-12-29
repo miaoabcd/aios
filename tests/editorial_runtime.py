@@ -196,6 +196,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         polish: str = "",
         expire_checks: bool = False,
         scout: bool = False,
+        signals: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -223,7 +224,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         required = RequiredPolish(skill=package.name, sha256=package.checksum()) if polish else None
         member = EditorialTeam(
             writer="claude", language="Italian",
-            post_research=PostResearch(worker="reader", skills=("trends",)) if scout else None,
+            post_research=PostResearch(worker="reader", skills=("trends",), feed_minimum=2 if signals else None) if scout else None,
             stage_instructions={"architect": "Use field journal artwork."},
             post_character_limit=250 if linked else 500 if per_post else None,
             post_format="x_with_source" if linked else None,
@@ -330,6 +331,8 @@ class EditorialRuntimeTests(CollaborationFixture):
             material = load_document(prompt)
             stage = string_field(material, "stage")
             stages.append(stage)
+            if signals and not stage.startswith("draft-polished-"):
+                self.assertEqual(len(cast(list[Document], material["project_signals"])),2)
             if scout:
                 self.assertEqual("selected_topics" in material, stage == "draft-1")
                 if stage == "draft-1":
@@ -435,7 +438,9 @@ class EditorialRuntimeTests(CollaborationFixture):
                         self.assertTrue(string_field(originals, "four.md").endswith("\n\n" + source))
                 self.assertCountEqual(cast(list[str], material["posts_to_review"]), reviewed)
                 verdict = "pass" if linked or stage == "fact-check-posts-3" else "revise"
-                answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": source,
+                def notes(n: str) -> str:
+                    return source + (f"\nAttention: {URL}/{n}" if signals and n in ("one.md","four.md") else "")
+                answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": notes(n),
                               "verdict": verdict if n == "four.md" else "pass", "reason": "Check the date."}
                              for n in originals if n != "sources.md"])
             elif gap_at_start and stage == "draft-1":
@@ -728,6 +733,18 @@ class EditorialRuntimeTests(CollaborationFixture):
                                           {"$set": {"evidence.input_artifacts.fact-check-posts-1": "mismatch"}})
         with self.assertRaisesRegex(RecoveryError, "matching browser review"):
             _ = team.result()
+
+    def test_frozen_signals_and_final_recount(self):
+        signals = [{"url":URL+"/"+n,"signal":"1k views"} for n in ("one.md","four.md")]
+        events = [{"event": f"story {i}", "signal_url":URL+"/"+str(i)} for i in range(10)]
+        with patch("workflows.collaboration.read_research", return_value=events) as reader, patch(
+            "core.post_signals.load_signals",return_value=signals
+        ) as feed:
+            team = self.run_edition(long=False,scheduled=True,per_post=True,linked=True,archive_rejected=True,
+                                    polish="required",scoped_skills=True,scout=True,signals=True)
+            feed.assert_called_once()
+            self.assertEqual(reader.call_args.args[5]["project_signals"],signals)
+            self.assertIn("2/2",readable("/result",team.result()))
 
     def test_preselection_precedes_only_first_draft(self):
         events = [{"event": f"story {i}"} for i in range(10)]
