@@ -37,6 +37,7 @@ RequiredPolish = PinnedSkill
 
 class PostResearch(PolicyModel):
     feed_minimum: int | None = Field(default=None, strict=True, ge=1, le=10, exclude_if=_absent)
+    include_all: bool = Field(default=False, strict=True, exclude_if=not_)
     worker: Name
     skills: tuple[SkillName, ...] = Field(min_length=1, max_length=16)
 
@@ -125,6 +126,8 @@ class ProjectProduct(PolicyModel):
             if research and research.feed_minimum and research.feed_minimum >= len(self.files):
                 raise ValueError("A source target cannot exceed the post count")
             notes = [n for n in self.files if source_note(n)]
+            if research and research.include_all and any(re.fullmatch(r"extra-post-\d+\.md", n) for n in self.files):
+                raise ValueError("Extra post filenames are reserved for expanded scheduled batches")
             if (self.editorial.designer or self.schedule_files or len(notes) != 1 or len(self.files) < 2
                     or any(not n.endswith(".md") for n in self.files)):
                 raise ValueError("Per-post review requires fixed Markdown posts and one source note")

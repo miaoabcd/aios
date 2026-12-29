@@ -146,9 +146,23 @@ class TelegramDeliveryTests(ManagementFixture):
             self.assertNotIn("login", string_field(notice, "text"))
             self.assertFalse((self.db.bot_jobs.find_one({"_id": job["_id"]}) or {}).get("done"))
         _ = self.db.bot_jobs.update_one({"_id": job["_id"]}, {"$unset": {"next_check": ""}})
-        _ = self.db.workflow_runs.insert_one({"_id": ctx.run_id, "queue": {"state": "done", "outcome": "completed"}})
+        _ = self.db.workflow_runs.insert_one({"_id": ctx.run_id, "queue": {"state": "paused"},
+            "kind":"team", "principal_id":owner.actor.principal, "project_id":"p", "request_id":ctx.request_id,
+            "queue_spec":{}, "queue_binding":ctx.model_dump(mode="json"), "mode":"editorial", "team_roles":{}})
         target = gateway.control(chat)
         self.assertEqual(gateway.final_job_owner(job, target, chat).actor.principal, owner.actor.principal)
+        _ = self.db.executions.insert_one({"_id":ctx.run_id+"/draft-1","run_id":ctx.run_id,
+            "stage":"draft-1", "state":"waiting_research","research_gap":{
+                "reason":"rounds","accepted":5,"minimum":10,"signals":3,"feed_minimum":5}})
+        with patch.object(gateway.bot,"call",return_value={"message_id":7}) as notice_call:
+            gateway.refresh()
+            gap_text = string_field(document(cast(object, notice_call.call_args.args[1])),"text")
+            for part in ("5/10","3/5","/resume "+ctx.run_id):
+                self.assertIn(part,gap_text)
+        response = gateway.command(target,chat,73,"p",{},"/resume",ctx.run_id,{},None)
+        self.assertEqual(document(response)["status"],"queued")
+        _ = self.db.workflow_runs.update_one({"_id":ctx.run_id}, {"$set":{"queue":{"state":"done","outcome":"completed"}}})
+        _ = self.db.bot_jobs.update_one({"_id": job["_id"]}, {"$unset": {"next_check": ""}})
         with (patch.object(Collaboration, "result", return_value={"status": "completed", "post_reviews": [
             {"slot": "01", "verdict": "pass", "title": "Example"}]}), patch.object(gateway.bot, "call", return_value={"message_id": 4}) as send):
             gateway.refresh()

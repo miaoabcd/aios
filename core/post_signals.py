@@ -78,7 +78,9 @@ def coverage(posts: list[Document], urls: set[str], minimum: int) -> str:
     )
 
 
-def revise_missing(review: Document, urls: set[str], minimum: int) -> Document:
+def revise_missing(
+    review: Document, urls: set[str], minimum: int, *, preserve_approved: bool = False
+) -> Document:
     """On the first review only, return the minimum slots needed to try unused signals."""
     posts = TypeAdapter(list[Document]).validate_python(review["posts"])
     used = counted(posts, urls)
@@ -91,8 +93,10 @@ def revise_missing(review: Document, urls: set[str], minimum: int) -> Document:
         links = counted([p], urls)
         if links - seen:
             seen.update(links)
-        else:
+        elif not preserve_approved or p["verdict"] == "revise":
             available.append(p)
+    if not available:
+        return review
     reason = (
         "Source mix shortfall. For this returned slot use an unused relevant project_signals item "
         "and a separate verified fact. You may replace this story. If no suitable item exists, "

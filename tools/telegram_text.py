@@ -85,6 +85,19 @@ def readable(cmd: str, value: object) -> str:
         return overview_text(value)
     if cmd == "/use" and "project" in value:
         return f"已切换到项目 {value['project']}。"
+    if (cmd in ("/status", "/result", "/resume", "/pause") and value.get("status") == "paused"
+            and is_document(gap := value.get("research_gap"))):
+        reason = {"browser":"浏览器读取中断", "worker":"调研员未返回有效结果", "deadline":"调研时间已用完",
+                  "rounds":"调研和补采轮次已用完"}.get(str(gap.get("reason")), "可核实的选题不足")
+        count, minimum = int(str(gap["accepted"])), int(str(gap["minimum"]))
+        lines = [f"短帖调研暂停 · 第 {gap.get('attempt', 1)} 次 · {reason}。",
+                 f"已保留 {count}/{minimum} 个选题，还差 {minimum-count} 个。"]
+        if target := int(str(gap.get("feed_minimum", 0))):
+            used = int(str(gap["signals"]))
+            lines.append(f"其中指定来源 {used}/{target} 个" + (f"，还差 {target-used} 个。" if used < target else "，已达标。"))
+        lines.extend(["尚未写作，未上传。继续后会重新核验已有线索并补采。", f"继续原任务 /resume {value['run_id']}",
+                      f"停止 /stop {value['run_id']}"])
+        return "\n".join(lines)
     if cmd in ("/status", "/result", "/resume", "/pause") and value.get("run_id"):
         help_text = intervention(str(value.get("status")), str(value["run_id"]))
         if help_text:

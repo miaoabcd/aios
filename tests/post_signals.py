@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from unittest import TestCase
 
 from core.documents import Document
@@ -98,6 +99,17 @@ class PostSignals(TestCase):
         self.assertEqual(corrected["verdict"], "revise")
         self.assertEqual([x["verdict"] for x in posts[:3]], ["pass"] * 3)
         self.assertEqual(revise_missing(review, {URL}, 2), review)
+
+    def test_include_all_preserves_passes_when_source_mix_is_short(self):
+        approved: Document = {"verdict":"pass","sources":FACT,"reason":"verified"}
+        review: Document = {"verdict":"pass","posts":[approved],"text":"OK"}
+        self.assertEqual(revise_missing(review, {URL}, 1, preserve_approved=True), review)
+        mixed: Document = {**review,"verdict":"revise","posts":[approved,{**approved,"verdict":"revise"}]}
+        result = revise_missing(mixed,{URL,URL+"2"},2,preserve_approved=True)
+        self.assertEqual(result["verdict"],"revise")
+        items = cast(list[Document],result["posts"])
+        self.assertIn("Source mix shortfall",str(items[1]["reason"]))
+        self.assertEqual(items[0],approved)
 
     def test_opt_in(self):
         self.assertNotIn(

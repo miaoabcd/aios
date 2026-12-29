@@ -1824,6 +1824,16 @@ class Gateway:
         if cmd == "/result":
             return _manual_result(ctl, project, args, chat)
         if cmd in ("/pause", "/resume", "/stop"):
+            if cmd in ("/resume", "/stop") and ctl.actor.admin:
+                shared = self.db.bot_jobs.find_one({
+                    "bot_id": self.access.bot_id, "chat": chat, "project": project, "run_id": args,
+                    "schedule_key": {"$exists": True}, "principal": ctl.actor.principal, "done": {"$ne": True},
+                })
+                if shared:
+                    owner = self.final_job_owner(shared, ctl, chat)
+                    current = owner.team(project, string_field(shared, "watched_request")).status()
+                    if current["status"] == "paused" and "research_gap" in current:
+                        return owner.task(project, args, "resume" if cmd == "/resume" else "cancel", telegram_chat=chat)
             return ctl.task(project, args, {"/stop": "cancel"}.get(cmd, cmd[1:]), telegram_chat=chat)
         if cmd == "/status" and not args:
             from core.emergency import stopped
@@ -3073,6 +3083,8 @@ class Gateway:
     def intervention_notice(self, run: str, status: Document) -> str | None:
         """Allow a final-only watcher to report actionable stops, never transient planning."""
         state = str(status.get("status"))
+        if state == "paused" and "research_gap" in status:
+            return readable("/status", status)
         if state not in ("waiting_worker", "waiting_master", "waiting_budget", "waiting_policy", "paused"):
             return None
         if "login_engine" in status:
@@ -3195,7 +3207,8 @@ class Gateway:
                         reply = {
                             **address,
                             "method": "sendMessage",
-                            "text": intervention(string_field(report, "status"), ctx.run_id) or "任务状态 " + string_field(report, "status"),
+                            "text": (readable("/status", report) if "research_gap" in report else
+                                     intervention(string_field(report, "status"), ctx.run_id) or "任务状态 " + string_field(report, "status")),
                         }
                 else:
                     reply = build_reply(self.db, self.routes(ctl, chat, project), req, raise_verification=True)

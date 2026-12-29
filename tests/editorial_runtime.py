@@ -40,6 +40,7 @@ from workflows.drive_delivery import deliver_next
 from workflows.editorial import Series, article_filenames, verify_series
 from workflows.illustrated import layout
 from workflows.publish_html import render_publish_html
+from workflows.scheduling import Scheduler
 from workflows.verification import RecoveryError
 from workflows.x_posts import source_issue
 
@@ -197,6 +198,8 @@ class EditorialRuntimeTests(CollaborationFixture):
         expire_checks: bool = False,
         scout: bool = False,
         signals: bool = False,
+        resume_research: bool = False,
+        overflow: int = 0,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -224,7 +227,8 @@ class EditorialRuntimeTests(CollaborationFixture):
         required = RequiredPolish(skill=package.name, sha256=package.checksum()) if polish else None
         member = EditorialTeam(
             writer="claude", language="Italian",
-            post_research=PostResearch(worker="reader", skills=("trends",), feed_minimum=2 if signals else None) if scout else None,
+            post_research=PostResearch.model_validate({"worker":"reader","skills":["trends"],
+                **({"feed_minimum":2} if signals else {}), **({"include_all":True} if overflow else {})}) if scout else None,
             stage_instructions={"architect": "Use field journal artwork."},
             post_character_limit=250 if linked else 500 if per_post else None,
             post_format="x_with_source" if linked else None,
@@ -312,6 +316,8 @@ class EditorialRuntimeTests(CollaborationFixture):
             self.assertEqual(intake["article_review_rounds"], effective_rounds)
         self.assertEqual(team.intent(original), req)
         self.assertEqual(req.mode, "editorial")
+        if scheduled and overflow:
+            posts += tuple(f"extra-post-{i:02}.md" for i in range(11, 11+overflow))
         stages: list[str] = []
 
         def reviewed_stage(number: int) -> str:
@@ -437,6 +443,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                     if stage != "fact-check-posts-1":
                         self.assertTrue(string_field(originals, "four.md").endswith("\n\n" + source))
                 self.assertCountEqual(cast(list[str], material["posts_to_review"]), reviewed)
+                if stage == "fact-check-posts-1" and scheduled and overflow:
+                    assigned = document(material["assigned_events"])
+                    self.assertEqual(assigned, {n: f"story {i}" for i,n in enumerate(posts)})
+                else:
+                    self.assertNotIn("assigned_events", material)
                 verdict = "pass" if linked or stage == "fact-check-posts-3" else "revise"
                 def notes(n: str) -> str:
                     return source + (f"\nAttention: {URL}/{n}" if signals and n in ("one.md","four.md") else "")
@@ -525,6 +536,19 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch("workflows.collaboration.run_turn", side_effect=turn),
         ):
             _ = team.submit(req, self.cfg.tool_servers()["p"])
+            if resume_research:
+                notices: set[str] = set()
+                for _attempt in range(2):
+                    self.assertEqual(self.dispatch(team), "paused")
+                    self.assertFalse(stages)
+                    self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+                    text = readable("/result", team.result())
+                    for part in ("短帖", "调研", "5/10", "1/2", "未上传", "/resume " + team.ctx.run_id):
+                        self.assertIn(part, text)
+                    self.assertNotIn("外部写入", text)
+                    notices.add(text)
+                    self.assertEqual(Scheduler(self.db, capacity=self.capacity).control(team.ctx, "resume"), "queued")
+                self.assertEqual(len(notices), 2, "Repeated pauses must not get deduplicated by Telegram")
             if polish in ("missing", "wrong", "failed", "invalid"):
                 self.assertEqual(self.dispatch(team), "polish_failed")
                 self.assertEqual(stages, ["draft-1", "draft-polished-1"] if polish in ("failed", "invalid") else ["draft-1"])
@@ -542,7 +566,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             if per_post:
                 first = team.result()
                 self.assertIn(f"{len(posts) - 1}/{len(posts)} 篇通过", readable("/result", first))
-                ids = list("abcdefghij"[:len(posts)])
+                ids = list("abcdefghijklmnopqrstuvwxyz"[:len(posts)])
                 with (
                     patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
                         '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
@@ -752,6 +776,39 @@ class EditorialRuntimeTests(CollaborationFixture):
             _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True, polish="required", scoped_skills=True, scout=True)
             reader.assert_called_once()
             self.assertEqual(reader.call_args.args[5]["minimum"], 10)
+
+    def test_scheduled_extras_reach_polish_review_drive_and_individual_retry(self):
+        events = [{"event": f"story {i}"} for i in range(17)]
+        with patch("workflows.collaboration.read_research", return_value=events) as reader:
+            team = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                                    polish="required", scoped_skills=True, scout=True, overflow=7)
+            reader.assert_called_once()
+            self.assertTrue(reader.call_args.args[5]["include_all"])
+            self.assertEqual(len(cast(list[Document],team.result()["post_reviews"])),17)
+            self.assertEqual(document(team.record()["editorial_files"])["product_files"],
+                             document(team.record()["drive_delivery"])["product_files"])
+
+    def test_manual_post_count_does_not_expand(self):
+        with patch("workflows.collaboration.read_research", return_value=[{"event":str(i)} for i in range(12)]) as reader:
+            _ = self.run_edition(long=False, scheduled=False, per_post=True, linked=True, archive_rejected=True,
+                                 polish="required", scoped_skills=True, scout=True, overflow=2)
+            self.assertFalse(document(cast(object, reader.call_args.args[5])).get("include_all"))
+
+    def test_shortfall_pauses_before_writing_and_resumes_same_stage(self):
+        from core.research_reader import PostResearchShortfall
+
+        events: list[Document] = [{"event": f"story {i}", "source":URL+f"/s{i}", "signal":"listed",
+                   "signal_url":URL+"/"+("one.md" if not i else str(i))} for i in range(10)]
+        signals = [{"url":URL+"/"+n,"signal":"1k views"} for n in ("one.md","four.md")]
+        with patch("workflows.collaboration.read_research", side_effect=[
+            PostResearchShortfall(events[:5], "rounds"), PostResearchShortfall(events[:5], "rounds"), events]) as reader, patch(
+            "core.post_signals.load_signals",return_value=signals
+        ) as feed:
+            team = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                                    polish="required", scoped_skills=True, scout=True, signals=True, resume_research=True)
+            feed.assert_called_once()
+            self.assertEqual(reader.call_args.args[5]["previous_events"],events[:5])
+            self.assertNotIn("research_gap",team.result())
 
     def test_short_posts_require_independent_approval(self):
         team = self.run_edition(long=False)
