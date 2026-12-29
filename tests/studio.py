@@ -251,6 +251,21 @@ class DeskTests(ManagementFixture):
                 page.get_by_role("button", name="确认开拍", exact=True).click()
                 page.get_by_role("button", name="停止制作").click()
                 expect(page.get_by_text("正在停止", exact=True)).to_be_visible()
+                _ = self.db.studio_jobs.update_one(
+                    {**desk.scope, "action": "render"},
+                    {"$set": {"state": "done", "kind": "look_review", "look_from": "1" * 16}},
+                )
+                expect(page.get_by_role("button", name="采用并预演")).to_be_visible(timeout=12000)
+                page.get_by_role("button", name="修改造型").click()
+                expect(page.get_by_label("造型修改意见")).to_be_visible()
+                page.get_by_role("button", name="取消修改").click()
+                _ = self.db.studio_jobs.update_one(
+                    {**desk.scope, "kind": "look_review"},
+                    {"$set": {"look_options": {"3": "a" * 16, "1": "b" * 16}}},
+                )
+                expect(page.get_by_role("button", name="采用 3 号并预演")).to_be_visible(timeout=12000)
+                expect(page.get_by_role("button", name="采用 1 号并预演")).to_be_visible()
+                expect(page.get_by_role("button", name="采用 2 号并预演")).to_have_count(0)
                 page.get_by_label("素材库查询").fill("clips cat")
                 page.get_by_role("button", name="浏览素材库").click()
                 expect(page.get_by_text("素材库", exact=True)).to_be_visible()

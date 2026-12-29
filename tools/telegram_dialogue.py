@@ -75,6 +75,7 @@ topic 为计划名和完整主题。schedule 可 show、pause、resume、delete 
 超管 manage 为 worker 实例名 修改要求 或 schedule 计划名 修改要求。purpose 修改项目用途。assign/unassign 为当前项目名和用户ID。不能代替用户同意任何审批。
 不要把暂时偏好变为永久配置。需要长期改变时先明确目标和具体内容。不能执行的事项说明限制，禁止编造命令。"""
 STUDIO = """当前项目支持制作台，视频、图片相关操作只能用 studio，args 使用以下语法之一。确认由系统处理，禁止输出 CONFIRM，用户另行点击确认。
+当前定妆或预演只用 look 当前制作记录编号 edit 造型修改意见（不另起独立修图），或 look 预演编号 motion 动作/场景修改意见。明确采用定妆并预演用 look 定妆交付编号 use，指定图片时在 use 后追加对应图片序号，禁止改选。勿自行放弃或计费。已有待确认卡请用户点击，不重发。
 plan 创意 自动选材；plan text 创意 跳过选材；plan hd 创意 或 plan wan 创意；plan hd actor 演员编号 创意；plan blender 创意；plan images/series 描述 | 描述；plan edit 图片编号 修改。
 library suggest 创意、plan pick 推荐编号 序号、library actors、library actor 名字 图片编号 特征、library list/mine/drive/local/mixamo/commons/sky/poly/links 关键词、library use 条目编号 [起始秒]、超管 library motion 动作名。
 当前附件：asset 登记；analyze 分析视频；用户要求直接用附件做分镜时 first @ 创意、reference @ 创意，@ 指当前附件。已登记素材用 first 图片编号 创意、reference 图片编号,视频编号 创意、analyze 视频编号。remix 分析编号 1至3的序号 补充说明。
@@ -101,6 +102,7 @@ READ = {
     "members",
 }
 STUDIO_READ = {
+    "look",
     "list",
     "show",
     "analyze",
@@ -236,6 +238,12 @@ def studio_item(desk: Desk, key: str) -> Document:
             "replacement",
             "repair_round",
             "creative_decision",
+            "kind",
+            "look_image",
+            "look_next",
+            "retry_stage",
+            "look_from",
+            "preparation_for",
         )
         if k in item
     }
@@ -387,6 +395,37 @@ def _episode_intent(
     return Intent(action="studio", args=route)
 
 
+def look_intent(row: Document, anchor: Document, items: list[Document]) -> Intent | None:
+    """Resolve clear replies locally. Never translate free text into paid consent."""
+    if row.get("media"):
+        return None
+    prompt = string_field(row, "prompt").strip()
+    if re.search(r"[？?]|吗[。！!]?$|能否|如何|为什么|怎么|另[外做拍起]|新建|再拍一|讨论|(?:不|别|不要)(?:再)?改|先别", prompt):
+        return None
+    candidates = [item for item in ([anchor] if anchor else items)
+                  if item.get("action") != "asset" and (item.get("look_from") or item.get("preparation_for"))
+                  and not item.get("production") and (item.get("state") == "done"
+                  or (item.get("state") == "failed" and anchor and not item.get("retry_stage")))
+                  and not item.get("look_next")]
+    if not candidates:
+        return None
+    if pick := re.fullmatch(r"(?:请)?(?:采用|选用|选|用)\s*第?\s*([0-9]+|[一二三])\s*(?:号|张)(?:图|定妆图)?(?:并?预演)?[。！!]?", prompt):
+        op = "use " + pick[1].translate(str.maketrans("一二三", "123"))
+    elif re.fullmatch(r"(?:请)?(?:采用(?:这张|定妆图)?(?:并|，)?(?:继续)?预演|采用|定妆通过)[。！!]?", prompt):
+        op = "use"
+    elif re.search(r"定妆|造型|拟人|耳朵|毛色|眼睛|外观|长相|服装|写实|卡通", prompt) and re.search(
+        r"改|换|调整|希望|需要|太|更|一点|一些|不要|不够|加上", prompt
+    ):
+        op = "edit " + prompt
+    elif re.search(r"动作|舞步|场景|镜头|背景", prompt) and re.search(r"改|换|调整|加上", prompt):
+        op = "motion " + prompt
+    else:
+        return None
+    if len(candidates) != 1:
+        raise StudioError("有多份定妆或预演待处理，请回复对应的卡片。")
+    return Intent(action="studio", args=f"look {candidates[0]['_id']} {op}")
+
+
 def decide(ctl: Control, row: Document) -> Intent:
     project = verify(ctl, row)
     db = ctl.db
@@ -506,6 +545,8 @@ def decide(ctl: Control, row: Document) -> Intent:
             if len(items) > 2:
                 _ = item.pop("text", None)
             items.append(item)
+        if local_look := look_intent(row, anchor, items):
+            return local_look
     tasks: list[Document] = []
     jobs = scope(row)
     if after:
@@ -608,6 +649,13 @@ def decide(ctl: Control, row: Document) -> Intent:
         "current": row["prompt"],
     }
     intent = team.manager.decide(team.ctx.run_id, "public", material, Intent)
+    if intent.action == "studio":
+        edit = re.fullmatch(r"plan edit ([a-f0-9]{16}) (.+)", intent.args, re.DOTALL)
+        if edit:
+            linked = [j for j in ([anchor] if anchor else items) if j.get("look_image") == edit[1]
+                      and not j.get("look_next") and not j.get("production")]
+            if len(linked) == 1:
+                return Intent(action="studio", args=f"look {linked[0]['_id']} edit {edit[2]}")
     return _episode_intent(
         intent, string_field(row, "prompt"), serials, str(anchor.get("args", ""))
     )
@@ -772,6 +820,8 @@ def review(
             raise StudioError(
                 "无法核对这项制作操作。请用原分镜回执重新指定，确认由按钮处理。"
             )
+        if op == "look" and not re.fullmatch(r"[a-f0-9]{16} (?:use(?: [123])?|(?:edit|motion) .+)", rest, re.DOTALL):
+            raise StudioError("请在当前定妆或预演卡上选择操作。")
         if op in STUDIO_READ:
             return "", ""
         if op == "library":
@@ -813,6 +863,7 @@ def review(
                     or (board is not None and target != board)
                     or target["state"] != "done"
                     or target.get("withdrawn")
+                    or target.get("look_next")
                     or target.get("internal_plan")
                     or target.get("group")
                     or target.get("repair_of")

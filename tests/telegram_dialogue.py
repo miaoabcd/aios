@@ -395,6 +395,227 @@ class ConversationTests(ManagementFixture):
                 args = ("produce " if group else "") + key + " CONFIRM"
                 self.assertEqual(self.db.studio_jobs.count_documents({"args": args}), 1)
 
+    def test_numbered_look_uses_only_delivered_frames(self):
+        from core.studio import StudioError, summary
+        from tools.telegram_dialogue import look_intent
+
+        g = self.gateway(9972)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+
+        def done(command: str, **fields: object) -> str:
+            item = desk.submit(command, command, chat=711, bot=9972)
+            _ = jobs.update_one({"_id": item["_id"]}, {"$set": {"state": "done", **fields}})
+            return string_field(item, "_id")
+
+        root = done("plan blender 白兔跳桑巴")
+        order = done("plan images rabbit", preparation_for=root, plan_hash="a" * 64)
+        picks = {"3": "9a67e4d66d8b3a43", "2": "5d8f2147bc603ef8"}
+        key = done(f"render {order} CONFIRM", kind="look_review", image_batch=True,
+                   look_from=root, look_image=picks["3"], look_options=picks, notify=True)
+        renders_before = jobs.count_documents({"action": "render"})
+        for pic in picks.values():
+            _ = jobs.insert_one({**desk.find(key), "_id": pic, "action": "asset",
+                                 "kind": "image", "parent": key, "notify": False})
+        with patch.object(g.bot, "call", return_value={"message_id": 63}) as send:
+            g.send_studio_results()
+            sent = cast(Document, send.call_args.args[1])
+            buttons = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])
+            self.assertEqual(summary(desk.find(key))["look_numbers"], ["3", "2"])
+            intent = look_intent({"prompt": "采用第 2 张并预演"}, desk.find(key), [])
+            assert intent is not None
+            self.assertEqual(intent.args, f"look {key} use 2")
+            self.assertIn("3 号", str(buttons[0][0]))
+            self.assertIn("2 号", str(buttons[0][1]))
+            self.assertNotIn("1 号", str(buttons))
+            for bogus in ("1", "0", "4", "2 3"):
+                with self.assertRaises(StudioError):
+                    _ = desk.submit(f"look {key} use {bogus}", "bad" + bogus, chat=711, bot=9972)
+            with self.assertRaises((PermissionError, StudioError)):
+                _ = Desk(g.control(712), "p").submit(f"look {key} use 2", "cross", chat=712, bot=9972)
+            self.press_card(g, buttons[0][1], 711, 63)
+            self.press_card(g, buttons[0][0], 711, 63)
+            self.assertEqual(jobs.count_documents({"look_previous": key}), 1)
+            child = document(jobs.find_one({"look_previous": key}))
+            self.assertEqual(child["look_image"], picks["2"])
+            self.assertEqual(child["action"], "plan")
+            self.assertEqual(jobs.count_documents({"action": "render"}), renders_before)
+
+    def test_look_review_replaces_old_approval(self):
+        from core.studio import StudioError
+
+        g = self.gateway(9874)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+
+        def done(command: str, **fields: object) -> str:
+            item = desk.submit(command, command, chat=711, bot=9874)
+            _ = jobs.update_one({"_id": item["_id"]}, {"$set": {"state": "done", **fields}})
+            return string_field(item, "_id")
+
+        root = done("plan blender 兔子在果园跳桑巴，写实，固定全身")
+        order = done("plan images rabbit", preparation_for=root, plan_hash="a" * 64)
+        pic = "a" * 16
+        key = done(f"render {order} CONFIRM", kind="look_review", image_batch=True,
+                   look_from=root, look_image=pic, notify=True)
+        _ = jobs.update_one({"_id": order}, {"$set": {"production": key}})
+        _ = jobs.insert_one({**desk.find(key), "_id": pic, "action": "asset",
+                             "kind": "image", "parent": key, "notify": False})
+        with patch.object(g.bot, "call", return_value={"message_id": 63}) as send:
+            g.send_studio_results()
+            sent = cast(Document, send.call_args.args[1])
+            buttons = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])
+            self.assertIn("修改造型", str(buttons))
+            with self.assertRaises((PermissionError, StudioError)):
+                _ = Desk(g.control(712), "p").submit(f"look {key} use", "foreign", chat=712, bot=9874)
+            self.press_card(g, buttons[0][0], 711, 63)
+            self.press_card(g, buttons[0][0], 711, 63)
+            self.assertEqual(jobs.count_documents({"look_previous": key}), 1)
+            child = document(jobs.find_one({"look_previous": key}))
+            self.assertEqual(child["args"], desk.find(root)["args"])
+            board = string_field(child, "_id")
+            _ = jobs.update_one({"_id": board}, {"$set": {
+                "state": "done", "plan_hash": "f" * 64, "notify": True,
+            }})
+            send.return_value = {"message_id": 64}
+            g.send_studio_results()
+            sent = cast(Document, send.call_args.args[1])
+            paid = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])[0][0]
+            with patch.object(ModelManager, "decide", side_effect=AssertionError):
+                g.message(message(711, 65, "定妆照太写实，需要更拟人化一点"))
+                self.assertTrue(g.dialogue_next())
+            edit = document(jobs.find_one({"look_previous": board}))
+            self.assertEqual(edit["preparation_for"], root)
+            self.assertIn("edit " + pic, str(edit["args"]))
+            self.assertIn("拟人化", str(edit["args"]))
+            self.press_card(g, paid, 711, 64)
+            self.assertFalse(g.dialogue_next())
+            with self.assertRaises(StudioError):
+                _ = desk.submit(f"render {board} CONFIRM", "stale")
+            self.assertEqual(jobs.count_documents({**desk.scope, "action": "render"}), 1)
+
+    def test_look_excludes_unrelated_requests_and_failed_changes(self):
+        from pymongo.collection import Collection
+        from pymongo.errors import OperationFailure
+
+        from tools.telegram_dialogue import look_intent
+
+        desk = Desk(self.gateway(9876).control(711), "p")
+        jobs = self.db.studio_jobs
+        root = desk.submit("plan bunny", "root")
+        item = desk.submit("plan images bunny", "first")
+        key = string_field(item, "_id")
+        _ = jobs.update_one({"_id": root["_id"]}, {"$set": {"state": "done"}})
+        _ = jobs.update_one({"_id": key}, {"$set": {
+            "state": "done", "preparation_for": root["_id"], "kind": "preparation",
+        }})
+        for prompt in ("另拍一条更拟人的狗", "先不改造型，想讨论一下", "怎么修改造型？"):
+            self.assertIsNone(look_intent({"prompt": prompt}, {}, [desk.find(key)]))
+        with (
+            patch("core.studio.ProjectBudget.reserve"),
+            patch.object(Collection, "insert_one", side_effect=OperationFailure("offline")),
+            self.assertRaises(OperationFailure),
+        ):
+            _ = desk.submit(f"look {key} edit 眼睛大一点", "fail")
+        self.assertNotIn("look_next", desk.find(key))
+
+    def test_look_revise_bound_to_private_prompt_and_paid_once(self):
+        g = self.gateway(9875)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        root = desk.submit("plan blender bird", "root", chat=711, bot=9875)
+        order = desk.submit("plan images bird", "first", chat=711, bot=9875)
+        key = string_field(order, "_id")
+        _ = jobs.update_one({"_id": root["_id"]}, {"$set": {"state": "done"}})
+        _ = jobs.update_one({"_id": key}, {"$set": {
+            "state": "done", "plan_hash": "a" * 64, "notify": True,
+            "preparation_for": root["_id"], "kind": "preparation",
+        }})
+        with patch.object(g.bot, "call", return_value={"message_id": 99}) as send:
+            g.send_studio_results()
+            sent = cast(Document, send.call_args.args[1])
+            buttons = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])
+            send.return_value = {"message_id": 100}
+            self.press_card(g, buttons[1][0], 711, 99)
+            update = message(711, 101, "更拟人，保留羽毛")
+            document(update["message"])["reply_to_message"] = {"message_id": 100, "from": {"id": 9875}}
+            g.message(update)
+            g.message(update)
+            self.assertEqual(jobs.count_documents({"look_previous": key}), 1)
+            updated = document(jobs.find_one({"look_previous": key}))
+            self.assertEqual(updated["preparation_for"], root["_id"])
+            self.assertIn("拟人", str(updated["args"]))
+            self.press_card(g, buttons[0][0], 711, 99)
+            self.assertFalse(g.dialogue_next())
+            self.assertFalse(jobs.find_one({**desk.scope, "action": "render"}))
+            second = string_field(updated, "_id")
+            _ = jobs.update_one({"_id": second}, {"$set": {
+                "state": "done", "kind": "preparation", "notify": True, "plan_hash": "b" * 64,
+                "text": f"修图说明\n/studio render {second} CONFIRM\n1. 修改",
+            }})
+            send.return_value = {"message_id": 102}
+            g.send_studio_results()
+            sent = cast(Document, send.call_args.args[1])
+            self.assertNotIn("CONFIRM", str(sent["text"]))
+            paid = cast(list[list[Document]], document(sent["reply_markup"])["inline_keyboard"])[0][0]
+            self.press_card(g, paid, 711, 102)
+            self.press_card(g, paid, 711, 102)
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(jobs.count_documents({"action": "render", "parent": second}), 1)
+            self.assertFalse(g.dialogue_next())
+
+    def test_rejected_still_has_one_paid_repair_decision(self):
+        g = self.gateway(9877)
+        desk = Desk(g.control(711), "p")
+        row = desk.submit("plan images one white rabbit", "retry", chat=711, bot=9877)
+        key = string_field(row, "_id")
+        _ = self.db.studio_jobs.update_one({"_id": key}, {"$set": {
+            "state": "done", "notify": True, "plan_hash": "c" * 64, "preparation_for": "a" * 16,
+            "still_retry": "b" * 16, "text": "原图多出一只前爪。只保留两只前爪。",
+        }})
+        with patch.object(g.bot, "call", return_value={"message_id": 93}) as send:
+            g.send_studio_results()
+            reply = cast(Document, send.call_args.args[1])
+            buttons = cast(list[list[Document]], document(reply["reply_markup"])["inline_keyboard"])
+            self.assertIn("按建议重做（计费）", str(buttons))
+            self.assertIn("修改要求", str(buttons))
+            self.assertIn("放弃", str(buttons))
+            self.assertNotIn("采用", str(buttons))
+            self.assertIn("多出一只前爪", str(reply["text"]))
+            self.assertEqual(self.db.studio_jobs.count_documents({"action": "render", "parent": key}), 0)
+            self.press_card(g, buttons[0][0], 711, 93)
+            self.assertTrue(g.dialogue_next())
+            self.press_card(g, buttons[0][0], 711, 93)
+            self.assertEqual(self.db.studio_jobs.count_documents({"action": "render", "parent": key}), 1)
+
+    def test_stopped_studio_only_resumes_safe_stage(self):
+        g = self.gateway(9878)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        with patch.object(g.bot, "call", return_value={"message_id": 97}) as send:
+            for num, stage in enumerate(("delivering", "reviewing", "rendering"), 97):
+                send.return_value = {"message_id": num}
+                item = desk.submit("plan images rabbit", stage, chat=711, bot=9878)
+                key = string_field(item, "_id")
+                _ = jobs.update_one({"_id": key}, {"$set": {
+                    "action": "render", "image_batch": True, "state": "inspect",
+                    "retry_stage": stage, "retry_token": "a" * 16, "notify": True,
+                }})
+                g.send_studio_results()
+                reply = cast(Document, send.call_args.args[1])
+                if stage == "rendering":
+                    self.assertNotIn("retry", str(reply.get("reply_markup")))
+                    continue
+                buttons = cast(list[list[Document]], document(reply["reply_markup"])["inline_keyboard"])
+                self.assertIn("重试上传" if stage == "delivering" else "重试质检", str(buttons))
+                self.press_card(g, buttons[0][0], 712, num)
+                self.assertEqual(desk.find(key)["state"], "inspect")
+                self.press_card(g, buttons[0][0], 711, num)
+                self.assertEqual(desk.find(key)["state"], stage)
+                _ = jobs.update_one({"_id": key}, {"$set": {"state": "inspect", "retry_token": "f" * 16, "retry_stage": stage}})
+                self.press_card(g, buttons[0][0], 711, num)
+                self.assertEqual(desk.find(key)["state"], "inspect")
+
     def test_preparation_only_confirms_stills(self):
         g = self.gateway(9872)
         desk = Desk(g.control(711), "p")
@@ -1091,6 +1312,35 @@ class ConversationTests(ManagementFixture):
                         )[0]
                         self.press_card(g, fresh[-1], 711, base + 3)
                         self.assertEqual(jobs.count_documents(query), 2)
+
+    def test_only_unpaid_standalone_plans_offer_replanning(self):
+        g = self.gateway(9898)
+        desk = Desk(g.control(711), "p")
+        jobs = self.db.studio_jobs
+        with patch.object(g.bot, "call", return_value={"message_id": 57}) as send:
+            for command, extra, enabled in (
+                ("plan blender rabbit samba", {}, True),
+                ("library sequence 2 dance", {}, True),
+                ("library serial story rabbit joy", {}, True),
+                ("plan internal", {"group": "a" * 16}, False),
+                ("plan retake abc", {}, False),
+                ("plan images cat", {}, False),
+                ("library cut a,b", {}, False),
+                ("plan withdrawn", {"withdrawn": True}, False),
+            ):
+                job = desk.submit(command, command, chat=711, bot=9898)
+                _ = jobs.update_one({"_id": job["_id"]}, {"$set": {
+                    "state": "failed", "notify": True, "detail": "规划服务中断", **extra,
+                }})
+                g.send_studio_results()
+                card = cast(Document, send.call_args.args[1])
+                self.assertEqual("按原要求重新规划" in str(card), enabled)
+                if enabled:
+                    button = cast(list[list[Document]], document(card["reply_markup"])["inline_keyboard"])[0][0]
+                    self.press_card(g, button, 711, 57)
+                    self.press_card(g, button, 711, 57)
+                    self.assertEqual(jobs.count_documents({"bot": 9898, "args": job["args"]}), 2)
+            self.assertEqual(jobs.count_documents({"bot": 9898, "action": "render"}), 0)
 
     def test_creative_advice_never_renders(self):
         g = self.gateway(9841)

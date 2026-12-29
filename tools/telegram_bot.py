@@ -68,7 +68,10 @@ from core.studio import (
     WAITING,
     Desk,
     StudioError,
+    failed_look,
+    look_numbers,
     receipt,
+    safe_retry,
 )
 from core.supervisor import binding_for
 from core.team_policy import (
@@ -389,9 +392,18 @@ def _creative_plan(row: Document) -> str:
     action = string_field(row, "action")
     args = str(row.get("args", ""))
     fix = row.get("suggested_fix")
-    if (row.get("state") != "failed" or not row.get("creative_decision") or row.get("group")
-            or not isinstance(fix, str) or not fix.strip() or not args or row.get("internal_plan")
-            or args.startswith(("retake ", "pick ")) or len(args) + len(fix) > 3950):
+    if (row.get("state") != "failed" or not args.strip() or row.get("epoch") != epoch()
+            or any(row.get(k) for k in ("group", "internal_plan", "retry_stage", "stop", "withdrawn", "look_next",
+                                        "look_from", "preparation_for", "production", "repair_of", "group_id",
+                                        "master", "sequence_id", "board_pending", "resume_id"))
+            or args.casefold().split()[0] in ("retake", "pick", "images", "edit", "resume-images", "series")):
+        return ""
+    if not row.get("creative_decision"):
+        if action in ("plan", "reference", "first", "remix") or (
+                action == "library" and args.startswith(("serial story ", "serial plan ", "sequence "))):
+            return f"{action} {args}"
+        return ""
+    if not isinstance(fix, str) or not fix.strip() or len(args) + len(fix) > 3950:
         return ""
     if action == "library":
         if not args.startswith(("serial story ", "serial plan ", "sequence ")):
@@ -690,6 +702,9 @@ class Gateway:
                 notice = "确认已过期，请重新发起操作。"
                 raise ValueError("Expired or invalid offer")
             if shoot:
+                if Desk(ctl, project).find(shoot).get("look_next"):
+                    notice = "这版已结束，请使用最新的定妆或预演卡。"
+                    raise ValueError("Superseded offer")
                 if rows.find_one({
                     **dialogue.scope(row), "shoot": shoot,
                     "decision": {"$in": ["cancel", "edit"]},
@@ -2606,10 +2621,47 @@ class Gateway:
             return str(order.get("detail", "请检查制作记录。"))[:170]
         return "已收到请求，正在核对原组记录。"
 
+    def look_button(self, key: str, choice: str, chat: int, number: int, token: str) -> str:
+        check_running()
+        if not self.db.bot_deliveries.find_one({
+            "chat_id": chat, "message_id": number, "status": "SENT",
+            "$or": [{"_id": self.delivery_id(f"studio/{key}")},
+                    {"board.offer.shoot": key, "board.bot_id": self.access.bot_id}],
+        }, {"_id": 1}):
+            raise FilmNotice("请使用原私聊中的定妆或预演卡。")
+        item = self.db.studio_jobs.find_one({
+            "_id": key, "chat": chat, "bot": self.access.bot_id, "epoch": epoch(),
+        })
+        if not item:
+            raise FilmNotice("请使用当前制作方案。")
+        with self.studio_recipient(item) as (_, desk):
+            _ = desk.current_look(key)
+            if choice in ("lookedit", "lookmotion"):
+                style = choice == "lookedit"
+                prompt = ("请回复这条消息，说明造型如何修改，例如「更拟人，保留白毛和长耳」。只出方案，修图需另行确认计费。"
+                          if style else "请回复这条消息，说明动作、场景或镜头如何调整。沿用定妆图，重新预演，不开拍。")
+                status = self.deliver(f"studio/{key}/{choice}/{token}", {
+                    "method": "sendMessage", "chat_id": chat, "reply_parameters": {"message_id": number},
+                    "text": prompt + "回复「取消」保留当前版本。",
+                    "reply_markup": {"force_reply": True},
+                })
+                return "请回复修改意见。" if status == "SENT" else "未能送达，请稍后再试。"
+            operation = choice[4:].replace("use-", "use ", 1)
+            result = desk.submit(f"look {key} {operation}", f"look/{key}/{choice}",
+                                 chat=chat, bot=self.access.bot_id)
+            adopted = f"{choice[-1]} 号定妆图" if choice.startswith("lookuse-") else "定妆图"
+            text = ("已放弃本版，保留已交付文件。" if choice == "lookdrop" else
+                    f"已采用{adopted}，预演已排队，未开拍。查看进度 /studio show {result['_id']}")
+        _ = self.deliver(f"studio/{key}/decision", {
+            "method": "sendMessage", "chat_id": chat, "reply_parameters": {"message_id": number},
+            "text": text,
+        })
+        return text
+
     def film_button(self, callback: Document) -> None:
         sender, msg = callback.get("from"), callback.get("message")
         match = re.fullmatch(
-            r"film/([a-f0-9]{16})/(approve|edit|drop|stop|replan|resume|amend|abandon|apply)", str(callback.get("data", ""))
+            r"film/([a-f0-9]{16})/(approve|edit|drop|stop|replan|resume|amend|abandon|apply|lookuse(?:-[123])?|lookedit|lookmotion|lookdrop|retry-[a-f0-9]{16})", str(callback.get("data", ""))
         )
         if (
             not match
@@ -2636,6 +2688,23 @@ class Gateway:
         if choice != "replan":
             event += "/repair" if choice == "stop" else "/acceptance"
         try:
+            if choice.startswith("retry-"):
+                token = choice[6:]
+                check_running()
+                if not self.db.bot_deliveries.find_one({
+                    "_id": self.delivery_id(f"studio/{key}/retry/{token}"), "chat_id": chat,
+                    "message_id": number, "status": "SENT",
+                }):
+                    raise FilmNotice("请使用原私聊中的最新恢复卡。")
+                item = self.db.studio_jobs.find_one({"_id": key, "retry_token": token, "chat": chat,
+                                                      "bot": self.access.bot_id, "epoch": epoch()})
+                if not item:
+                    raise FilmNotice("本次中断已经处理，请查看最新进度。")
+                with self.studio_recipient(item) as (_, desk):
+                    _ = desk.submit(f"retry {key} {token}", f"retry/{key}/{token}", chat=chat, bot=self.access.bot_id)
+                raise FilmNotice(safe_retry(item) + "已受理，不重新出图或拍摄。")
+            if choice.startswith("look"):
+                raise FilmNotice(self.look_button(key, choice, chat, number, str(callback["id"])))
             if choice in ("resume","amend","abandon","apply"):
                 raise FilmNotice(self.group_decision(chat, number, key, choice))
             if not self.db.bot_deliveries.find_one(
@@ -2651,7 +2720,7 @@ class Gateway:
                 check_running()
                 original = self.db.studio_jobs.find_one({
                     "_id": key, "chat": chat, "bot": self.access.bot_id, "epoch": epoch(),
-                    "creative_decision": True, "withdrawn": {"$ne": True}, "state": "failed",
+                    "withdrawn": {"$ne": True}, "state": "failed",
                 })
                 if not original or not (command := _creative_plan(original)):
                     raise FilmNotice("原分镜已不可用，请查看最新记录。")
@@ -2660,7 +2729,7 @@ class Gateway:
                     new_id = string_field(revised, "_id")
                 _ = self.deliver(f"studio/{key}/replanned", {
                     "method": "sendMessage", "chat_id": chat, "reply_parameters": {"message_id": number},
-                    "text": f"已按建议提交分镜规划，未开拍。查看进度 /studio show {new_id}",
+                    "text": f"已提交分镜规划，未开拍。查看进度 /studio show {new_id}",
                 })
                 raise FilmNotice("已提交重新规划，无需重复点击。")
             if choice == "stop":
@@ -2708,7 +2777,7 @@ class Gateway:
                     if choice == "approve"
                     else "已提交放弃请求，保留待验收副本。"
                 )
-        except FilmNotice as exc:
+        except (FilmNotice, StudioError) as exc:
             notice = str(exc)
         except PermissionError:
             notice = "无法访问原项目或影片，请核对账号和项目权限。"
@@ -2741,7 +2810,7 @@ class Gateway:
                 "message_id": quote["message_id"],
                 "status": "SENT",
                 "_id": {
-                    "$regex": f"^{self.access.bot_id}/studio/[a-f0-9]{{16}}/(feedback|amend)/"
+                    "$regex": f"^{self.access.bot_id}/studio/[a-f0-9]{{16}}/(feedback|amend|lookedit|lookmotion)/"
                 },
             },
             {"_id": 1},
@@ -2751,9 +2820,12 @@ class Gateway:
         parts = string_field(prompt, "_id").split("/")
         key = parts[2]
         editing = parts[3] == "amend"
+        look = parts[3] in ("lookedit", "lookmotion")
         reason = text.strip()
         try:
-            if reason in ("取消", "/cancel"):
+            if look and reason in ("取消", "/cancel"):
+                result = "已退出修改，保留当前版本。"
+            elif reason in ("取消", "/cancel"):
                 result = (
                     "已退出修改，原组保持停止。"
                     if editing
@@ -2761,6 +2833,18 @@ class Gateway:
                 )
             elif len(reason) > 500 or reason.startswith("/"):
                 result = "请回复 1–500 字的修改意见，或回复「取消」。"
+            elif look:
+                check_running()
+                item = self.db.studio_jobs.find_one({
+                    "_id": key, "chat": chat, "bot": self.access.bot_id, "epoch": epoch(),
+                })
+                if not item:
+                    raise FilmNotice("这版已失效。")
+                with self.studio_recipient(item) as (_, desk):
+                    changed = desk.submit(f"look {key} {parts[3][4:]} {reason}",
+                                          f"tg/{self.access.bot_id}/{chat}/{number}",
+                                          chat=chat, bot=self.access.bot_id)
+                result = f"修改已受理，未启动计费制作。查看进度 /studio show {changed['_id']}"
             elif editing:
                 anchor = parts[4]
                 desk, group = self.stopped_group(chat, key, anchor)
@@ -2802,7 +2886,7 @@ class Gateway:
                     bot=self.access.bot_id,
                 )
                 result = f"已提交 {key} 的修改意见，等待处理。未安排重拍。"
-        except FilmNotice as exc:
+        except (FilmNotice, StudioError) as exc:
             result = str(exc)
         except PermissionError:
             result = "无法访问原项目或影片，请核对账号和项目权限。"
@@ -2822,7 +2906,7 @@ class Gateway:
     def board_confirmation(
         self, desk: Desk, job: Document, chat: int
     ) -> tuple[Document, Document] | None:
-        if not self.conversational or job["state"] != "done" or not desk.can_render:
+        if not self.conversational or job["state"] != "done" or not desk.can_render or job.get("look_next"):
             return None
         preparing = bool(job.get("preparation_for") and dialogue.image_plan(job))
         if job.get("shot_briefs") and job["action"] == "library" and desk.library:
@@ -2858,7 +2942,7 @@ class Gateway:
         content = (
             str(job.get("text", ""))
             .rstrip()
-            .removesuffix(f"/studio {operation} {key} CONFIRM")
+            .replace(f"/studio {operation} {key} CONFIRM", "")
             .strip()
         )
         body = "\n".join(
@@ -2879,7 +2963,30 @@ class Gateway:
         board["offer"] = _confirmation(
             reply, intent, question, seal, "确认定妆（计费）" if preparing else "确认开拍（计费）", shoot=key
         )
+        if preparing or job.get("look_from"):
+            self.look_controls(reply, key, document(board["offer"]), preview=not preparing,
+                               correction=bool(job.get("still_retry")))
         return reply, board
+
+    @staticmethod
+    def look_controls(reply: Document, key: str, offer: Document | None = None, *, preview: bool = False,
+                      correction: bool = False, failed: bool = False, numbers: list[str] | None = None) -> None:
+        def button(label: str, code: str) -> Document:
+            return {"text": label, "callback_data": f"film/{key}/look{code}"}
+
+        actions = [button("修改要求" if correction else "修改造型", "edit")]
+        if preview:
+            actions.append(button("修改动作或场景", "motion"))
+        actions.append(button("放弃", "drop"))
+        primary = ({"text": "确认开拍（计费）" if preview else ("按建议重做（计费）" if correction else "确认定妆（计费）"),
+                    "callback_data": f"talk/{offer['token']}/ok"} if offer
+                   else button("采用并预演", "use"))
+        adoption = [primary]
+        if not offer and numbers and len(numbers) > 1:
+            adoption = [button(f"采用 {n} 号", "use-" + n) for n in numbers]
+        reply["reply_markup"] = {"inline_keyboard": [actions] if failed else [adoption, actions]}
+        if reply["method"] == "sendMessage":
+            reply["link_preview_options"] = {"is_disabled": True}
 
     def send_studio_results(self) -> None:
         for row in self.db.studio_jobs.find(
@@ -2895,9 +3002,19 @@ class Gateway:
                     reply: Document = _command_reply(
                         {"chat_id": chat}, "/studio", receipt(row)
                     )
+                    if row.get("kind") == "look_review" and row["state"] == "done" and not row.get("look_next"):
+                        self.look_controls(reply, key, numbers=look_numbers(row))
                     if card := self.board_confirmation(desk, row, chat):
                         reply, board = card
-                    if row["state"] in ("inspect", "failed") and not row.get("acceptance"):
+                    if label := safe_retry(row):
+                        token = string_field(row, "retry_token")
+                        event = f"studio/{key}/retry/{token}"
+                        reply["reply_markup"] = {"inline_keyboard": [[{
+                            "text": label + "（不重拍）", "callback_data": f"film/{key}/retry-{token}",
+                        }]]}
+                    elif failed_look(row):
+                        self.look_controls(reply, key, preview=bool(row.get("look_from")), failed=True)
+                    elif row["state"] in ("inspect", "failed") and not row.get("acceptance"):
                         body = receipt(row)
                         progress = ""
                         if row.get("sequence_id"):
@@ -2913,10 +3030,12 @@ class Gateway:
                         self.recovery_card(desk, row, chat, reply)
                     if _creative_plan(row):
                         reply["reply_markup"] = {"inline_keyboard": [[{
-                            "text": "按建议重新规划", "callback_data": f"film/{key}/replan",
+                            "text": "按建议重新规划" if row.get("creative_decision") else "按原要求重新规划（不开拍）",
+                            "callback_data": f"film/{key}/replan",
                         }]]}
                     if (
                         row.get("acceptance")
+                        and not safe_retry(row)
                         and row["state"] == "inspect"
                         and row.get("preview_ready")
                         and not row.get("manual_review")
@@ -2948,7 +3067,7 @@ class Gateway:
             except (ValueError, PermissionError):
                 pass
             _ = self.db.studio_jobs.update_one(
-                {"_id": row["_id"], "state": row["state"]}, {"$unset": {"notify": ""}}
+                {"_id": row["_id"], "state": row["state"], "retry_token": row.get("retry_token")}, {"$unset": {"notify": ""}}
             )
 
     def intervention_notice(self, run: str, status: Document) -> str | None:

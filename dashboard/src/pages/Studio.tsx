@@ -12,6 +12,12 @@ type Job = {
   text: string;
   production?: string;
   kind?: string;
+  look_preview?: boolean;
+  look_numbers?: string[];
+  still_retry?: boolean;
+  failed_look?: boolean;
+  retry_token?: string;
+  retry_action?: string;
   choices?: { id: string; title: string }[];
 };
 type Board = {
@@ -39,6 +45,11 @@ export function Studio() {
     api<Board>(path, "GET", undefined, signal),
   );
   const [brief, setBrief] = useState("");
+  const [change, setChange] = useState<{
+    id: string;
+    action: "edit" | "motion";
+    note: string;
+  }>();
   const [search, setSearch] = useState("");
   const [mode, setMode] = useState("plan");
   const [ids, setIds] = useState<string[]>([]);
@@ -69,6 +80,7 @@ export function Studio() {
         setBrief("");
         setIds([]);
       }
+      if (command.startsWith("look ")) setChange(undefined);
       board.reload();
     } catch (e) {
       setError(message(e));
@@ -81,7 +93,9 @@ export function Studio() {
     data?.items.filter(
       (j) =>
         (j.action === "asset" ||
-          (data.library && j.action === "library" && !!j.kind)) &&
+          (data.library &&
+            j.action === "library" &&
+            ["image", "video"].includes(j.kind ?? ""))) &&
         j.state === "done" &&
         (mode !== "first" || j.kind === "image"),
     ) ?? [];
@@ -253,9 +267,11 @@ export function Studio() {
                 >
                   <div className="flex gap-3 flex-wrap">
                     <strong>
-                      {job.kind === "preparation"
-                        ? "角色定妆"
-                        : names[job.action]}
+                      {job.kind === "look_review"
+                        ? "定妆待验收"
+                        : job.kind === "preparation"
+                          ? "角色定妆"
+                          : names[job.action]}
                     </strong>
                     <code>{job.id}</code>
                     <span>{job.label}</span>
@@ -266,7 +282,13 @@ export function Studio() {
                     </p>
                   )}
                   {job.text && (
-                    <details open={job.action === "library" || undefined}>
+                    <details
+                      open={
+                        job.action === "library" ||
+                        job.kind === "look_review" ||
+                        undefined
+                      }
+                    >
                       <summary>查看完整结果</summary>
                       <p className="whitespace-pre-wrap break-words">
                         {job.text}
@@ -317,12 +339,145 @@ export function Studio() {
                       ))}
                     </div>
                   )}
+                  {job.retry_action && job.retry_token && (
+                    <Button
+                      disabled={blocked}
+                      onClick={() =>
+                        send("retry " + job.id + " " + job.retry_token)
+                      }
+                    >
+                      {job.retry_action}（不重拍）
+                    </Button>
+                  )}
+                  {(job.state === "done" || job.failed_look) &&
+                    !job.production &&
+                    job.kind !== "superseded" &&
+                    (job.failed_look ||
+                      job.kind === "look_review" ||
+                      job.kind === "preparation" ||
+                      job.look_preview) && (
+                      <div className="grid gap-2">
+                        <div className="flex gap-2 flex-wrap">
+                          {job.kind === "look_review" &&
+                            !job.failed_look &&
+                            (job.look_numbers && job.look_numbers.length > 1 ? (
+                              job.look_numbers.map((n) => (
+                                <Button
+                                  key={n}
+                                  disabled={blocked}
+                                  onClick={() =>
+                                    send("look " + job.id + " use " + n)
+                                  }
+                                >
+                                  采用 {n} 号并预演
+                                </Button>
+                              ))
+                            ) : (
+                              <Button
+                                disabled={blocked}
+                                onClick={() => send("look " + job.id + " use")}
+                              >
+                                采用并预演
+                              </Button>
+                            ))}
+                          <Button
+                            disabled={blocked}
+                            onClick={() =>
+                              setChange({
+                                id: job.id,
+                                action: "edit",
+                                note: "",
+                              })
+                            }
+                          >
+                            {job.still_retry ? "修改要求" : "修改造型"}
+                          </Button>
+                          {job.look_preview && (
+                            <Button
+                              disabled={blocked}
+                              onClick={() =>
+                                setChange({
+                                  id: job.id,
+                                  action: "motion",
+                                  note: "",
+                                })
+                              }
+                            >
+                              修改动作或场景
+                            </Button>
+                          )}
+                          <Button
+                            disabled={blocked}
+                            onClick={async () => {
+                              if (
+                                await confirm({
+                                  title: "放弃当前版本？",
+                                  body: "此版不能再确认制作，已交付的文件会保留。",
+                                  action: "放弃",
+                                  danger: true,
+                                })
+                              )
+                                await send("look " + job.id + " drop");
+                            }}
+                          >
+                            放弃
+                          </Button>
+                        </div>
+                        {change?.id === job.id && (
+                          <>
+                            <label>
+                              {change.action === "edit"
+                                ? "造型修改意见"
+                                : "动作或场景修改意见"}
+                              <textarea
+                                value={change.note}
+                                maxLength={500}
+                                onChange={(e) =>
+                                  setChange({ ...change, note: e.target.value })
+                                }
+                              />
+                            </label>
+                            <p className="hint">
+                              提交后旧版失效。
+                              {change.action === "edit"
+                                ? "只生成方案，修图须另行确认计费。"
+                                : "沿用已选定妆图重新预演，未确认不开拍。"}
+                            </p>
+                            <div className="flex gap-2">
+                              <Button
+                                disabled={blocked || !change.note.trim()}
+                                onClick={() =>
+                                  send(
+                                    [
+                                      "look",
+                                      job.id,
+                                      change.action,
+                                      change.note.trim(),
+                                    ].join(" "),
+                                  )
+                                }
+                              >
+                                提交修改
+                              </Button>
+                              <Button
+                                disabled={blocked}
+                                onClick={() => setChange(undefined)}
+                              >
+                                取消修改
+                              </Button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                   {job.state === "done" &&
                     ["plan", "remix", "first", "reference"].includes(
                       job.action,
                     ) &&
                     data.can_render &&
                     job.kind !== "awaiting_preparation" &&
+                    job.kind !== "superseded" &&
+                    change?.id !== job.id &&
                     !job.production && (
                       <div>
                         <Button
@@ -338,7 +493,7 @@ export function Studio() {
                                   "？",
                                 body:
                                   (job.kind === "preparation"
-                                    ? "只计费制作定妆图，通过后继续规划，视频需另行确认。\n"
+                                    ? "只计费制作定妆图，交付后等你选择是否采用并预演。视频需另行确认。\n"
                                     : "将按分镜所列方式计费。请先核对制作方案和费用。\n") +
                                   job.detail +
                                   "\n" +
@@ -357,9 +512,11 @@ export function Studio() {
                               await send("render " + job.id + " CONFIRM");
                           }}
                         >
-                          {job.kind === "preparation"
-                            ? "确认定妆（计费）"
-                            : "确认开拍（计费）"}
+                          {job.still_retry
+                            ? "按建议重做（计费）"
+                            : job.kind === "preparation"
+                              ? "确认定妆（计费）"
+                              : "确认开拍（计费）"}
                         </Button>
                       </div>
                     )}

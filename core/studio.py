@@ -7,15 +7,23 @@ import re
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from core.attachments import attachment_bytes, open_attachment
 from core.control import Control, membership_access
-from core.documents import Document, is_string_list, load_document, string_field
-from core.emergency import action_window, epoch
+from core.documents import (
+    Document,
+    is_document,
+    is_string_list,
+    load_document,
+    string_field,
+)
+from core.emergency import action_window, epoch, private_state_dir
 from core.google_drive import DriveProject
+from core.locks import locked
 from core.project_budget import ProjectBudget
 from core.project_workers import ProjectWorkers
 from core.team_policy import digest
@@ -47,6 +55,10 @@ HELP = """项目制作台
 最多三张图、三段视频，每段 2–15 秒，合计最多 15 秒。确认开拍后会将处理过的素材传至云端，视频去声。
 发送视频或视频文件，说明填 /studio analyze，分析后返回三个方向
 /studio remix <分析编号> <1–3> [补充要求] 生成原创分镜
+/studio look <当前编号> use [图片序号] 采用定妆并预演，省略序号采用首选图，不开拍
+/studio look <当前编号> edit <造型意见> 重新出方案，修图另行确认计费
+/studio look <预演编号> motion <动作或场景意见> 保留造型重做预演
+/studio look <当前编号> drop 放弃本版，保留已交付文件
 /studio list 查看近期记录
 /studio show <编号> 查看完整结果
 /studio stop <制作编号> 停止排队、分镜技术返修或制作
@@ -58,18 +70,57 @@ class StudioError(ValueError):
     """Fixed text safe to show a user."""
 
 
+def safe_retry(row: Document) -> str:
+    """Allow only a failed transfer or still review to resume in place."""
+    if (row.get("state") not in ("inspect", "failed") or row.get("stop") or row.get("withdrawn")
+            or row.get("look_next") or row.get("group") or row.get("sequence_id") or row.get("omni")
+            or not re.fullmatch("[a-f0-9]{16}", str(row.get("retry_token")))):
+        return ""
+    if row.get("retry_stage") == "reviewing" and row["action"] == "render" and row.get("image_batch"):
+        return "重试质检"
+    if row.get("retry_stage") == "delivering" and (row["action"] == "render" or row.get("board_pending") or row.get("master")):
+        return "重试上传"
+    return ""
+
+
+def failed_look(row: Document) -> bool:
+    return bool(row["state"] == "failed" and row["action"] in ("plan", "first", "reference", "remix", "library")
+                and (row.get("preparation_for") or row.get("look_from")) and not row.get("look_next")
+                and not row.get("production") and not row.get("group_id") and not row.get("withdrawn")
+                and not row.get("retry_stage"))
+
+
+def look_numbers(row: Document) -> list[str]:
+    options = row.get("look_options")
+    if (row.get("kind") != "look_review" or row.get("look_next") or not is_document(options)
+            or not 1 <= len(options) <= 3 or not all(n in ("1", "2", "3") for n in options)):
+        return []
+    return list(options)
+
+
 def summary(row: Document) -> Document:
     state = string_field(row, "state")
     label = "正在停止" if row.get("stop") and state not in FINISHED else LABELS[state]
+    detail = row.get("detail", "")
+    if follow := row.get("look_next"):
+        detail = ("已放弃本版，已交付文件保留。" if follow == "drop"
+                  else f"本版已结束，请查看后续记录 /studio show {follow}")
     return {
         "id": row["_id"],
         "action": row["action"],
         "state": state,
-        "label": label,
-        "detail": row.get("detail", ""),
-        "text": row.get("text", ""),
+        "label": "已结束" if row.get("look_next") else label,
+        "detail": detail,
+        "text": "" if row.get("look_next") and row["action"] != "render" else row.get("text", ""),
         "production": row.get("production"),
-        "kind": row.get("kind"),
+        "kind": "superseded" if row.get("look_next") else row.get("kind"),
+        "still_retry": bool(row.get("still_retry")),
+        "look_numbers": look_numbers(row),
+        "failed_look": failed_look(row),
+        "retry_action": safe_retry(row),
+        "retry_token": row.get("retry_token") if safe_retry(row) else None,
+        "look_preview": bool(row.get("look_from") and row.get("look_image")
+                             and not row.get("preparation_for") and row["action"] != "render"),
         "choices": row.get("choices", []) if row["action"] == "library" else [],
     }
 
@@ -82,6 +133,7 @@ def receipt(row: Document) -> str:
             f"{row['project_id']} · {data['action']} {data['id']} · {data['label']}",
             data["detail"],
             data["text"],
+            f"{data['retry_action']} /studio retry {row['_id']} {data['retry_token']}" if data["retry_action"] else "",
         )
         if v
     )
@@ -179,6 +231,101 @@ class Desk:
             raise StudioError("最多三张图片、三段视频。")
         return kinds
 
+    def current_look(self, key: str) -> Document:
+        item = self.find(key)
+        if item["principal_id"] != self.ctl.actor.principal:
+            raise PermissionError("Private look")
+        if item.get("look_next"):
+            raise StudioError("这版已结束，请使用最新的定妆或预演卡。")
+        if (
+            (item["state"] != "done" and not failed_look(item)) or item.get("epoch") != epoch()
+            or item.get("withdrawn") or item.get("production") or item.get("group_id")
+            or item["action"] == "asset"
+            or not (item.get("preparation_for") or item.get("look_from"))
+            or self.ctl.db.studio_jobs.find_one({
+                **self.scope, "$or": [
+                    {"action": "render", "parent": key},
+                    {"action": "library", "args": f"produce {key} CONFIRM",
+                     "state": {"$in": ["queued", "running"]}},
+                ],
+            }, {"_id": 1})
+        ):
+            raise StudioError("此版已提交制作或不可修改，请查看最新进度。")
+        return item
+
+    def _look_change(self, args: str, chat: int | None, bot: int | None) -> tuple[str, Document]:
+        key, _, tail = args.partition(" ")
+        choice, _, raw = tail.partition(" ")
+        note = " ".join(raw.split())
+        if (choice not in ("use", "edit", "motion", "drop")
+                or (choice != "use" and bool(note) != (choice in ("edit", "motion")))
+                or len(note) > 500 or re.search(r"[|｜]|/studio|\bCONFIRM\b", note, re.IGNORECASE)
+                or not (note or " ").isprintable()):
+            raise StudioError("请使用当前卡片操作，修改意见限 1–500 字，不含命令或分隔符。")
+        item = self.current_look(key)
+        if chat is not None and (item.get("chat") != chat or item.get("bot") != bot):
+            raise PermissionError("Private conversation")
+        if choice == "drop":
+            return "", item
+        root = self.find(str(item.get("preparation_for") or item.get("look_from")))
+        if (root["principal_id"] != self.ctl.actor.principal or root["state"] != "done"
+                or root.get("withdrawn") or root.get("epoch") != epoch()
+                or not (root["action"] in ("plan", "reference", "remix")
+                        or (root["action"] == "library" and str(root["args"]).startswith("sequence ")))):
+            raise StudioError("原创意已失效。")
+        review = item.get("kind") == "look_review"
+        if choice == "use" and not review or choice == "motion" and (review or item.get("preparation_for")):
+            raise StudioError("请先在定妆图回执上选择「采用并预演」。")
+        extra: Document = {"look_previous": key}
+        for field in ("look_image", "look_render", "look_style", "look_motion"):
+            if item.get(field):
+                extra[field] = item[field]
+        if review:
+            extra["look_render"] = key
+            if choice == "use" and note:
+                options = item.get("look_options")
+                if not is_document(options) or note not in look_numbers(item):
+                    raise StudioError("该图未交付，请选择卡片上的图片序号。")
+                extra["look_image"] = validate_id(string_field(options, note))
+        pic = extra.get("look_image")
+        if pic:
+            asset = self.find(str(pic))
+            if (asset.get("parent") != extra.get("look_render") or asset.get("kind") != "image"
+                    or asset["state"] != "done" or asset["principal_id"] != self.ctl.actor.principal):
+                raise StudioError("定妆图来源已改变，请重新规划。")
+        if choice == "edit":
+            if pic:
+                command = f"plan edit {pic} 保留原角色与构图，按以下要求调整造型：{note}"
+            else:
+                old = string_field(item, "args")
+                if not old.startswith("images "):
+                    raise StudioError("找不到原始定妆方案。")
+                command = f"plan {old.split('。造型修订：')[0]}。造型修订：{note}"
+                if len(command.removeprefix("plan images ")) > 1200:
+                    raise StudioError("定妆描述过长，请精简修改意见。")
+            if item.get("still_retry") and item.get("look_style") and pic:
+                style = string_field(item, "look_style")
+                command = f"plan edit {pic} 保留角色身份。造型要求：{style}。本次调整优先：{note}"
+            extra.update(preparation_for=root["_id"], look_style=note,
+                         art_proposal=f"造型调整 · {note}\n保留原动作、场景和镜头。")
+            return command, extra
+        if not pic:
+            raise StudioError("缺少待采用的定妆图。")
+        if choice == "motion":
+            extra["look_motion"] = note
+        extra["look_from"] = root["_id"]
+        # The producer verifies the exact original command before restoring selected material.
+        return f"{root['action']} {root['args']}", extra
+
+    def _retire_look(self, key: str, next_id: str) -> None:
+        if not self.ctl.db.studio_jobs.update_one(
+            {**self.scope, "_id": key, "principal_id": self.ctl.actor.principal,
+             "epoch": epoch(), "state": {"$in": ["done", "failed"]}, "look_next": {"$exists": False},
+             "withdrawn": {"$ne": True}},
+            {"$set": {"look_next": next_id}},
+        ).matched_count:
+            raise StudioError("本版状态已改变，请检查最新卡片。")
+
     def submit(
         self,
         command: str,
@@ -188,11 +335,57 @@ class Desk:
         chat: int | None = None,
         bot: int | None = None,
     ) -> Document:
+        # All paid admissions and revisions share a short, per-workspace lock.
+        tokens = command.casefold().split()
+        guarded = tokens[:1] in (["look"], ["render"]) or tokens[:2] == ["library", "produce"]
+        with locked(private_state_dir() / f"studio-{self.key}.lock") if guarded else nullcontext():
+            extra: Document = {}
+            if tokens[:1] == ["look"]:
+                if payload is not None:
+                    raise StudioError("请直接回复文字。")
+                command, extra = self._look_change(command.strip().partition(" ")[2], chat, bot)
+                if not command:
+                    with membership_access(self.ctl.actor.principal, self.project, shared=True), action_window():
+                        key = string_field(extra, "_id")
+                        self._retire_look(key, "drop")
+                        return self.find(key)
+            return self._submit(command, request, extra, payload=payload, chat=chat, bot=bot)
+
+    def _submit(
+        self,
+        command: str,
+        request: str,
+        extra: Document,
+        *,
+        payload: bytes | None,
+        chat: int | None,
+        bot: int | None,
+    ) -> Document:
         if not self.enabled:
             raise StudioError("此项目尚未启用制作台。")
         actor = self.ctl.actor
         cmd, _, args = command.strip().partition(" ")
         args = args.strip()
+        if cmd == "retry":
+            key, _, token = args.partition(" ")
+            row = self.find(key)
+            if (payload is not None or actor.principal != row["principal_id"]
+                    or (chat is not None and (row.get("bot") != bot or row.get("chat") != chat))
+                    or (row["action"] == "render" and not self.can_render)):
+                raise PermissionError("Private production")
+            if not safe_retry(row) or row["retry_token"] != token or row.get("epoch") != epoch():
+                raise StudioError("这次中断已处理或已失效，请查看最新记录。")
+            with membership_access(actor.principal, self.project, shared=True), action_window():
+                result = self.ctl.db.studio_jobs.update_one(
+                    {**self.scope, "_id": key, "principal_id": actor.principal, "epoch": epoch(),
+                     "state": row["state"], "retry_token": token, "retry_stage": row["retry_stage"],
+                     "withdrawn": {"$ne": True}, "stop": {"$ne": True}, "look_next": {"$exists": False}},
+                    {"$set": {"state": row["retry_stage"], "detail": safe_retry(row) + "已受理，不重新出图或拍摄。"},
+                     "$unset": {"notify": "", "retry": "", "retry_token": "", "retry_stage": ""}},
+                )
+                if not result.matched_count:
+                    raise StudioError("本次中断已处理。")
+            return self.find(key)
         if cmd == "stop":
             row = self.find(args)
             if row["action"] != "render":
@@ -288,6 +481,7 @@ class Desk:
             "epoch": epoch(),
             "chat": chat,
             "bot": bot,
+            **extra,
         }
         with (
             membership_access(actor.principal, self.project, shared=True),
@@ -296,6 +490,10 @@ class Desk:
             ctx = self.ctl.context(self.project)
             if ProjectWorkers.key(self.project, ctx.project) != self.key:
                 raise PermissionError("Workspace changed")
+            if (cmd == "library" and (batch := re.fullmatch(
+                r"produce\s+([a-f0-9]{16})\s+CONFIRM", args, re.IGNORECASE
+            )) and self.find(batch[1]).get("look_next")):
+                raise StudioError("该预演已被替换或放弃，请使用最新卡片。")
             if previous := self.ctl.db.studio_jobs.find_one({"_id": ident}):
                 return self.replay(previous, row)
             if cmd in ("first", "reference"):
@@ -317,6 +515,10 @@ class Desk:
             )
             budget.model_policy().check_data("public")
             if cmd == "render":
+                if (source.get("look_from") or source.get("preparation_for")) and source["principal_id"] != actor.principal:
+                    raise PermissionError("Private production")
+                if source.get("look_next") or source.get("withdrawn"):
+                    raise StudioError("此版已结束，请使用最新的定妆或预演卡。")
                 if not source.get("plan_hash") or source.get("awaiting_preparation"):
                     raise StudioError("当前记录尚无可制作的分镜，请先完成定妆。")
                 binding = DriveProject(self.ctl.db, self.project, ctx.project).binding()
@@ -335,10 +537,21 @@ class Desk:
             budget.reserve("studio/" + ident)
             if payload is not None:
                 self.store(ident, payload, checksum)
+            if extra:
+                self._retire_look(string_field(extra, "look_previous"), ident)
             try:
                 _ = self.ctl.db.studio_jobs.insert_one(row)
             except DuplicateKeyError:
                 return self.replay(self.find(ident), row)
+            except PyMongoError:
+                # Only reopen the old version if the replacement definitely was not saved.
+                jobs = self.ctl.db.studio_jobs
+                if extra and not jobs.find_one({"_id": ident}, {"_id": 1}):
+                    _ = jobs.update_one(
+                        {**self.scope, "_id": extra["look_previous"], "look_next": ident},
+                        {"$unset": {"look_next": ""}},
+                    )
+                raise
             return row
 
     def replay(self, previous: Document, row: Document) -> Document:
