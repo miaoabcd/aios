@@ -177,9 +177,10 @@ def article_exports(root: Path, originals: set[str], bodies: dict[str, tuple[Pat
     aliases = article_filenames(texts)
     exports = {aliases[n]: item for n, item in bodies.items()}
     if delivery.get("article_bundle") is True:
-        stem, _ = article(texts)
-        title = aliases[stem + ".md"].removesuffix(".md")
-        delivery["delivery_subfolder"] = title if title != "退稿" else "Article - " + title
+        if "delivery_subfolder" not in delivery:
+            stem, _ = article(texts)
+            title = aliases[stem + ".md"].removesuffix(".md")
+            delivery["delivery_subfolder"] = title if title != "退稿" else "Article - " + title
         for filename, data in article_extras(texts).items():
             path = staging / filename
             _ = path.write_bytes(data)

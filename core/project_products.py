@@ -106,15 +106,15 @@ class ProjectProduct(PolicyModel):
     @model_validator(mode="after")
     def editorial_browser(self):
         if self.editorial and self.editorial.article_bundle and (
-            not self.editorial.article_title_filenames or self.delivery_subfolder or self.editorial.separate_longform_folder
+            not self.editorial.article_title_filenames or self.editorial.separate_longform_folder
             or len(self.files) != 2 or sum(map(source_note, self.files)) != 1
         ):
-            raise ValueError("An article bundle requires title exports, an article, a source note and no fixed subfolder")
-        if self.delivery_parent and (self.delivery_subfolder or (self.editorial and self.editorial.separate_longform_folder)):
-            raise ValueError("Choose one product folder, before or after the date")
-        folder = self.delivery_parent or self.delivery_subfolder
-        if folder and (folder.strip() != folder or folder == "退稿" or len(folder.encode()) > 255):
-            raise ValueError("Choose a distinct product folder without surrounding spaces")
+            raise ValueError("An article bundle requires title exports, an article, a source note and no legacy folder")
+        if self.delivery_parent and self.editorial and self.editorial.separate_longform_folder:
+            raise ValueError("Do not combine a product parent with the legacy long-form folder")
+        for folder in (self.delivery_parent, self.delivery_subfolder):
+            if folder and (folder.strip() != folder or folder == "退稿" or len(folder.encode()) > 255):
+                raise ValueError("Choose a distinct product folder without surrounding spaces")
         if self.editorial and self.stage_skills is not None:
             raise ValueError("Use editorial.stage_skills for an editorial product")
         if self.editorial and not self.browser:

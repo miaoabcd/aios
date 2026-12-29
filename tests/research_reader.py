@@ -35,6 +35,14 @@ class ReaderTests(TestCase):
                           "editorial_teams": {"notes": {"writer": "author", "fact_checker": "checker",
                                                           "post_research": {"worker": "scout"}}}}
         self.assertIn("scout", overview_text(view))
+        view.update(product_parents={"notes": "Features"}, product_folders={"notes": "Guides"},
+                    drive={"connected": True, "date_timezone": "UTC"},
+                    editorial_teams={"notes": {"writer": "writer", "fact_checker": "reviewer", "article_bundle": True}})
+        text = overview_text(view)
+        self.assertIn("Features/YYYY-MM-DD/Guides/", text)
+        self.assertNotIn("按标题建目录", text)
+        view["drive"] = {"connected": True}
+        self.assertIn("Features/Guides/", overview_text(view))
 
     def test_navigation_data_only(self):
         self.assertEqual(page_urls({"urls": ["https://example.org", "https://example.org"]}), ["https://example.org"])

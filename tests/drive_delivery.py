@@ -70,6 +70,9 @@ class DocumentTests(WorkspaceTest):
         dest = save_copy(project, delivery, "example.txt", *exports["example.txt"])
         self.assertEqual(dest, "交付/Reports/2026-12-23/A ／ B/example.txt")
         self.assertEqual((project / dest).read_bytes(), b"Hello\n")
+        delivery["delivery_subfolder"] = "Guides"
+        self.assertEqual(article_exports(self.root, set(docs), docs, delivery, self.root), exports)
+        self.assertEqual(delivery["delivery_subfolder"], "Guides")
         _ = (self.root / "sources.md").write_text("tampered")
         with self.assertRaises(RecoveryError):
             _ = article_exports(self.root, set(docs), docs, delivery, self.root)

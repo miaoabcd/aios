@@ -108,11 +108,13 @@ def overview_text(view: Document) -> str:
     products = document(view.get("product_files", {}))
     lines.append(("项目交付品及临时任务文件名：" + "、".join(f"{p}（{'、'.join(cast(list[str], names))}）" for p, names in products.items()))
                  if products else "项目交付品由任务或计划单独指定。")
-    for product, folder in document(view.get("product_folders", {})).items():
-        lines.append(f"• {product}的交付子目录：{folder}")
-    for product, folder in document(view.get("product_parents", {})).items():
-        dated = "/YYYY-MM-DD" if document(view.get("drive", {})).get("date_timezone") else ""
-        lines.append(f"• {product}交付到 {folder}{dated}/")
+    parents = document(view.get("product_parents", {}))
+    folders = document(view.get("product_folders", {}))
+    dated = "YYYY-MM-DD" if document(view.get("drive", {})).get("date_timezone") else None
+    for product in parents | folders:
+        parts = (parents.get(product), dated, folders.get(product))
+        path = "/".join(str(part) for part in parts if part)
+        lines.append(f"• {product}交付到 {path}/")
     if copies := view.get("workspace_copies"):
         lines.append("• 下列成品在 Drive 交付时另存至项目工作区的交付目录：" + "、".join(cast(list[str], copies)))
     for product, skill in document(view.get("pitch_skills", {})).items():
@@ -122,7 +124,8 @@ def overview_text(view: Document) -> str:
         if is_document(scout := staff.get("post_research")):
             lines.append(f"• {product}由 {scout['worker']} 独立调研选题，交给撰稿人核实。")
         if staff.get("article_bundle"):
-            lines.append(f"• {product}通过审核后按标题建目录，随文交付来源说明中的独立文本附件。")
+            layout = "使用指定子目录" if product in folders else "按标题建目录"
+            lines.append(f"• {product}通过审核后{layout}，随文交付来源说明中的独立文本附件。")
         elif staff.get("article_title_filenames"):
             lines.append(f"• {product}交付文件按最终文章标题命名。")
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"

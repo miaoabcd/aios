@@ -416,6 +416,14 @@ class ScheduleTests(ManagementFixture):
         self.assertEqual(board()["run_id"], sent["run_id"])
         self.assertEqual(board()["picked_by"], member.actor.principal)
 
+    def test_product_folders_can_surround_the_date_and_are_both_validated(self):
+        product = ProjectProduct(names=("brief",), files=("brief.md",), instructions="Write a report",
+                                 delivery_parent="Features", delivery_subfolder="Guides")
+        for field in ("delivery_parent", "delivery_subfolder"):
+            for invalid in ("退稿", "Bad ", "界" * 90, "../outside"):
+                with self.assertRaises(ValueError):
+                    _ = ProjectProduct.model_validate({**product.model_dump(), field: invalid})
+
     def test_catalog_freezes_products_and_excludes_questions(self):
         ctl = self.control()
         member, _, _ = self.member()

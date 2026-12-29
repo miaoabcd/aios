@@ -188,6 +188,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         gap_at_start: bool = False,
         separate_folder: bool = False,
         by_title: bool = False,
+        subfolder: str | None = None,
         bundle: bool = False,
         illustrated: bool = False,
         publish_html: bool = False,
@@ -242,6 +243,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             names=("article",),
             workspace_copy=by_title or bool(polish and per_post),
             delivery_parent="Features" if by_title else None,
+            delivery_subfolder=subfolder,
             instructions="Write one post",
             files=(*posts, "sources.md") if per_post else ("article.md", "sources.md"),
             schedule_files=() if per_post else ("article.md", "sources.md"),
@@ -915,7 +917,14 @@ class EditorialRuntimeTests(CollaborationFixture):
         self.assertIn("article.md", final_documents(team.ws.root, team.result(), "files"))
 
     def test_article_bundle_repairs_missing_download_then_archives_approved_version(self):
-        team = self.run_edition(long=True, scheduled=True, by_title=True, bundle=True, publish_html=True)
+        self.check_bundle_delivery(None)
+
+    def test_fixed_section_replaces_title_folder_but_keeps_reviewed_attachments(self):
+        self.check_bundle_delivery("Guides")
+
+    def check_bundle_delivery(self, subfolder: str | None):
+        team = self.run_edition(long=True, scheduled=True, by_title=True, bundle=True, publish_html=True, subfolder=subfolder)
+        section = subfolder or "Two surveys"
         with (
             patch.object(DriveProject, "vault", return_value=Mock(**{"for_handler.return_value": SecretStr(
                 '{"client_id":"fixture","client_secret":"test","refresh_token":"test"}')})),
@@ -926,9 +935,9 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch.object(Drive, "upload") as upload,
         ):
             self.assertTrue(deliver_next(self.db, self.cfg, "p"))
-            self.assertEqual([c.args[1:] for c in parent.call_args_list], [("edition", "Features"), ("day", "Two surveys")])
+            self.assertEqual([c.args[1:] for c in parent.call_args_list], [("edition", "Features"), ("day", section)])
             self.assertEqual(day.call_args.args[1:], ("parent", "2026-12-10"))
-        dest = team.ctx.project / "交付/Features/2026-12-10/Two surveys"
+        dest = team.ctx.project / "交付/Features/2026-12-10" / section
         self.assertEqual((dest / "steps.txt").read_text(), "Check the totals\n")
         self.assertEqual((dest / "Two surveys.md").read_text(), "# Two surveys\ndraft-2")
         self.assertCountEqual([c.args[1:3] for c in upload.call_args_list], [("title", n.name) for n in dest.iterdir()])
