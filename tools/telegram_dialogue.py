@@ -244,6 +244,11 @@ def studio_item(desk: Desk, key: str) -> Document:
             "retry_stage",
             "look_from",
             "preparation_for",
+            "director_work",
+            "director_title",
+            "director_label",
+            "director_version",
+            "director_child",
         )
         if k in item
     }
@@ -425,6 +430,64 @@ def look_intent(row: Document, anchor: Document, items: list[Document]) -> Inten
         raise StudioError("有多份定妆或预演待处理，请回复对应的卡片。")
     return Intent(action="studio", args=f"look {candidates[0]['_id']} {op}")
 
+
+DIRECTOR = """本项目有可直接对话的影片导演。以下规则优先于通用讨论和改稿规则。
+针对作品的构思、比较、创作建议、细节质疑、分析、切换作品或版本，交给导演本人，action=studio，args 只填 library director talk 编号。不要自己猜测画面、音乐或执行结果。
+明确要求本机试剪、重剪、换配乐、调整节奏或同意刚才具体试剪方案，用 library director edit 编号。明确要求根据导演对话做分镜、预演，用 library director plan 编号。仅询问可否修改、只讨论、还不确定时一律用 talk。
+不要在参数里附加用户原话。编号取自 reply_to、director_works 或 studio 的 _id。新构思用 new。优先明确指名的版本，其次本人回复的回执，再次最近相关导演回合的 _id。不要把 director_work 当作最新版本。缺少明确对象请先澄清，不能用 new 剪辑。
+导演的意见和局部修改都保留原件，不要当成退稿。已有开拍、停止、状态、上传、选图、定妆、验收、明确退修、系列和直接制作等操作仍走原流程。"""
+
+
+def director_scope(desk: Desk, row: Document) -> Document:
+    if not desk.library or desk.profile.get("director_chat") is not True or row.get("media"):
+        raise StudioError("请在已开启导演对话的项目中用文字讨论。")
+    return {
+        **desk.scope, "principal_id": desk.ctl.actor.principal,
+        "bot": row["bot_id"], "chat": row["chat"], "epoch": row["dialog_epoch"],
+        "withdrawn": {"$ne": True}, "stop": {"$ne": True},
+        "$or": [
+            {"state": {"$in": ["done", "inspect"]}},
+            {"state": "cancelled", "manual_review": {"$exists": True}},
+        ],
+    }
+
+
+def director_works(desk: Desk, row: Document, reset: Document | None) -> list[Document]:
+    query = director_scope(desk, row)
+    if reset:
+        query["created"] = {"$gt": reset.get("reset_at", time.time())}
+    # Keep older versions reachable even after many intervening discussion turns.
+    catalog: dict[str, Document] = {}
+    for criteria, count in (
+        ({"director_work": {"$exists": True}}, 6),
+        ({"hashes": {"$exists": True}, "image_batch": {"$exists": False},
+          "intermediate": {"$exists": False}}, 24),
+    ):
+        for item in desk.ctl.db.studio_jobs.find({**query, **criteria}, {
+            "director_work": 1, "director_title": 1, "director_version": 1, "director_label": 1,
+            "director_answer": 1, "director_child": 1, "action": 1, "args": 1, "created": 1,
+        }).sort("created", -1).limit(count):
+            catalog[string_field(item, "_id")] = {k: str(v)[:360] for k, v in item.items()}
+    return list(catalog.values())
+
+
+def review_director(desk: Desk, row: Document, args: str) -> tuple[str, str]:
+    query = director_scope(desk, row)
+    prompt = string_field(row, "prompt").strip()
+    parts = args.split(maxsplit=4)
+    discuss = DISCUSS_ONLY.search(prompt) or re.search(
+        r"(?:先别|不要|暂不|不必|无需|不用|禁止)(?:动手|动原版|做预演|试剪|剪辑|剪|改)|只(?:分析|比较|说说|看看)|\b(?:no edits?|do not edit)\b",
+        prompt, re.IGNORECASE,
+    )
+    if (len(parts) != 5 or parts[:2] != ["library", "director"] or parts[2] not in ("talk", "plan", "edit")
+            or parts[4] != prompt or (parts[2] != "talk" and discuss)):
+        raise StudioError("请明确要讨论、预演还是本机试剪。没有修改原片。")
+    if parts[3] == "new":
+        if parts[2] == "edit":
+            raise StudioError("请先指定影片，或回复原版的验收消息。")
+    elif not desk.ctl.db.studio_jobs.find_one({**query, "_id": validate_id(parts[3])}, {"_id": 1}):
+        raise StudioError("当前对话中没有可用的这个版本，请回复自己的作品回执。")
+    return "", ""
 
 def decide(ctl: Control, row: Document) -> Intent:
     project = verify(ctl, row)
@@ -648,8 +711,15 @@ def decide(ctl: Control, row: Document) -> Intent:
         "attachment": row.get("media"),
         "current": row["prompt"],
     }
+    if desk.library and desk.profile.get("director_chat") is True and not row.get("media"):
+        material["rules"] = string_field(material, "rules") + "\n" + DIRECTOR
+        material["director_works"] = director_works(desk, row, reset)
     intent = team.manager.decide(team.ctx.run_id, "public", material, Intent)
     if intent.action == "studio":
+        if intent.args.split()[:2] == ["library", "director"]:
+            if not re.fullmatch(r"library director (talk|edit|plan) (new|[a-f0-9]{16})", intent.args):
+                raise StudioError("导演版本信息不完整，请回复要讨论的作品。")
+            return Intent(action="studio", args=intent.args + " " + string_field(row, "prompt").strip())
         edit = re.fullmatch(r"plan edit ([a-f0-9]{16}) (.+)", intent.args, re.DOTALL)
         if edit:
             linked = [j for j in ([anchor] if anchor else items) if j.get("look_image") == edit[1]
@@ -729,6 +799,8 @@ def review(
         raise PermissionError("Switch projects first")
     if action in READ or action == "answer":
         return "", ""
+    if action == "studio" and args.split()[:2] == ["library", "director"]:
+        return review_director(Desk(ctl, project), row, args)
     if DISCUSS_ONLY.search(str(row.get("prompt", ""))):
         raise StudioError(
             "已按要求停留在讨论阶段，没有执行操作。请告诉我想先比较哪些方案。"

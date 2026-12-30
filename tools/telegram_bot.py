@@ -886,6 +886,8 @@ class Gateway:
                     reply = _command_reply(
                         address, cmd, result, raw=row.get("raw_reply") is True, run=args
                     )
+                    if cmd == "/studio" and args.startswith("library director ") and not row.get("raw_reply"):
+                        reply = respond("已交给导演。完成后会在这里回复，原版保留。")
                     if cmd == "/studio" and not row.get("raw_reply") and args.startswith("show "):
                         desk = Desk(ctl, project)
                         self.recovery_card(desk, desk.find(args[5:].strip()), chat, reply)
@@ -3012,6 +3014,9 @@ class Gateway:
                     reply: Document = _command_reply(
                         {"chat_id": chat}, "/studio", receipt(row)
                     )
+                    if row.get("director_answer") and not row.get("master") and row["state"] == "done":
+                        reply = _command_reply({"chat_id": chat}, "/studio", f"{row['detail']}\n{row['director_answer']}")
+                        reply["link_preview_options"] = {"is_disabled": True}
                     if row.get("kind") == "look_review" and row["state"] == "done" and not row.get("look_next"):
                         self.look_controls(reply, key, numbers=look_numbers(row))
                     if card := self.board_confirmation(desk, row, chat):
@@ -3054,7 +3059,10 @@ class Gateway:
                         reply = {
                             "chat_id": chat,
                             "method": "sendMessage",
-                            "text": receipt(row)[:1900],
+                            "text": receipt(row)[:1900] + (
+                                "\n\n想保留本版再讨论或试剪，请切到本项目后直接回复这条消息。选择「提出修改」并提交意见会结束本版。"
+                                if desk.profile.get("director_chat") is True else ""
+                            ),
                             "link_preview_options": {"is_disabled": True},
                             "reply_markup": {
                                 "inline_keyboard": [

@@ -240,6 +240,83 @@ class ConversationTests(ManagementFixture):
         gateway.enable_dialogue()
         return gateway
 
+    def test_director_uses_original_prompt_and_owner_only_catalog(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(98831)
+        desk = Desk(g.control(711), "p")
+        _ = self.db.studio_profiles.update_one({"_id": desk.key}, {"$set": {"director_chat": True}})
+        root = desk.submit("library list", "work", chat=711, bot=98831)
+        ident = str(root["_id"])
+        _ = self.db.studio_jobs.update_one({"_id": ident}, {"$set": {
+            "state": "done", "director_work": ident, "director_title": "五猫舞会",
+            "director_version": ident, "director_label": "康康舞曲",
+        }})
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 22}),
+            patch.object(ModelManager, "decide", return_value=Intent(
+                action="studio", args=f"library director talk {ident}"
+            )) as model,
+        ):
+            g.message(message(711, 1, "回到五猫舞会，只讨论节奏，别改动"))
+            self.assertTrue(g.dialogue_next())
+            material = cast(Document, model.call_args.args[2])
+            self.assertIn("五猫舞会", str(material.get("director_works")))
+            turn = self.db.studio_jobs.find_one({"bot":98831, "chat": 711, "args": {"$regex": "^director "}})
+            assert turn
+            self.assertEqual(turn["args"], f"director talk {ident} 回到五猫舞会，只讨论节奏，别改动")
+            g.message(message(712, 2, "请分析导演版本"))
+            self.assertTrue(g.dialogue_next())
+            self.assertNotIn("五猫舞会", str(cast(Document, model.call_args.args[2]).get("director_works")))
+            self.assertFalse(self.db.studio_jobs.find_one({"bot":98831, "chat": 712}))
+            model.return_value = Intent(action="studio", args=f"library director edit {ident}")
+            g.message(message(711, 3, "先不要修改，解释一下"))
+            self.assertTrue(g.dialogue_next())
+            self.assertFalse(self.db.studio_jobs.find_one({"bot":98831, "args": {"$regex": "^director edit"}}))
+            g.message(message(711, 4, "用这版剪一下，保留原画面"))
+            self.assertTrue(g.dialogue_next())
+            self.assertTrue(self.db.studio_jobs.find_one({"bot":98831, "args": f"director edit {ident} 用这版剪一下，保留原画面"}))
+            g.message(message(711, 5, "用这版剪一下，保留原画面"))
+            model.return_value = Intent(action="studio", args=f"library director edit {ident} 自行添加的话")
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(self.db.studio_jobs.count_documents({"bot":98831, "args": {"$regex": "^director edit"}}), 1)
+
+    def test_director_direct_reply_after_restart_and_opt_in(self):
+        from tools.telegram_dialogue import Intent
+
+        g = self.gateway(9879)
+        desk = Desk(g.control(711), "p")
+        with (
+            patch.object(g.bot, "call", return_value={"message_id": 30}),
+            patch.object(ModelManager, "decide", return_value=Intent(
+                action="studio", args="library director talk new"
+            )) as model,
+        ):
+            g.message(message(711, 1, "和导演聊聊"))
+            self.assertTrue(g.dialogue_next())
+            self.assertFalse(self.db.studio_jobs.find_one({"bot":9879, "chat": 711}))
+            _ = self.db.studio_profiles.update_one({"_id": desk.key}, {"$set": {"director_chat": True}})
+            job = desk.submit("library director talk new 跳舞", "dance", chat=711, bot=9879)
+            ident = str(job["_id"])
+            _ = self.db.studio_jobs.update_one({"_id": ident}, {"$set": {
+                "state": "done", "notify": True, "detail": "导演 · 跳舞", "director_title": "跳舞",
+                "director_work": ident, "director_answer": "先让两只猫对视", "text": "先让两只猫对视",
+            }})
+            g.send_studio_results()
+            g = self.restart(g)
+            update = message(711, 31, "好，就按这个做预演，不开拍")
+            document(update["message"])["reply_to_message"] = {"message_id": 30, "from": {"id": 9879}}
+            model.return_value = Intent(action="studio", args=f"library director plan {ident}")
+            g.message(update)
+            self.assertTrue(g.dialogue_next())
+            self.assertIn("先让两只猫对视", str(cast(Document, model.call_args.args[2])["reply_to"]))
+            self.assertTrue(self.db.studio_jobs.find_one({"bot":9879, "args": {"$regex": "^director plan "}}))
+            _ = self.db.studio_jobs.update_one({"_id": ident}, {"$set": {"withdrawn": True}})
+            g.message(message(711, 32, "继续"))
+            self.assertTrue(g.dialogue_next())
+            self.assertEqual(self.db.studio_jobs.count_documents({"bot":9879, "args": {"$regex": "^director plan "}}), 1)
+            self.assertFalse(self.db.studio_jobs.find_one({"bot":9879, "action": "render"}))
+
     def test_discussion_followup_and_isolation(self):
         from tools.telegram_dialogue import Intent
 
