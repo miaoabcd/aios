@@ -28,13 +28,21 @@ class ReaderTests(TestCase):
         server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
         base = "https://example.org/"
         leads: list[Document] = [{"event":f"News {n}","source":base+str(n),"signal":"Trend","signal_url":base+"rank"} for n in range(17)]
+        leads[0]["event"] = ("Example ended a previously undisclosed fraud-prevention test on River Desktop in 2026 "
+                              "after outside developers discovered device scans affecting students with legacy laptops "
+                              "running insecure versions across multiple university networks.")
+        leads[1]["event"] = "Example launched a new public fraud-prevention feature on River Desktop to limit device data collection."
+        duplicate = {**leads[0], "event": ("Example turned off a previously undisclosed cybersecurity fraud prevention test "
+                     "on River Desktop in 2026 after researchers revealed device scanning targeting students attending remote "
+                     "courses using home computers without informed consent. Customers requested full refunds."),
+                     "source": base + "other"}
         with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
-            "core.research_reader.read_pages",return_value={base+str(x):"read" for x in [*range(17),"rank"]}
+            "core.research_reader.read_pages",return_value={base+str(x):"read" for x in [*range(17),"rank","other"]}
         ) as fetch:
             job = Path(tmp)
             output = CommandOutput(0,job/"out",job/"err")
             turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in
-                                ({"urls":[base+"rank"]},{"events":leads[:8]},{"events":leads[7:]})]
+                                ({"urls":[base+"rank"]},{"events":leads[:8]},{"events":[duplicate,*leads[7:]]})]
             result = read_research(registry,"reader",server,job,120,
                 {"stage":"post_research","minimum":10,"project_signals":[{"url":base+"supplement"}],
                  "feed_minimum":1,"include_all":True},

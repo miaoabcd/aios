@@ -20,7 +20,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field, TypeAdapter, model_validator
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 from core import post_signals
 from core.agent_registry import Registry, WorkerBlocked
@@ -43,6 +43,7 @@ from core.model_manager import ModelManager
 from core.native_login import WorkerLoginRequired
 from core.project_budget import ProjectBudget
 from core.project_overview import project_overview
+from core.project_permissions import session_permissions
 from core.project_products import (
     ArticleReviewRounds,
     PostResearch,
@@ -167,6 +168,55 @@ def polished_posts(raw: str, texts: dict[str, str], summary: str, linked: bool) 
     ]))
 
 
+class _WorkerSleep(RuntimeError):
+    """The CLI began a sleep tool call during a time-sensitive writing turn."""
+
+
+class _PostInterrupted(RecoveryError):
+    """A read-only post turn was stopped before producing any handoff."""
+
+    def __init__(self, reason: str, retry: bool):
+        super().__init__(reason)
+        self.retry: bool = retry
+
+
+def _public_post_browser(resource: str, tools: dict[str, StdioTool]) -> bool:
+    """Keep first-visit approvals and authenticated sessions on their normal path."""
+    key = resource.replace(":", "-", 1)
+    if tools.keys() != {key}:
+        return False
+    args = tools[key].args
+    if "tools.browser.server" not in args or {"--display", "--persistent"}.intersection(args):
+        return False
+    root = "--permission-root" if "--permission-root" in args else "--resource-root"
+    if root not in args or "--permission-project" not in args:
+        return False
+    with session_permissions(Path(args[args.index(root) + 1]), args[args.index("--permission-project") + 1]) as grants:
+        sites = grants.browsers.get(resource)
+        return sites is not None and sites.public_web
+
+
+def _check_post_wait(logs: Path, offsets: dict[Path, int]) -> None:
+    """Only consume complete CLI events for this attempt, never search page text."""
+    for stream in logs.glob("codex-*/stdout.jsonl"):
+        with stream.open("rb") as source:
+            _ = source.seek(offsets.get(stream, 0))
+            for line in source:
+                if not line.endswith(b"\n"):
+                    break
+                offsets[stream] = source.tell()
+                if b'"sleep"' not in line:
+                    continue
+                try:
+                    event = load_document(line)
+                except ValueError:
+                    continue
+                item = event.get("item")
+                if (event.get("type") == "item.started" and is_document(item)
+                        and item.get("type") == "tool_call" and item.get("tool") == "sleep"):
+                    raise _WorkerSleep
+
+
 class PolishFailed(RuntimeError):
     """A tool-free copy edit failed definitively, with no external effects to reconcile."""
 
@@ -269,6 +319,7 @@ class StepState(TypedDict):
     status: str
     last: list[str]
     evidence: list[str]
+    post_interruption: NotRequired[str]
 
 
 def _round_limit(row: Document, req: TeamRequest) -> int:
@@ -924,7 +975,8 @@ class Collaboration:
         post = next((p for p in posts if p["slot"] == slot and p["verdict"] == "revise"), None)
         if not post:
             raise ProductConflict("请选择审核未通过的短帖编号。")
-        number = max(int(stage.split("-")[-1]) for stage in evidence) + 1
+        number = max(int(str(report.get("interrupted_round", 0))),
+                     max(int(stage.split("-")[-1]) for stage in evidence)) + 1
         updates: Document = {"post_retry_ids." + command_key: slot, "queue": {"state": "queued", "created": time.time()},
                              "post_retry": {"round": number, "command": command_id, "filename": post["filename"],
                                             "inputs": [post["draft"], post["review"]], "evidence": evidence}}
@@ -987,6 +1039,8 @@ class Collaboration:
             items = self.final_posts(row, proofs)
             passed = sum(p["verdict"] == "pass" for p in items)
             report: Document = {"post_reviews": items, "summary": f"短帖审核完成，{passed}/{len(items)} 篇通过。"}
+            if isinstance(notice := document(row.get("report", {})).get("post_interruption"), str):
+                report.update(post_interruption=notice, summary=str(report["summary"]) + " " + notice)
             configured = document(document(row.get("editorial_settings", {})).get("post_research", {}))
             if isinstance(minimum := configured.get("feed_minimum"),int):
                 signals = TypeAdapter(list[Document]).validate_python(row.get("post_signals", []))
@@ -1539,9 +1593,11 @@ class Collaboration:
             skill: (ROOT / "skills" / skill / "SKILL.md").read_text()
             for skill in skills
         }
-        parked = self.db.executions.find_one({"_id": ident, "state": {"$in": ["waiting_site", "waiting_login", "waiting_research"]}})
+        parked = self.db.executions.find_one({"_id": ident, "state": {"$in": [
+            "waiting_site", "waiting_login", "waiting_research", "waiting_revision"
+        ]}})
         attempt = 1
-        if parked and parked["state"] in ("waiting_login", "waiting_research"):
+        if parked and parked["state"] in ("waiting_login", "waiting_research", "waiting_revision"):
             attempt = TypeAdapter(int).validate_python(parked["attempt"], strict=True) + 1
         elif parked:
             previous = document(parked["site"])
@@ -1566,6 +1622,17 @@ class Collaboration:
             else {}
         )
         agent_tools = {key: audited(servers[key], path) for key, path in audits.items()}
+        read_only_post = (
+            per_post and editorial and req.data_class == "public" and not req.account_reads
+            and not document(row["queue_spec"]).get("reuse_sessions")
+            and len(req.resources) == 1 and req.resources[0].startswith("browser:")
+            and (bool(polish) or _public_post_browser(req.resources[0], agent_tools))
+        )
+        if read_only_post:
+            agent_tools = {key: StdioTool(tool.command, (*tool.args, "--research-only"), tool.env)
+                           for key, tool in agent_tools.items()}
+        elif parked and parked["state"] == "waiting_revision":
+            raise RecoveryError("Post retry requires the original isolated public browser")
         declares = (editorial and stage.startswith("draft-")) or ("drive_delivery" in row and (
             producing_stage(row["mode"], role, stage)
             or (row["mode"] == "study" and (stage == "browse" or stage.startswith("branch-")))
@@ -1725,7 +1792,18 @@ class Collaboration:
                         + guide + str(material["role_guide"])
                     )
                 activation = library.require(polish.skill, polish.sha256) if polish else library.activate(selected)
-                with activation, monitor_cancellation(lambda: self._check(lease)):
+                logs = self.ws.root / "logs"
+                offsets: dict[Path, int] = {}
+                if read_only_post:
+                    logs /= turn_name
+                    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+                def check_turn() -> None:
+                    self._check(lease)
+                    if read_only_post:
+                        _check_post_wait(logs, offsets)
+
+                with activation, monitor_cancellation(check_turn):
                     project_skills = active_skills.get()
                     if polish and per_post:
                         limit = f" Stay within {post_limit} {'X-weighted ' if linked_limit else ''}characters per body." if post_limit else ""
@@ -1777,11 +1855,19 @@ class Collaboration:
                         comparisons["available"] = list(links)
                     if project_skills:
                         material["project_skills"] = project_skills.guides
+                    if per_post and not polish:
+                        material["execution_time_utc"] = datetime.now(timezone.utc).isoformat()
+                        material["role_guide"] = str(material["role_guide"]) + (
+                            " Never wait, sleep or poll for a future update, even if feedback requests it. "
+                            "Use only evidence available now. If a closing figure is unavailable, use a verified "
+                            "timestamped observation or omit the figure. Do not require a future event for approval. "
+                            "Keep the same story. Flag only the specific post if the claim cannot be supported."
+                        )
                     reply = run_turn(
                         agent,
                         json.dumps(material, ensure_ascii=False),
                         work,
-                        self.ws.root / "logs",
+                        logs,
                         self.ctx.worker_path,
                         self.timeout,
                         model,
@@ -1805,6 +1891,24 @@ class Collaboration:
                 ).matched_count:
                     raise RecoveryError("Lost execution lease before login recovery") from None
                 raise
+            except (_WorkerSleep, subprocess.TimeoutExpired) as exc:
+                park_requested_site()
+                if not read_only_post:
+                    raise
+                self._check(lease)
+                if any(work.iterdir()) if polish else bool(self.ws.git(work, "status", "--porcelain")):
+                    raise RecoveryError("Unexpected change during interrupted post turn") from exc
+                retry_sleep = isinstance(exc, _WorkerSleep) and not (parked or {}).get("sleep_retried")
+                reason = "主动等待已终止" if isinstance(exc, _WorkerSleep) else "超时"
+                update: Document = {"state": "waiting_revision" if retry_sleep else "failed"}
+                if retry_sleep:
+                    update["sleep_retried"] = True
+                if not self.db.executions.update_one(
+                    {"_id": ident, "state": "started", **lease.stage_filter()},
+                    {"$set": update, "$push": {"interruptions": {"attempt": attempt, "reason": reason, "at": time.time()}}},
+                ).matched_count:
+                    raise RecoveryError("Lost lease before recording post interruption") from exc
+                raise _PostInterrupted(reason, retry_sleep) from exc
             except (ValueError, OSError, subprocess.SubprocessError):
                 park_requested_site()
                 raise
@@ -2074,9 +2178,27 @@ class Collaboration:
                 )
 
         def perform(role: Role, stage: str, s: StepState) -> StepState:
-            item = self.turn(
-                lease, row, req, role, stage, s["revision"], s["last"], servers
-            )
+            while True:
+                try:
+                    item = self.turn(lease, row, req, role, stage, s["revision"], s["last"], servers)
+                    break
+                except (_PostInterrupted, PolishFailed) as exc:
+                    if isinstance(exc, _PostInterrupted) and exc.retry:
+                        continue
+                    reviewed = [i for i, name in enumerate(s["evidence"]) if name.startswith("fact-check-posts-")]
+                    if not per_post or not reviewed:
+                        raise
+                    self._check(lease)
+                    evidence = s["evidence"][:reviewed[-1] + 1]
+                    _ = self.final_posts(row, [self.proof(name) for name in evidence])
+                    if isinstance(exc, PolishFailed) and not self.db.executions.update_one(
+                        {"_id": self.ctx.run_id + "/" + exc.stage, "state": "started", **lease.stage_filter()},
+                        {"$set": {"state": "failed", "reason": str(exc)}},
+                    ).matched_count:
+                        raise RecoveryError("Lost lease before recording failed post polish") from exc
+                    step = "复审" if role == "researcher" else "润色" if stage.startswith("draft-polished-") else "返修"
+                    return {**s, "last": [evidence[-1]], "evidence": evidence, "status": "completed",
+                            "post_interruption": f"第 {s['round']} 轮{step}{exc}。沿用上轮逐篇审核结果，未审核的改稿不交付。"}
             deliver(item)
             return {
                 **s,
@@ -2168,6 +2290,8 @@ class Collaboration:
         round_limit = _round_limit(row, req)
 
         def decisions(s: StepState) -> Literal["pass", "repair", "stop"]:
+            if s.get("post_interruption"):
+                return "stop"
             info = self.proof(s["last"][0])
             test = info["controller_test"]
             if info.get("evidence_exhausted"):
@@ -2211,6 +2335,8 @@ class Collaboration:
                     originals = draft_texts(self.ws.root, self.proof(s["last"][0]))
                     if any(not source_note(n) for n in originals):
                         s = perform("operator", f"draft-polished-{s['round']}", s)
+                        if s.get("post_interruption"):
+                            return s
                 if "article_review_rounds" in row and s["round"] > 1:
                     s = {**s, "last": [*s["last"], f"fact-check-{s['round'] - 1}"]}
                 return perform("researcher", check_prefix + str(s["round"]), s)
@@ -2219,7 +2345,11 @@ class Collaboration:
             _ = graph.add_node("repair", repair)
             _ = graph.add_node("stop", stop)
             _ = graph.add_edge(START, "draft")
-            _ = graph.add_edge("draft", "check")
+            if per_post:
+                _ = graph.add_conditional_edges("draft", lambda s: "stop" if s.get("post_interruption") else "check",
+                                                {"stop": "stop", "check": "check"})
+            else:
+                _ = graph.add_edge("draft", "check")
             approved = END
             if "architect" in assignments:
                 approved = "artwork"
@@ -2352,6 +2482,8 @@ class Collaboration:
             )
         state = TypeAdapter(StepState).validate_python(values)
         report: Document = {"evidence": state["evidence"]}
+        if notice := state.get("post_interruption"):
+            report.update(post_interruption=notice, interrupted_round=state["round"])
         if mode in ("study", "editorial"):
             stage = state["last"][0]
             report["decision_stage"] = stage

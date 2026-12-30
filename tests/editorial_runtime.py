@@ -16,8 +16,10 @@ from playwright.sync_api import sync_playwright
 from pydantic import SecretStr
 
 from core.agent_registry import Registry
+from core.cancellation import cancellation_check
 from core.documents import Document, document, load_document, string_field
 from core.google_drive import Drive, DriveError, DriveProject, OAuthGrant
+from core.project_permissions import PermissionEdit, project_permissions
 from core.project_products import (
     EditorialTeam,
     PostResearch,
@@ -200,6 +202,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         signals: bool = False,
         resume_research: bool = False,
         overflow: int = 0,
+        interruption: str = "",
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -213,6 +216,13 @@ class EditorialRuntimeTests(CollaborationFixture):
             }
         }
         _ = (self.root / "controller.json").write_text(json.dumps(raw))
+        if interruption:
+            defaults = self.cfg.gui_permissions("p")
+            current = project_permissions(self.cfg.resource_root, "p", defaults, None)
+            current.permissions.browsers["browser:alpha"] = defaults.browsers["browser:alpha"].model_copy(
+                update={"public_web": True})
+            _ = project_permissions(self.cfg.resource_root, "p", defaults,
+                                    PermissionEdit(revision=current.revision, permissions=current.permissions))
         policy = self.policy()
         policy.agents["claude-2"] = policy.agents["claude"].model_copy(
             update={"home": self.root / "art"}
@@ -337,6 +347,28 @@ class EditorialRuntimeTests(CollaborationFixture):
             material = load_document(prompt)
             stage = string_field(material, "stage")
             stages.append(stage)
+            if per_post and tools:
+                self.assertEqual("--research-only" in next(iter(tools.values())).args, bool(interruption))
+            if interruption == "review_timeout" and stage == "fact-check-posts-2":
+                raise subprocess.TimeoutExpired("reviewer", 1800)
+            if interruption == "timeout" and stage == "draft-2":
+                raise subprocess.TimeoutExpired("writer", 1800)
+            if stage == "draft-2" and (interruption == "sleep_twice" or
+                                       (interruption == "sleep" and stages.count(stage) == 1)):
+                self.assertLessEqual(stages.count(stage), 2)
+                stream = logs / "codex-test" / "stdout.jsonl"
+                stream.parent.mkdir(parents=True, exist_ok=True)
+                check = cancellation_check.get()
+                assert check is not None
+                event = {"type": "item.started", "item": {"type": "tool_call", "tool": "sleep"}}
+                _ = stream.write_text(json.dumps({"message": event}) + "\n" + json.dumps(event)[:-1])
+                check()
+                with stream.open("a") as out:
+                    _ = out.write("}\n")
+                check()
+                self.fail("a real worker sleep must interrupt the attempt")
+            if interruption and not stage.startswith("draft-polished-"):
+                self.assertIn("Never wait", string_field(material, "role_guide"))
             if signals and not stage.startswith("draft-polished-"):
                 self.assertEqual(len(cast(list[Document], material["project_signals"])),2)
             if scout:
@@ -366,6 +398,8 @@ class EditorialRuntimeTests(CollaborationFixture):
                         items[1] = items[0]
                     output = logs / (stage + "-output")
                     _ = output.write_text(json.dumps({"posts": items[::-1]}))
+                    if interruption == "polish" and stage == "draft-polished-2":
+                        return WorkerReply(CommandOutput(1, output, output), "process_failed")
                     return WorkerReply(CommandOutput(0, output, output), "completed", output.read_text())
                 body = string_field(material, "article")
                 self.assertTrue(body.endswith(stage.replace("draft-polished-", "draft-")))
@@ -565,6 +599,15 @@ class EditorialRuntimeTests(CollaborationFixture):
                 refresh.assert_not_called()
             if per_post:
                 first = team.result()
+                if interruption == "timeout":
+                    self.assertIn("第 2 轮返修超时", readable("/result", first))
+                if interruption == "sleep_twice":
+                    self.assertIn("主动等待已终止", readable("/result", first))
+                if interruption == "polish":
+                    self.assertIn("第 2 轮润色", readable("/result", first))
+                if interruption == "review_timeout":
+                    self.assertIn("第 2 轮复审超时", readable("/result", first))
+                    self.assertTrue(all(p["draft"] == reviewed_stage(1) for p in cast(list[Document], first["post_reviews"])))
                 self.assertIn(f"{len(posts) - 1}/{len(posts)} 篇通过", readable("/result", first))
                 ids = list("abcdefghijklmnopqrstuvwxyz"[:len(posts)])
                 with (
@@ -607,13 +650,40 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertIn(f"{len(posts)}/{len(posts)} 篇通过", readable("/result", final))
                 self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])],
                                  [reviewed_stage(3 if name == "four.md" else 1) for name in posts])
-                self.assertEqual(stages, [stage for i in range(1, 4) for stage in
-                                         dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-posts-{i}"])])
+                expected_stages = [stage for i in range(1, 4) for stage in
+                                   dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-posts-{i}"])]
+                if interruption in ("timeout", "sleep_twice"):
+                    expected_stages = expected_stages[:4] + expected_stages[-3:]
+                if interruption == "polish":
+                    expected_stages.remove("fact-check-posts-2")
+                if interruption in ("sleep", "sleep_twice"):
+                    expected_stages.insert(3, "draft-2")
+                self.assertEqual(stages, expected_stages)
                 return team
         last = pass_at if passes else 1 if gap_at_start else effective_rounds
         expected = [name for i in range(1, last + 1) for name in dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-{i}"])]
         self.assertEqual(stages, expected + ([f"artwork-{last}"] if long and passes else []))
         return team
+
+    def test_revision_timeout_delivers_previous_approvals_and_allows_targeted_retry(self):
+        _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="timeout")
+
+    def test_worker_sleep_restarts_only_affected_revision(self):
+        _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="sleep")
+
+    def test_interrupted_review_excludes_even_the_polished_unreviewed_revision(self):
+        _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="review_timeout")
+
+    def test_repeated_sleep_is_bounded_and_preserves_previous_approvals(self):
+        _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="sleep_twice")
+
+    def test_failed_revision_polish_only_publishes_previously_reviewed_files(self):
+        _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="polish")
 
     def test_browser_refresh_between_draft_polish_and_independent_review(self):
         _ = self.run_edition(long=True, polish="required", expire_checks=True)
