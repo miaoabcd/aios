@@ -155,6 +155,7 @@ def indexes(db: Database[Document]) -> None:
     _ = db.editorial_ballots.create_index("selection_notify_at", sparse=True)
     _ = db.editorial_ballots.create_index([("series_key", 1), ("day", -1)], sparse=True)
     _ = db.workflow_runs.create_index([("series_episode.key", 1), ("series_episode.number", -1)], sparse=True)
+    _ = db.project_schedules.create_index("failure_notice.next", sparse=True)
     _ = db.project_schedules.create_index([("enabled", 1), ("next_at", 1), ("_id", 1)])
     _ = db.project_schedules.create_index(
         [("principal_id", 1), ("project_id", 1), ("workspace", 1), ("name", 1)],
@@ -203,10 +204,13 @@ def _view(row: Document) -> Document:
 
 
 def _pause_schedule(rows: Collection[Document], key: str, reason: str) -> Document:
+    changes: Document = {"enabled": False, "next_at": None, "paused_reason": reason}
+    if reason in ("invalid_schedule", "access_revoked"):
+        changes["failure_notice"] = {"status": reason, "next": 0, "day": str(time.time_ns())}
     saved = rows.find_one_and_update(
         {"_id": key},
         {
-            "$set": {"enabled": False, "next_at": None, "paused_reason": reason},
+            "$set": changes,
             "$unset": {"pending_at": ""},
         },
         return_document=ReturnDocument.AFTER,
@@ -638,6 +642,8 @@ def _fire(
             {
                 "$set": {
                     "last": last,
+                    **({"failure_notice": {**last, "next": 0}}
+                       if last["status"] in ("policy_denied", "budget_denied", "submission_refused") else {}),
                     "next_at": spec.occurrence(
                         max(now, int(time.time())), future=True, omit_day=day
                     ),

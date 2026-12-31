@@ -124,14 +124,21 @@ class Session:
 
     def find(self, client: str, turn: str | None) -> Document | None:
         # Never infer ownership from the most recent turn, prompt text or timestamp.
-        page = self.call("thread/turns/list", {"limit": 8, "itemsView": "summary", "deferImages": True})
-        for row in ROWS.validate_python(page["data"]):
-            if turn and row["id"] != turn:
-                continue
-            users = [i for i in ROWS.validate_python(row["items"]) if i["type"] == "userMessage"]
-            if users and users[0].get("clientId") == client:
-                return row
-        return None
+        params: Document = {"limit": 8, "itemsView": "summary", "deferImages": True}
+        seen: set[str] = set()
+        while True:
+            page = self.call("thread/turns/list", params.copy())
+            for row in ROWS.validate_python(page["data"]):
+                if turn and row["id"] != turn:
+                    continue
+                users = [i for i in ROWS.validate_python(row["items"]) if i["type"] == "userMessage"]
+                if users and users[0].get("clientId") == client:
+                    return row
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                return None
+            seen.add(cursor)
+            params["cursor"] = cursor
 
 
 def final_text(turn: Document, answers: tuple[str, ...] = ()) -> str:

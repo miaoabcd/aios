@@ -27,7 +27,7 @@ from tests.dispatch_runtime import message
 from tests.project_skills import GUIDE
 from tests.team_runtime import CollaborationFixture
 from tools.dispatch import plan_next
-from tools.telegram_bot import Bot, BotRateLimited, Gateway
+from tools.telegram_bot import Bot, BotRateLimited, BotRefused, Gateway
 from tools.telegram_text import raw_request
 from workflows.collaboration import Collaboration
 from workflows.verification import RecoveryError
@@ -49,6 +49,114 @@ class TelegramDeliveryTests(ManagementFixture):
             {"_id": gateway.delivery_id(f"{bot_id}/711/1"), "status": "SENT", "message_id": 99}
         )
         return req
+
+    def test_drive_pending_does_not_close_watcher_or_claim_success(self):
+        gateway = self.gateway(984)
+        req = self.job(gateway)
+        run = self.control().context("p", req).run_id
+        _ = self.db.workflow_runs.insert_one({"_id": run, "queue": {"state": "done", "outcome": "completed"}})
+        result: Document = {"status":"completed", "google_drive":{"state":"retry"}}
+        with (patch.object(Collaboration, "result", return_value=result),
+              patch.object(gateway.bot, "call", return_value={"message_id": 7}) as send):
+            gateway.refresh()
+            self.assertFalse((self.db.bot_jobs.find_one({"_id":req}) or {}).get("done"))
+            result["google_drive"] = {"state": "needs_authorization"}
+            _ = self.db.bot_jobs.update_one({"_id":req}, {"$unset":{"next_check":""}})
+            gateway.refresh()
+            self.assertIn("授权", str(send.call_args))
+            self.assertNotIn("任务已完成", str(send.call_args))
+            self.assertFalse((self.db.bot_jobs.find_one({"_id":req}) or {}).get("done"))
+            result["google_drive"] = {"state":"uploaded","files":[{"url":"https://example.org/report"}]}
+            _ = self.db.bot_jobs.update_one({"_id":req}, {"$unset":{"next_check":""}})
+            gateway.refresh()
+            self.assertIn("example.org/report", str(send.call_args))
+            self.assertTrue((self.db.bot_jobs.find_one({"_id":req}) or {}).get("done"))
+
+    def test_quiet_verification_alert_only_once_then_recovers(self):
+        gateway = self.gateway(985)
+        req = self.job(gateway)
+        run = self.control().context("p", req).run_id
+        _ = self.db.workflow_runs.insert_one({"_id": run, "queue": {"state":"done","outcome":"completed"}})
+        _ = self.db.bot_jobs.update_one({"_id":req},{"$set":{"final_only":True,"verification_failures":8}})
+        with patch.object(Collaboration,"result",side_effect=[ValueError(),ValueError(),{"status":"completed","summary":"verified"}]), patch.object(
+                gateway.bot, "call", return_value={"message_id":7}) as send:
+            for expected in (1,1,2):
+                _ = self.db.bot_jobs.update_one({"_id":req}, {"$unset":{"next_check":""}})
+                gateway.refresh()
+                self.assertEqual(send.call_count, expected)
+            self.assertIn("verified", str(send.call_args))
+
+    def test_studio_card_error_retries_without_dropping_receipt(self):
+        gateway = self.gateway(986)
+        key = "b"*16
+        ws = ProjectWorkers.key("p", self.control().context("p").project)
+        _ = self.db.studio_profiles.insert_one({"_id":ws})
+        self.addCleanup(self.db.studio_profiles.delete_one, {"_id":ws})
+        _ = self.db.studio_jobs.insert_one({"_id":key,"state":"done","bot":986,"chat":711,"project_id":"p",
+                                             "principal_id":self.control().actor.principal,"action":"plan","workspace":ws,"notify":True})
+        self.addCleanup(self.db.studio_jobs.delete_one, {"_id":key})
+        with patch("tools.telegram_bot.receipt", side_effect=ValueError("malformed")):
+            gateway.send_studio_results()
+        row = self.db.studio_jobs.find_one({"_id":key}) or {}
+        self.assertTrue(row.get("notify"))
+        self.assertIn("notify_after", row)
+
+    def test_explicit_card_refusal_falls_back_once_but_unknown_send_never_replays(self):
+        gateway = self.gateway(989)
+        ws = ProjectWorkers.key("p", self.control().context("p").project)
+        _ = self.db.studio_profiles.insert_one({"_id":ws})
+        self.addCleanup(self.db.studio_profiles.delete_one, {"_id":ws})
+        for key, failure in (("7" * 16, BotRefused()), ("8" * 16, ValueError("uncertain"))):
+            _ = self.db.studio_jobs.insert_one({"_id":key, "bot":989, "chat":711, "project_id":"p",
+                "principal_id":self.control().actor.principal, "workspace":ws, "action":"plan",
+                "state":"done", "notify":True})
+            self.addCleanup(self.db.studio_jobs.delete_one, {"_id":key})
+            with patch.object(gateway.bot, "call", side_effect=[failure, {"message_id":7}]) as send:
+                gateway.send_studio_results()
+                gateway.send_studio_results()
+                if isinstance(failure, BotRefused):
+                    self.assertEqual(send.call_count, 2)
+                    self.assertIn("/studio show " + key, str(send.call_args))
+                else:
+                    send.assert_called_once()
+
+    def test_studio_release_alert_and_final_receipt_are_distinct(self):
+        gateway = self.gateway(988)
+        key = "e" * 16
+        ws = ProjectWorkers.key("p", self.control().context("p").project)
+        _ = self.db.studio_profiles.insert_one({"_id":ws})
+        self.addCleanup(self.db.studio_profiles.delete_one, {"_id":ws})
+        _ = self.db.studio_jobs.insert_one({"_id":key, "bot":988, "chat":711, "project_id":"p",
+            "principal_id":self.control().actor.principal, "workspace":ws, "action":"render",
+            "state":"releasing", "gpu_quarantine":True, "detail":"待核对", "notify":True})
+        self.addCleanup(self.db.studio_jobs.delete_one, {"_id":key})
+        with patch.object(gateway.bot, "call", return_value={"message_id":3}) as send:
+            gateway.send_studio_results()
+            self.assertIn("待核对", str(send.call_args))
+            _ = self.db.studio_jobs.update_one({"_id":key}, {"$set":{
+                "gpu_quarantine":False,"state":"cancelled","notify":True,"detail":"已确认回收"}})
+            gateway.send_studio_results()
+            gateway.send_studio_results()
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("已确认回收", str(send.call_args))
+
+    def test_schedule_refusal_is_not_silent_and_only_alerts_owner(self):
+        gateway = self.gateway(927, Identity(principal="outsider", projects=frozenset({"p"})))
+        ctl = gateway.control(712)
+        _ = schedule(ctl, "p", "refused", DailySchedule.model_validate({
+            "local_time": "07:00", "timezone": "Australia/Sydney", "task": {"objective": "private draft"},
+        }))
+        self.addCleanup(self.db.project_schedules.delete_one, {"name":"refused"})
+        _ = self.db.project_schedules.update_one({"name":"refused"}, {"$set":{"next_at":1}})
+        with patch("core.control.Control.submit", side_effect=ValueError("private")):
+            self.assertTrue(fire_due(self.db, ctl.cfg, ctl.policy, gateway.access))
+        with patch.object(gateway.bot, "call", return_value={"message_id": 5}) as send:
+            gateway.refresh()
+            gateway.refresh()
+            send.assert_called_once()
+            self.assertIn("712", str(send.call_args))
+            self.assertIn("未能提交", str(send.call_args))
+            self.assertNotIn("private", str(send.call_args))
 
     def test_login_failure_pauses_scheduled_planning_and_only_alerts_admin_once(self):
         member = Identity(principal="member", projects=frozenset({"p"}))

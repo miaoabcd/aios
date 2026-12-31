@@ -128,6 +128,7 @@ class DeliveryAnswer(Answer):
 
 
 class EditorialDraft(DeliveryAnswer):
+    excluded_posts: dict[str, Literal["duplicate", "unsupported"]] = Field(default_factory=dict, max_length=POST_SLOTS)
     writing_samples: list[Annotated[str, Field(max_length=1024, pattern=r"^https://[^\s]+$")]] = Field(default_factory=list, max_length=90)
 
 
@@ -439,6 +440,8 @@ class Collaboration:
                 stage_skills = product.editorial.stage_skills if product.editorial else product.stage_skills
                 if stage_skills is not None:
                     initial["editorial_stage_skills"] = stage_skills
+                if product.required_stage_skills:
+                    initial["stage_versions"] = {v.skill: v.sha256 for v in product.required_stage_skills}
             if product and product.editorial and product.editorial.review_rounds is not None:
                 ceiling = (article_review_limits or {}).get(workspace_key, self.policy.max_rounds)
                 initial["article_review_rounds"] = min(product.editorial.review_rounds, ceiling)
@@ -714,11 +717,12 @@ class Collaboration:
         if "engineer" in roles:
             _ = self.ctx.regression_test()
         drive = None if req.deliverable_kind == "none" else DriveProject(self.db, self.ctx.project_id, self.ctx.project).pending_delivery(self.scope)
-        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1, "review_each_post": 1, "series_episode": 1, "article_review_rounds": 1, "editorial_stage_skills": 1, "editorial_settings": 1}) or {}
+        intake = self.db.team_requests.find_one(self.scope, {"_id": 0, "product_files": 1, "scheduled_filenames": 1, "archive_rejected": 1, "review_each_post": 1, "series_episode": 1, "article_review_rounds": 1, "editorial_stage_skills": 1, "stage_versions": 1, "editorial_settings": 1}) or {}
         episode = intake.pop("series_episode", None)
         article_rounds = intake.pop("article_review_rounds", None)
         settings = intake.pop("editorial_settings", None)
         stage_skills = intake.pop("editorial_stage_skills", None)
+        versions = intake.pop("stage_versions", None)
         if drive is not None:
             drive.update(intake)
             if settings and document(settings).get("article_title_filenames") is True:
@@ -727,6 +731,7 @@ class Collaboration:
                     drive["article_bundle"] = True
         row = {
             **({"editorial_settings": settings} if settings is not None else {}),
+            **({"stage_versions": versions} if versions else {}),
             **({"editorial_stage_skills": stage_skills} if stage_skills is not None else {}),
             **({"series_episode": episode} if episode else {}),
             **({"article_review_rounds": article_rounds} if article_rounds is not None else {}),
@@ -815,6 +820,11 @@ class Collaboration:
             status["reason"] = document(row["report"])["reason"]
         if status["status"] == "waiting_budget":
             status["limit"] = queue.get("limit")
+        if status["status"] == "paused" and row.get("stage_versions") and (blocked := self.db.executions.find_one(
+                {"run_id":self.ctx.run_id, "state":"waiting_skills", "skill_error":{"$exists":True}},
+                {"skill_error":1},
+            )):
+            status["skill_error"] = blocked["skill_error"]
         if status["status"] == "paused" and row["mode"] == "editorial":
             pending_research = self.db.executions.find_one(
                 {"run_id": self.ctx.run_id, "state": "waiting_research"}, {"research_gap": 1}
@@ -1459,7 +1469,8 @@ class Collaboration:
                      "its sources. The exact file list overrides the initial minimum in the brief. ")
             if read_only_post:
                 guide += ("If an assignment is a duplicate or cannot be supported, omit that file only, "
-                          "explain the gap in text and return the other drafts under their exact filenames. "
+                          "list that filename in excluded_posts with value duplicate or unsupported, explain in text, "
+                          "and return other drafts under their exact filenames. Never exclude an unfinished draft. "
                           "Never substitute a different topic. Return inline utf8 documents. ")
             if partial:
                 material.update(retained_posts=retained, previous_notes=partial.notes,
@@ -1822,12 +1833,12 @@ class Collaboration:
             for skill in skills
         }
         parked = self.db.executions.find_one({"_id": ident, "state": {"$in": [
-            "waiting_site", "waiting_login", "waiting_research", "waiting_revision", "waiting_rewrite"
+            "waiting_site", "waiting_login", "waiting_research", "waiting_revision", "waiting_rewrite", "waiting_skills"
         ]}})
         attempt = 1
         partial = PartialPosts.model_validate(parked["partial_posts"]) if parked and "partial_posts" in parked else None
         retained: dict[str, str] = {}
-        if parked and parked["state"] in ("waiting_login", "waiting_research", "waiting_revision", "waiting_rewrite"):
+        if parked and parked["state"] in ("waiting_login", "waiting_research", "waiting_revision", "waiting_rewrite", "waiting_skills"):
             attempt = TypeAdapter(int).validate_python(parked["attempt"], strict=True) + 1
         elif parked:
             previous = document(parked["site"])
@@ -1980,7 +1991,7 @@ class Collaboration:
                     if bank:
                         leads = bank.retained_events()
                         used = {str(e["signal_url"]) for e in leads}
-                        gap.update(preserved=len(leads), missing=bank.missing(), accepted=len(leads),
+                        gap.update(preserved=len(bank.bodies), missing=bank.missing(), accepted=len(leads),
                                    minimum=bank.minimum, feed_minimum=target or 0,
                                    signals=len(used.intersection(str(item["url"]) for item in signals)))
                     update.update(state="waiting_research", research_gap=gap, post_retried=False)
@@ -2003,7 +2014,10 @@ class Collaboration:
                         PostResearch.model_validate(settings["post_research"]), material, targets, signals,
                         parked, partial, attempt, read_only_post,
                     )
-                activation = library.require(polish.skill, polish.sha256) if polish else library.activate(selected)
+                pins = TypeAdapter(dict[str, str]).validate_python(row.get("stage_versions", {}))
+                required = {k: pins[k] for k in selected or [] if k in pins}
+                activation = (library.require(polish.skill, polish.sha256) if polish
+                              else library.activate(selected, required=required))
                 logs = self.ws.root / "logs"
                 offsets: dict[Path, int] = {}
                 if read_only_post:
@@ -2133,10 +2147,24 @@ class Collaboration:
                         )
                     turn_timeout = self.timeout
                     if text_review:
-                        from workflows.x_posts import review_snapshots
+                        from workflows.x_posts import (
+                            ReviewUnavailable,
+                            review_snapshots,
+                        )
 
                         deadline = time.monotonic() + self.timeout
-                        pages = review_snapshots(next(iter(agent_tools.values())), texts, deadline)
+                        try:
+                            pages = review_snapshots(next(iter(agent_tools.values())), texts, deadline)
+                        except ReviewUnavailable as exc:
+                            park_requested_site()
+                            self._check(lease)
+                            gap = {"attempt": attempt, "step": stage, "reason": "审核浏览器读取中断，已保留送审稿"}
+                            if not self.db.executions.update_one(
+                                {"_id": ident, "state": "started", **lease.stage_filter()},
+                                {"$set": {"state": "waiting_research", "research_gap": gap}},
+                            ).matched_count:
+                                raise RecoveryError("Lost review lease") from exc
+                            raise Paused("Independent source check interrupted") from exc
                         verified_links = set(pages)
                         material["source_snapshots"] = pages
                         material["role_guide"] = str(material["role_guide"]) + (
@@ -2166,6 +2194,14 @@ class Collaboration:
             except (SkillError, zipfile.BadZipFile) as exc:
                 if polish:
                     raise PolishFailed(stage, f"请检查项目技能 {polish.skill} 是否已安装且版本正确。") from exc
+                if row.get("stage_versions"):
+                    self._check(lease)
+                    if not self.db.executions.update_one(
+                        {"_id":ident, "state":"started", **lease.stage_filter()},
+                        {"$set":{"state":"waiting_skills", "skill_error":"请核对本阶段必需的项目技能和版本。"}},
+                    ).matched_count:
+                        raise RecoveryError("Lost lease while checking skills") from exc
+                    raise Paused("Stage skill needs attention") from exc
                 raise
             except WorkerLoginRequired:
                 self._check(lease)
@@ -2301,7 +2337,9 @@ class Collaboration:
                             interrupt_post("初稿超过交接上限")
                         notes = inline.pop(targets[-1], "")
                         if inline:
+                            excluded = answer.excluded_posts if isinstance(answer, EditorialDraft) else {}
                             saved_posts = PartialPosts(slots=targets[:-1], bodies=inline, notes=notes,
+                                excluded=tuple(n for n in targets[:-1] if n in excluded and n not in inline),
                                 events=TypeAdapter(list[Document]).validate_python(chosen["events"]),
                                 minimum=len([n for n in targets[:-1] if not n.startswith("extra-post-")]))
                             reason = "缺稿或重复选题" if saved_posts.missing() else "缺少来源说明"
@@ -2412,6 +2450,7 @@ class Collaboration:
                 **({"evidence_exhausted": True} if isinstance(answer, EditorialReview) and answer.evidence_exhausted else {}),
                 "revision": new_rev,
                 "input_sha256": digest(material),
+                "project_skill_versions": project_skills.checksums if project_skills else {},
                 "message_ids": ids,
                 "model": model,
                 "effort": effort,

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import uvicorn
 from fastapi import FastAPI
-from playwright.sync_api import Page, expect, sync_playwright
+from playwright.sync_api import Page, Route, expect, sync_playwright
 
 from api.main import application
 from core.antigravity import ORIGIN
@@ -55,6 +55,40 @@ def serve(app: FastAPI) -> Generator[str, None, None]:
 
 
 class DashboardTests(CollaborationFixture):
+    def test_studio_lost_response_reuses_one_request(self):
+        token = "studio-console" * 4
+        actor = Identity(principal=self.cfg.principal_id, projects=frozenset({"p"}))
+        access = Access(tokens={hashlib.sha256(token.encode()).hexdigest():actor})
+        calls: list[str] = []
+
+        def studio(route: Route) -> None:
+            if route.request.method == "GET":
+                route.fulfill(json={"enabled":True, "can_render":True, "help":"", "items":[]})
+            else:
+                calls.append(route.request.url)
+                route.fulfill(status=502, json={"detail":"offline"})
+
+        with (patch.dict(os.environ, {"AIOS_STATE_DIR": str(self.root / "state")}),
+              serve(application(self.db, self.cfg, self.policy(), access)) as url, sync_playwright() as pw):
+            browser = pw.chromium.launch(executable_path=str(chrome_executable()))
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(5000)
+                _ = page.route("**/projects/p/studio**", studio)
+                _ = page.goto(url)
+                page.get_by_label("访问令牌").fill(token)
+                page.get_by_role("button", name="登录", exact=True).click()
+                page.get_by_role("button", name="制作台", exact=True).click()
+                submit = page.get_by_role("button", name="生成分镜和提示词")
+                for brief in ("test", "test", "changed"):
+                    page.get_by_label("创意简报").fill(brief)
+                    submit.click()
+                    expect(submit).to_be_enabled()
+                self.assertEqual(calls[0], calls[1])
+                self.assertNotEqual(calls[1], calls[2])
+            finally:
+                browser.close()
+
     def test_ended_site_tasks_and_blocked_dependency_in_console(self):
         token = "terminal-filter" * 4
         principal = "terminal-filter-member"

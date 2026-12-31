@@ -15,7 +15,7 @@ from pydantic import SecretStr
 
 from core.accounts import AccountSpec
 from core.documents import Document, document, load_document, string_field
-from core.emergency import private_state_dir
+from core.emergency import check_running, private_state_dir
 from core.team_policy import digest, safe_name
 
 
@@ -38,6 +38,8 @@ def api_call(
     path: str,
     payload: Document | None = None,
 ) -> Document:
+    if method == "POST":
+        check_running()
     value = secret.get_secret_value()
     token = (
         string_field(load_document(value), "access_token")

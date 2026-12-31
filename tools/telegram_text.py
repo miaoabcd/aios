@@ -71,6 +71,20 @@ def intervention(state: str, run: str) -> str:
     return f"{reason}\n处理后继续原任务 /resume {run}\n如需停止 /stop {run}"
 
 
+def drive_problem(drive: Document) -> str:
+    state = str(drive.get("state"))
+    return {
+        "pending": "Drive 正在等待上传。",
+        "retry": "Drive 上传遇到临时故障，系统会继续重试。",
+        "needs_authorization": "Drive 授权失效，请管理员重新授权原交付目录。",
+        "needs_permission": "Drive 缺少写入权限，请管理员恢复原目录权限并重新连接。",
+        "blocked": "Drive 交付受阻，请核对交付目录、文件和项目设置。",
+        "disconnected": "Drive 绑定已变化，请管理员核对交付目录。",
+        "no_documents": "未找到可上传的交付文件。",
+        "needs_reconciliation": "Drive 交付结果待核对，暂不重复上传。",
+    }.get(state, "请管理员检查 Drive 交付记录。")
+
+
 def readable(cmd: str, value: object) -> str:
     if cmd == "/agents" and isinstance(value, list):
         lines: list[str] = []
@@ -81,6 +95,8 @@ def readable(cmd: str, value: object) -> str:
         return "\n".join(lines) or "当前项目没有可用 Worker。"
     if not is_document(value):
         return _plain(value)
+    if value.get("status") == "paused" and value.get("skill_error"):
+        return f"任务已暂停。{value['skill_error']}\n修复后继续原任务 /resume {value['run_id']}"
     if cmd == "/project" and "workers" in value:
         return overview_text(value)
     if cmd == "/use" and "project" in value:
@@ -88,6 +104,8 @@ def readable(cmd: str, value: object) -> str:
     if (cmd in ("/status", "/result", "/resume", "/pause") and value.get("status") == "paused"
             and is_document(gap := value.get("research_gap"))):
         step = {"draft-1":"写作","draft-polished-1":"润色","fact-check-posts-1":"审核"}.get(str(gap.get("step")))
+        if str(gap.get("step", "")).startswith("fact-check-posts-"):
+            step = "审核"
         if step and not gap.get("preserved"):
             return (f"短帖{step}暂停 · 第 {gap['attempt']} 次 · {gap['reason']}。未上传。\n"
                     f"继续原任务 /resume {value['run_id']}\n停止 /stop {value['run_id']}")
@@ -137,7 +155,7 @@ def readable(cmd: str, value: object) -> str:
         if drive.get("state") == "uploaded" and "sources" in files:
             lines.append(str(files["sources"].get("name", "来源索引")) + " " + str(files["sources"]["url"]))
         elif drive:
-            lines.append("Drive 交付：" + str(drive.get("error") or drive.get("state")))
+            lines.append(drive_problem(drive) if drive.get("state") != "uploaded" else "Drive 文件已上传。")
         if drive.get("workspace_error"):
             lines.append(str(drive["workspace_error"]))
         return "\n".join(lines)
@@ -172,6 +190,10 @@ def readable(cmd: str, value: object) -> str:
         if value.get("disagreements"):
             texts.append("待商榷的观点\n" + _plain(value["disagreements"]))
         drive = value.get("google_drive")
+        if is_document(drive) and drive.get("state") != "uploaded":
+            return "成果已核验，尚未交付。"+ drive_problem(drive) + (
+                "\n任务 " + str(value["run_id"]) if value.get("run_id") else ""
+            )
         if is_document(drive) and drive.get("files"):
             texts.append("Drive 交付\n" + _plain(drive["files"]))
             if drive.get("workspace_error"):

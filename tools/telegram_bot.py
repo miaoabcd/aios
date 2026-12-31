@@ -52,6 +52,7 @@ from core.emergency import (
 )
 from core.locks import ResourceBusy, locked
 from core.model_manager import WaitingMaster
+from core.production_health import heartbeat
 from core.project_budget import ProjectLimitReached
 from core.project_management import edit_project
 from core.project_models import ProjectDataDenied, ProjectModels
@@ -94,6 +95,7 @@ from tools.telegram_schedules import schedule_command, topic_command
 from tools.telegram_supervisor import HELP as SUPERVISOR_HELP
 from tools.telegram_supervisor import Supervisor
 from tools.telegram_text import (
+    drive_problem,
     intervention,
     page_text,
     project_question,
@@ -2232,6 +2234,46 @@ class Gateway:
             if statuses and all(status not in ("RETRY", "SENDING") for status in statuses):
                 path.unlink(missing_ok=True)
 
+    def send_schedule_alerts(self) -> None:
+        reasons = {"policy_denied": "资料策略拒绝", "budget_denied": "项目额度不足",
+                   "submission_refused": "请核对权限、任务和产品设置",
+                   "invalid_schedule": "计划配置无效，已暂停", "access_revoked": "执行权限已失效，已暂停"}
+        plans = self.db.project_schedules
+        for plan in plans.find({"failure_notice.next": {"$lte": time.time()}}).limit(10):
+            notice = document(plan["failure_notice"])
+            project = string_field(plan, "project_id")
+            guard = {"_id": plan["_id"], "instance": plan["instance"], "failure_notice": notice}
+            retry = False
+            for chat, actor in self.access.telegram.items():
+                if actor.service or not chat.isdecimal() or int(chat) <= 0:
+                    continue
+                if actor.principal != plan["principal_id"] and not (
+                    actor.admin and plan.get("shared_caption") and plan.get("final_chat", int(chat)) == int(chat)
+                ):
+                    continue
+                try:
+                    with membership_access(actor.principal, project, shared=True):
+                        ctl = self.control(int(chat))
+                        if ProjectWorkers.key(project, ctl.context(project).project) != plan["workspace"]:
+                            continue
+                        if not plans.find_one(guard, {"_id": 1}):
+                            break
+                        reason = reasons.get(str(notice["status"]), "请检查计划设置")
+                        status = self.deliver(
+                            f"schedule/{plan['instance']}/{notice['day']}/{chat}",
+                            {"method":"sendMessage", "chat_id":int(chat),
+                             "text":f"项目 {project} 的定时计划 {plan['name']} 未能提交。{reason}。请在控制台核对。"},
+                        )
+                        retry = retry or status in ("RETRY", "SENDING")
+                except PermissionError:
+                    continue
+                except (EmergencyStop, ResourceBusy, OSError):
+                    retry = True
+                except ValueError:
+                    continue
+            _ = plans.update_one(guard, {"$set": {"failure_notice.next": time.time() + 30}}
+                                 if retry else {"$unset": {"failure_notice": ""}})
+
     def send_login_alerts(self) -> None:
         """Use the existing delivery ledger even when a schedule has no Telegram owner."""
         for records, pending in ((self.db.team_requests, True), (self.db.workflow_runs, False)):
@@ -3002,7 +3044,7 @@ class Gateway:
 
     def send_studio_results(self) -> None:
         for row in self.db.studio_jobs.find(
-            {"bot": self.access.bot_id, "notify": True}
+            {"bot": self.access.bot_id, "notify": True, "notify_after": {"$not": {"$gt": time.time()}}}
         ).limit(20):
             try:
                 with self.studio_recipient(row) as (chat, desk):
@@ -3010,7 +3052,18 @@ class Gateway:
                     event = f"studio/{key}"
                     if row.get("resume_id"):
                         event += "/" + string_field(row, "resume_id")
+                    if row.get("gpu_quarantine"):
+                        event += "/quarantine"
                     board = None
+                    fallback: Document = {"method":"sendMessage","chat_id":chat,
+                                          "text":f"制作结果卡片无法显示，请查看 /studio show {key} 。无需重复开拍。"}
+                    if int(str(row.get("notify_failures", 0))) >= 3:
+                        status = self.deliver(event + "/plain", fallback)
+                        if status in ("RETRY","SENDING"):
+                            continue
+                        _ = self.db.studio_jobs.update_one({"_id":key,"state":row["state"],"retry_token":row.get("retry_token")},
+                            {"$set":{"notify_status":status},"$unset":{"notify":"","notify_after":"","notify_failures":""}})
+                        continue
                     reply: Document = _command_reply(
                         {"chat_id": chat}, "/studio", receipt(row)
                     )
@@ -3080,18 +3133,32 @@ class Gateway:
                                 ]
                             },
                         }
-                    if self.deliver(event, reply, board=board) == "RETRY":
+                    status = self.deliver(event, reply, board=board)
+                    if status == "REFUSED":
+                        # The server explicitly declined the card. An uncertain send is never replayed.
+                        status = self.deliver(event + "/plain", fallback)
+                    if status in ("RETRY", "SENDING"):
                         continue
-            except (ValueError, PermissionError):
-                pass
+            except PermissionError:
+                status = "MEMBERSHIP_REVOKED"
+            except (EmergencyStop, ResourceBusy):
+                continue
+            except (ValueError, KeyError, TypeError, OSError):
+                failures = min(6, int(str(row.get("notify_failures", 0))) + 1)
+                _ = self.db.studio_jobs.update_one(
+                    {"_id": row["_id"], "state": row["state"], "retry_token": row.get("retry_token")},
+                    {"$set": {"notify_failures": failures, "notify_after": time.time() + 5 * 2**failures}},
+                )
+                continue
             _ = self.db.studio_jobs.update_one(
-                {"_id": row["_id"], "state": row["state"], "retry_token": row.get("retry_token")}, {"$unset": {"notify": ""}}
+                {"_id": row["_id"], "state": row["state"], "retry_token": row.get("retry_token")},
+                {"$set":{"notify_status":status},"$unset": {"notify": "", "notify_after":"", "notify_failures":""}}
             )
 
     def intervention_notice(self, run: str, status: Document) -> str | None:
         """Allow a final-only watcher to report actionable stops, never transient planning."""
         state = str(status.get("status"))
-        if state == "paused" and "research_gap" in status:
+        if state == "paused" and ("research_gap" in status or "skill_error" in status):
             return readable("/status", status)
         if state not in ("waiting_worker", "waiting_master", "waiting_budget", "waiting_policy", "paused"):
             return None
@@ -3104,6 +3171,15 @@ class Gateway:
             return None
         return intervention(state, run)
 
+    def waiting_notice(self, row: Document, kind: str, *, immediate: bool = False) -> bool:
+        """Keep the watcher open. Stable notice fingerprints suppress duplicate alerts."""
+        now = time.time()
+        since = float(str(row["wait_since"])) if row.get("wait_kind") == kind and "wait_since" in row else now
+        alert = immediate or now - since >= 900
+        _ = self.db.bot_jobs.update_one({"_id":row["_id"], "done":{"$ne":True}}, {"$set":{
+            "wait_kind":kind,"wait_since":since,"next_check":now + (60 if alert else 5)}})
+        return alert
+
     def refresh(self) -> None:
         if self.supervisor:
             self.supervisor.flush(self.deliver)
@@ -3112,6 +3188,7 @@ class Gateway:
         self.send_studio_progress(time.time())
         self.send_backup_alerts()
         self.send_login_alerts()
+        self.send_schedule_alerts()
         self.send_refresh_receipt()
         self.send_weekly_pitches()
         self.send_weekly_pitches(selection_receipt=True)
@@ -3139,6 +3216,7 @@ class Gateway:
                 )
                 continue
             terminal = False
+            waiting = False
             verification_pending = False
             try:
                 ctl = self.control(chat)
@@ -3165,17 +3243,33 @@ class Gateway:
                     if quiet and not terminal:
                         pending = owner.team(project, watched).status()
                         blocker = self.intervention_notice(ctx.run_id, pending)
+                        if not blocker and self.db.team_requests.find_one(
+                            {"_id":ctx.run_id,"planning.state":"queued","planning.waiting_for":"browser"}, {"_id":1}
+                        ):
+                            if not self.waiting_notice(row,"browser"):
+                                continue
+                            waiting = True
+                            blocker = f"浏览器已等待 15 分钟，系统会继续申请。请检查占用。\n任务 {ctx.run_id}"
                         if not blocker and pending.get("status") not in ("waiting_site", "cancelled", "needs_reconciliation"):
                             _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
                             continue
-                    if quiet and terminal and self.db.workflow_runs.find_one({
-                        "_id": ctx.run_id, "queue.outcome": "completed", "drive_delivery.state": {"$in": ["pending", "retry"]}
-                    }, {"_id": 1}):
-                        _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"next_check": time.time() + 3}})
-                        continue
-                    report = pending if blocker else owner.team(project, watched).result()
-                    if quiet and is_document(transfer := report.get("google_drive")) and report.get("status") == "completed" and transfer.get("state") in ("pending", "retry"):
-                        continue
+                    # Avoid rebuilding and validating large attachments during a delayed upload.
+                    transfer_row = self.db.workflow_runs.find_one({
+                        "_id":ctx.run_id,"queue.outcome":{"$in":["completed","changes_required"]},
+                        "drive_delivery.state":{"$in":["pending","retry","needs_authorization","needs_permission"]},
+                    }, {"drive_delivery.state":1, "queue.outcome":1, "drive_delivery.archive_rejected":1}) if terminal else None
+                    if transfer_row and (document(transfer_row["queue"])["outcome"] == "completed"
+                                         or document(transfer_row["drive_delivery"]).get("archive_rejected")):
+                        report: Document = {"status":"completed","google_drive":transfer_row["drive_delivery"]}
+                    else:
+                        report = pending if blocker else owner.team(project, watched).result()
+                    if (is_document(transfer := report.get("google_drive")) and report.get("status") in ("completed","changes_required")
+                            and transfer.get("state") in ("pending","retry","needs_authorization","needs_permission")):
+                        waiting = True
+                        terminal = False
+                        if not self.waiting_notice(row, "drive", immediate=transfer.get("state") in ("needs_authorization","needs_permission")):
+                            continue
+                        blocker = drive_problem(transfer) + f"\n任务 {ctx.run_id}"
                     terminal = terminal or report.get("status") == "cancelled"
                     if blocker:
                         reply = {**address, "method": "sendMessage",
@@ -3215,7 +3309,7 @@ class Gateway:
                         reply = {
                             **address,
                             "method": "sendMessage",
-                            "text": (readable("/status", report) if "research_gap" in report else
+                            "text": (readable("/status", report) if "research_gap" in report or "skill_error" in report else
                                      intervention(string_field(report, "status"), ctx.run_id) or "任务状态 " + string_field(report, "status")),
                         }
                 else:
@@ -3234,7 +3328,8 @@ class Gateway:
                     failures = min(9, int(str(row.get("verification_failures", 0))) + 1)
                     _ = self.db.bot_jobs.update_one({"_id": req}, {"$set": {"verification_failures": failures,
                         "delivery_status": "WAITING_VERIFICATION", "next_check": time.time() + min(300, 1 << failures)}})
-                    continue
+                    if failures < 6:
+                        continue
                 final_result = False
                 terminal = False
                 verification_pending = True
@@ -3298,8 +3393,8 @@ class Gateway:
                     failures = min(9, int(str(row.get("verification_failures", 0))) + 1)
                     changes.update(delivery_status="WAITING_VERIFICATION", verification_failures=failures,
                                    next_check=time.time() + min(300, 1 << failures))
-                else:
-                    unset = {"verification_failures": "", "next_check": ""}
+                elif not waiting:
+                    unset = {"verification_failures": "", "next_check": "", "wait_kind":"", "wait_since":""}
                 _ = self.db.bot_jobs.update_one(
                     {"_id": req, "done": {"$ne": True}},
                     {"$set": changes, **({"$unset": unset} if unset else {})},
@@ -3422,8 +3517,12 @@ def main() -> None:
 
         def notify() -> None:
             gateway.recover_notifications()
+            pulse = 0.0
             while not finished.is_set():
                 gateway.refresh()
+                if time.monotonic() >= pulse:
+                    heartbeat(db, "telegram")
+                    pulse = time.monotonic() + 30
                 _ = finished.wait(2)
 
         def install() -> None:

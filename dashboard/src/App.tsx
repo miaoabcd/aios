@@ -270,6 +270,27 @@ function Console({
   const state = health.data ?? session.health;
   const admin = state.admin;
   const stopped = state.status === "stopped";
+  const production = usePoll(
+    admin ? "production" : "",
+    (signal) =>
+      api<{ status: string; stale: string[]; issues: Record<string, number> }>(
+        "/health/production",
+        "GET",
+        undefined,
+        signal,
+      ),
+    60000,
+  );
+  const labels: Record<string, string> = {
+    overdue_schedules: "定时计划逾期",
+    expired_leases: "执行租约过期",
+    drive_blocked: "Drive 交付受阻",
+    drive_delayed: "Drive 交付延迟",
+    video_quarantine: "视频算力待核对",
+    model_cooldown: "模型暂不可用",
+    telegram_delayed: "Telegram 回执延迟",
+    probe_failures: "探测未通过",
+  };
   const projects = useMemo(
     () =>
       known.data
@@ -505,6 +526,25 @@ function Console({
             </div>
           </header>
           <div className="grid gap-4">
+            {admin && !stopped && production.error && (
+              <Notice tone="serious">暂时无法核对后台服务状态。</Notice>
+            )}
+            {admin &&
+              !stopped &&
+              !production.error &&
+              production.data?.status === "degraded" && (
+                <Notice tone="serious">
+                  后台需要检查。
+                  {[
+                    ...production.data.stale.map((name) => name + " 心跳中断"),
+                    ...Object.entries(production.data.issues)
+                      .filter(([, count]) => count > 0)
+                      .map(
+                        ([key, count]) => (labels[key] ?? key) + " " + count,
+                      ),
+                  ].join("，")}
+                </Notice>
+              )}
             {stopped && (
               <Notice tone="critical">
                 全局已停止。新任务和外部操作不会执行；恢复调度前请核对仍在运行的任务和已领取的发布动作。

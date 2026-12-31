@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { message } from "../lib/api";
 import { usePoll } from "../lib/hooks";
 import { Button, Card, Loaded, useApp, useFeedback } from "../ui";
@@ -58,19 +58,36 @@ export function Studio() {
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
   const blocked = busy || stopped;
+  const pending = useRef<{
+    path: string;
+    command: string;
+    attachment?: File;
+    id: string;
+  } | null>(null);
+  const sending = useRef(false);
   async function send(command: string, attachment?: File) {
-    if (busy) return;
+    if (sending.current || blocked) return;
+    const last = pending.current;
+    const id =
+      last?.path === path &&
+      last.command === command &&
+      last.attachment === attachment
+        ? last.id
+        : crypto.randomUUID();
+    pending.current = { path, command, attachment, id };
+    sending.current = true;
     setBusy(true);
     setError("");
     try {
       const job = await api<Job>(
         path +
           "/" +
-          crypto.randomUUID() +
+          id +
           (attachment ? "?upload=true&upload_kind=" + command : ""),
         "POST",
         attachment ?? new Blob([command], { type: "text/plain" }),
       );
+      pending.current = null;
       toast(job.label + " · " + job.id);
       if (attachment) {
         setFile(undefined);
@@ -85,6 +102,7 @@ export function Studio() {
     } catch (e) {
       setError(message(e));
     } finally {
+      sending.current = false;
       setBusy(false);
     }
   }

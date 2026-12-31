@@ -297,6 +297,52 @@ class ManagementFixture(AuthenticatedMongoTestCase):
 
 
 class ControlTests(ManagementFixture):
+    def test_operational_status_is_admin_only_and_reports_stalls(self):
+        from core.production_health import heartbeat
+
+        ctl = self.control()
+        access = Access(tokens={hashlib.sha256((k*40).encode()).hexdigest(): v for k,v in (
+            ("a",ctl.actor), ("b", Identity(principal="member",projects=frozenset({"p"}))))})
+        with TestClient(application(self.db, ctl.cfg, ctl.policy, access)) as client:
+            def check(key: str):
+                return client.get("/health/production", headers={"Authorization": "Bearer " + key*40})
+
+            self.assertEqual(check("b").status_code, 403)
+            heartbeat(self.db,"orchestrator")
+            heartbeat(self.db,"worker")
+            self.assertEqual(load_document(check("a").content)["status"], "ready")
+            _ = self.db.service_health.update_one({"_id":"worker"}, {"$set":{"at":0}})
+            _ = self.db.project_schedules.insert_one({"_id":"never-due-test","next_at":1,"enabled":True})
+            self.addCleanup(self.db.project_schedules.delete_one, {"_id":"never-due-test"})
+            data = load_document(check("a").content)
+            self.assertEqual(data["status"], "degraded")
+            self.assertEqual(data["stale"], ["worker"])
+            self.assertEqual(document(data["issues"])["overdue_schedules"], 1)
+            self.assertNotIn("never-due-test", str(data))
+            _ = self.db.workflow_runs.insert_one({"_id":"drive-delay","kind":"team",
+                "queue":{"state":"done","outcome":"completed"},
+                "drive_delivery":{"state":"retry","attempts":8,"next":time.time()+60}})
+            self.addCleanup(self.db.workflow_runs.delete_one, {"_id":"drive-delay"})
+            self.assertEqual(document(load_document(check("a").content)["issues"])["drive_delayed"], 1)
+
+    def test_read_only_inventory_skips_secrets_and_symlinks(self):
+        from tools.storage_report import inventory
+
+        project = self.root / "inventory"
+        final = project / "workspace" / "交付"
+        final.mkdir(parents=True)
+        _ = (final / "draft").write_bytes(b"ok")
+        hidden = project / "settings"
+        hidden.mkdir()
+        _ = (hidden / "token").write_bytes(b"do not read")
+        (final / "link").symlink_to(hidden, target_is_directory=True)
+        (final / "token").symlink_to(hidden / "token")
+        report = inventory(project)
+        self.assertEqual(report["deliveries"], {"files":1,"bytes":2})
+        self.assertNotIn("token", str(report))
+        self.assertTrue((final / "draft").is_file())
+
+
     def test_hermes_records_a_reviewed_draft_for_human_approval(self):
         executable = os.environ.get("AIOS_HERMES_EXECUTABLE")
         if executable is None:
@@ -2079,6 +2125,20 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
         self.assertEqual(stopped["status"], "cancelled")
         self.assertNotIn("cancel_requested", stopped)
         self.assertNotIn("cancel_requested", listed())
+
+    def test_stop_between_media_and_post(self):
+        from core.emergency import EmergencyStop, mark_stopped
+        with platform() as (origin, posts, _calls):
+            _ = (self.root / "cover.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            service, _, ref = self.ready(origin, ("cover.png",))
+            def stop_after_upload(*_args: object) -> list[str]:
+                mark_stopped()
+                return ["345"]
+
+            with patch("workflows.publishing.upload_media", side_effect=stop_after_upload), self.assertRaises(EmergencyStop):
+                _ = service.publish(ref)
+            self.assertEqual(posts, [])
+            self.assertEqual(service.action(ref).show()["status"], "INVALIDATED")
 
     def test_crash_after_external_acceptance_never_resends(self):
         with platform() as (origin, posts, _):

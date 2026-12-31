@@ -77,6 +77,7 @@ type TaskStatus = {
   feedback?: { stage?: string; text?: string };
   cancel_requested?: boolean;
   google_drive?: {
+    workspace_error?: string;
     review_status?: "rejected" | "per_post";
     state?: string;
     error?: string;
@@ -999,8 +1000,13 @@ function TaskDetail({
           )}
           {drive?.state && (
             <Section title="Google Drive 交付">
-              {drive.review_status === "rejected" && <p>审核失败 · 最终退稿归档</p>}
+              {drive.review_status === "rejected" && (
+                <p>审核失败 · 最终退稿归档</p>
+              )}
               <p>{own(DRIVE, drive.state) ?? drive.state}</p>
+              {drive.workspace_error && (
+                <Notice tone="warning">{drive.workspace_error}</Notice>
+              )}
               {drive.error && <p className="hint">{drive.error}</p>}
               <ul className="mt-1 grid gap-1">
                 {(drive.files ?? []).map((file) => (

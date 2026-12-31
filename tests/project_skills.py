@@ -260,6 +260,50 @@ class SkillControlTests(ManagementFixture):
 
 
 class WorkerSkillTests(CollaborationFixture):
+    def test_required_stage_version_checks_the_mounted_bytes(self):
+        library = ProjectSkills("p", self.root / "src", self.root / "artifacts")
+        package = Package.read(GUIDE, archive=False)
+        pins = {package.name:package.checksum()}
+        with self.assertRaises(SkillError), library.activate(list(pins), required=pins):
+            self.fail("mandatory package was missing")
+        _ = library.install(package, "operator")
+        with library.activate(list(pins), required=pins):
+            snapshot = active_skills.get()
+            assert snapshot
+            self.assertEqual(snapshot.checksums, pins)
+        with self.assertRaises(SkillError), library.activate(list(pins), required={package.name:"0" * 64}):
+            self.fail("wrong version")
+        with self.assertRaises(ValueError):
+            _ = ProjectProduct.model_validate({"names":["test"], "instructions":"write", "files":["report.md"],
+                                                "required_stage_skills":[{"skill":package.name, "sha256":package.checksum()}]})
+
+
+    def test_pin_stays_with_intake_and_resume_uses_original_version(self):
+        from workflows.scheduling import Scheduler
+
+        cfg = self.cfg
+        ctx = cfg.context("p", "pin-restore")
+        team = Collaboration(self.db, ctx, self.policy())
+        library = ProjectSkills("p", ctx.project, ctx.artifact_root)
+        package = Package.read(GUIDE, archive=False)
+        product = ProjectProduct.model_validate({
+            "names":["source pack"], "instructions":"Research only.", "files":["sources.md"],
+            "stage_skills":{"researcher":[package.name]},
+            "required_stage_skills":[{"skill":package.name,"sha256":package.checksum()}],
+        })
+        _ = self.db.project_briefs.insert_one({"_id": ProjectWorkers.key("p",ctx.project),
+                                               "products":[product.model_dump(mode="json")]})
+        req = team.intent(TeamRequest(objective="prepare a source pack", deliverable_kind="files",mode="single",
+                                     single_role="researcher", assignments={"researcher":"codex"}))
+        self.assertEqual(team.registry.probe("codex", "researcher", self.root / "probe")["health"],"ready")
+        _ = team.submit(req,{})
+        self.assertEqual(self.dispatch(team), "paused")
+        self.assertIn("skill_error",team.status())
+        _ = library.install(package,"operator")
+        self.assertEqual(Scheduler(self.db,capacity=self.capacity).control(team.ctx, "resume"),"queued")
+        self.assertEqual(self.dispatch(team), "completed")
+        self.assertEqual(team.proof("researcher-1")["project_skill_versions"], {package.name:package.checksum()})
+
     def test_bound_worker_reads_only_its_project_skill(self):
         cfg = self.cfg
         policy = self.policy()
@@ -311,6 +355,7 @@ class WorkerSkillTests(CollaborationFixture):
         _ = team.submit(request, {})
         self.assertEqual(self.dispatch(team), "completed")
         self.assertEqual(team.proof("researcher-1")["text"], "Table-837")
+        self.assertEqual(team.proof("researcher-1")["project_skill_versions"], {package.name:package.checksum()})
         product = ProjectProduct(names=("source pack",), instructions="Research only.", files=("sources.md",), stage_skills={})
         _ = self.db.project_briefs.insert_one({"_id": ProjectWorkers.key("p", ctx.project),
                                                "products": [product.model_dump(mode="json")]})

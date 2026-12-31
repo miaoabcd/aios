@@ -121,6 +121,7 @@ def source_note(name: str) -> bool:
 
 
 class ProjectProduct(PolicyModel):
+    required_stage_skills: tuple[PinnedSkill, ...] = Field(default=(), exclude_if=not_)
     pitch_skill: PinnedSkill | None = Field(default=None, exclude_if=_absent)
     workspace_copy: bool = Field(default=False, strict=True, exclude_if=not_)
     delivery_parent: Label | None = Field(default=None, exclude_if=_absent)
@@ -135,6 +136,11 @@ class ProjectProduct(PolicyModel):
 
     @model_validator(mode="after")
     def editorial_browser(self):
+        assignments = self.editorial.stage_skills if self.editorial else self.stage_skills
+        assigned = {n for group in (assignments or {}).values() for n in group}
+        pins = {pin.skill for pin in self.required_stage_skills}
+        if len(pins) != len(self.required_stage_skills) or not pins <= assigned:
+            raise ValueError("Each required skill must be unique and assigned to a stage")
         if self.editorial and self.editorial.article_bundle and (
             not self.editorial.article_title_filenames or self.editorial.separate_longform_folder
             or len(self.files) != 2 or sum(map(source_note, self.files)) != 1

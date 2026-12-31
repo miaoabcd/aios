@@ -92,6 +92,19 @@ def daily(clock: str = "09:00", zone: str = "Asia/Shanghai") -> DailySchedule:
 
 
 class ScheduleTests(ManagementFixture):
+    def test_delivery_does_not_serialize_completed_episodes(self):
+        from core.editorial_choices import previous_unsettled
+        key = "independent-issues"
+        _ = self.db.editorial_ballots.insert_one({"_id":key,"series_key":key,"run_id":key,"day":"2027-01-01","state":"submitted"})
+        self.addCleanup(self.db.editorial_ballots.delete_one, {"_id":key})
+        _ = self.db.workflow_runs.insert_one({"_id":key,"queue":{"state":"running"}})
+        self.addCleanup(self.db.workflow_runs.delete_one, {"_id":key})
+        self.assertTrue(previous_unsettled(self.db,key,"2027-01-02"))
+        for state in ("retry","blocked","needs_permission","disconnected","no_documents"):
+            _ = self.db.workflow_runs.update_one({"_id":key},{"$set":{"queue":{"state":"done","outcome":"completed"},
+                                                                "drive_delivery":{"state":state}}})
+            self.assertFalse(previous_unsettled(self.db,key,"2027-01-02"))
+
     def test_neon_checker_requires_linked_posts_and_disposable_browser(self):
         ctl = self.control()
         agent = ctl.policy.agents["worker"]
@@ -1201,7 +1214,7 @@ class ScheduleTests(ManagementFixture):
         self.assertEqual(intake["principal_id"], owner.actor.principal)
         self.assertEqual(intake["article_review_rounds"], 6)
         episode = document(intake["series_episode"])
-        self.assertEqual(episode["number"], 2)
+        self.assertEqual(episode["number"], 10)  # Issue 9 is complete but still uploading.
         self.assertEqual(episode["issue_label"], "Numéro")
         self.assertEqual(episode["previous"], [entry])
         self.assertEqual(document(episode["selected"])["title"], "Idea 4 (longform-1)")

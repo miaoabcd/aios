@@ -213,6 +213,15 @@ def application(
             "principal": control.actor.principal,
         }
 
+    @app.get("/health/production")
+    def production(control: Annotated[Control, Depends(session)]) -> Document:
+        from core.production_health import production_health
+
+        control.admin()
+        if stopped():
+            return {"status":"stopped", "stale":[], "issues":{}}
+        return production_health(control.db, telegram=bool(access.bot_id))
+
     @app.get("/projects")
     def projects(control: Annotated[Control, Depends(session)]) -> list[str]:
         return control.projects()

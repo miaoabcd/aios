@@ -193,6 +193,7 @@ def _unpack(data: bytes) -> Package:
 class WorkerSkills:
     directory: Path
     guides: Document
+    checksums: dict[str, str]
 
 
 active_skills: ContextVar[WorkerSkills | None] = ContextVar(
@@ -305,22 +306,13 @@ class ProjectSkills:
     @contextmanager
     def require(self, name: str, sha256: str) -> Generator[WorkerSkills, None, None]:
         # Check the actual mounted snapshot, even if the catalog changed after admission.
-        with self.activate([name]):
+        with self.activate([name], required={name:sha256}):
             snapshot = active_skills.get()
-            if not snapshot or name not in snapshot.guides:
-                raise SkillError(f"缺少必需的项目技能 {name}。")
-            root = snapshot.directory / name
-            files = {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
-            package = Package.from_files(
-                {key: path.read_bytes() for key, path in files.items()},
-                frozenset(key for key, path in files.items() if path.stat().st_mode & 0o111),
-            )
-            if package.name != name or package.checksum() != sha256:
-                raise SkillError(f"项目技能 {name} 与指定版本不符。")
+            assert snapshot
             yield snapshot
 
     @contextmanager
-    def activate(self, selected: Collection[str] | None = None) -> Generator[None, None, None]:
+    def activate(self, selected: Collection[str] | None = None, *, required: dict[str, str] | None = None) -> Generator[None, None, None]:
         with ExitStack() as stack:
             snapshot: WorkerSkills | None = None
             reference_budget = 65536
@@ -329,17 +321,21 @@ class ProjectSkills:
                     directory = stack.enter_context(
                         tempfile.TemporaryDirectory(prefix="worker-skills-")
                     )
-                    snapshot = WorkerSkills(Path(directory), {})
+                    snapshot = WorkerSkills(Path(directory), {}, {})
                 root = snapshot.directory / name
                 references: dict[str, str] = {}
+                files: dict[str, bytes] = {}
+                executable: set[str] = set()
                 for item in bundle.infolist():
                     target = root / item.filename
                     if target.resolve() != target or not target.is_relative_to(root):
                         raise ValueError("Invalid stored skill path")
                     target.parent.mkdir(parents=True, exist_ok=True)
                     data = bundle.read(item)
+                    files[item.filename] = data
                     _ = target.write_bytes(data)
                     if (item.external_attr >> 16) & 0o111:
+                        executable.add(item.filename)
                         target.chmod(0o700)
                     if (
                         item.filename.startswith("references/")
@@ -352,12 +348,21 @@ class ProjectSkills:
                         except UnicodeDecodeError:
                             continue
                         reference_budget -= len(data)
+                package = Package.from_files(files, frozenset(executable))
+                if package.name != name:
+                    raise SkillError("项目技能包名称不匹配。")
+                snapshot.checksums[name] = package.checksum()
                 snapshot.guides[name] = {
                     "instructions": (root / "SKILL.md").read_text(encoding="utf-8-sig"),
                     "directory": MOUNT + "/" + name,
                     "files": bundle.namelist(),
                     "references": references,
                 }
+            for name, version in (required or {}).items():
+                if not snapshot or name not in snapshot.checksums:
+                    raise SkillError(f"缺少必需的项目技能 {name}。")
+                if snapshot.checksums[name] != version:
+                    raise SkillError(f"项目技能 {name} 与指定版本不符。")
             token = active_skills.set(snapshot)
             try:
                 yield

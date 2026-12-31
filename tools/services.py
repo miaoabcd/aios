@@ -26,6 +26,7 @@ from core.documents import Document, is_string_list, load_document
 from core.editorial_choices import work_next as weekly_editorial_work
 from core.emergency import private_state_dir, stopped
 from core.locks import ResourceBusy, locked
+from core.production_health import heartbeat, production_health, record_probes
 from core.project_schedules import fire_due_batches
 from core.team_policy import Management
 from tools.backup_alerts import backup_attempt
@@ -140,7 +141,11 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
     dispatch_indexes(db)
     if name == "orchestrator":
         scan: Iterator[bool] = iter(())
+        pulse = 0.0
         while True:
+            if time.monotonic() >= pulse:
+                heartbeat(db, name)
+                pulse = time.monotonic() + 30
             scheduler.recover()
             if not stopped() and not (private_state_dir() / "MAINTENANCE").exists():
                 finish_withdrawal(db, access)
@@ -189,8 +194,10 @@ def _work(dbname: MongoClient[Document], name: str) -> None:
         jobs.append(pool.submit(consume, planning=True))
         jobs.append(pool.submit(consume, research=True))
         try:
-            for job in wait(jobs, return_when=FIRST_EXCEPTION).done:
-                job.result()
+            while True:
+                heartbeat(db, name)
+                for job in wait(jobs, timeout=30, return_when=FIRST_EXCEPTION).done:
+                    job.result()
         finally:
             finishing.set()
 
@@ -259,7 +266,8 @@ def run(name: str) -> None:
             if name == "health":
                 check_backup_sources(mongo.get_default_database())
                 _ = mongo.get_default_database().command("ping")
-                count = 0
+                checks: list[object] = []
+                report: Document = {"status":"stopped"}
                 if not stopped():
                     from core.history import maintain
                     from core.model_manager import recover_model_budgets
@@ -287,10 +295,12 @@ def run(name: str) -> None:
                                 command="refresh-health",
                             ),
                         )
-                        count += len(cast(list[object], result["checks"]))
+                        checks.extend(cast(list[object], result["checks"]))
+                    _ = record_probes(db, checks)
+                    report = production_health(db, telegram=bool(access.bot_id))
                 print(
                     json.dumps(
-                        {"stopped": stopped(), "mongo": "ready", "probes": count}
+                        {"stopped": stopped(), "mongo": "ready", "probes": len(checks), "production":report}
                     )
                 )
             else:

@@ -61,6 +61,16 @@ SHAPE = {
 
 
 class LinkedPostTests(TestCase):
+    def test_missing_body_does_not_discard_verified_overflow(self):
+        from workflows.x_posts import PartialPosts
+
+        slots = [str(i) for i in range(11)]
+        partial = PartialPosts(slots=slots, events=[{"event": n} for n in slots],
+                               bodies=dict.fromkeys(slots[:10], "ready"), notes="", minimum=10)
+        self.assertEqual(partial.retained_events(), partial.events)
+        self.assertEqual(partial.missing(), ["10"])
+
+
     def test_only_per_post_review_can_add_a_source_index_to_ten_files(self):
         posts = tuple(f"post-{i:02}.md" for i in range(1, 11))
         team = EditorialTeam(writer="writer", fact_checker="checker", review_each_post=True)
@@ -516,7 +526,7 @@ class EditorialRuntimeTests(CollaborationFixture):
                 elif interruption == "missing" and stage == "draft-1":
                     if stages.count(stage) == 1:
                         names.remove("ten.md")
-                        answer.update(verdict="revise", text="One story duplicates the first.")
+                        answer.update(verdict="revise", text="One story duplicates the first.", excluded_posts={"ten.md":"duplicate"})
                     else:
                         self.assertEqual(names, ["ten.md", "sources.md"])
                         self.assertEqual(len(document(material["retained_posts"])), 10)
@@ -656,6 +666,13 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch("workflows.collaboration.run_turn", side_effect=turn),
         ):
             _ = team.submit(req, self.cfg.tool_servers()["p"])
+            if interruption == "browser":
+                self.assertEqual(self.dispatch(team),"paused")
+                text = readable("/result",team.result())
+                self.assertIn("审核浏览器读取中断", text)
+                self.assertIn("/resume ",text)
+                self.assertFalse(deliver_next(self.db,self.cfg,"p"))
+                self.assertEqual(Scheduler(self.db, capacity=self.capacity).control(team.ctx,"resume"),"queued")
             if interruption == "invalid":
                 self.assertEqual(self.dispatch(team),"paused")
                 text = readable("/result",team.result())
@@ -979,8 +996,10 @@ class EditorialRuntimeTests(CollaborationFixture):
             self.assertEqual(len(urls), 1)
             self.assertEqual(set(review_bodies), set(urls))
             opened.extend(urls)
-            if len(opened) == 2:
-                return {}
+            if len(opened) == 1:
+                raise TimeoutError("transport interrupted")
+            if len(opened) == 3:
+                return {urls[0]: ""}
             audit = Path(server.args[server.args.index("--audit-file") + 1])
             record(audit, "browser_navigate", urls[0].encode())
             record(audit, "browser_snapshot", b"independent snapshot")
@@ -991,10 +1010,33 @@ class EditorialRuntimeTests(CollaborationFixture):
               patch("workflows.x_posts.read_pages", side_effect=pages) as reader):
             team = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True,
                                     linked=True, neon=True, polish="rewrite", scoped_skills=True)
-        self.assertEqual(reader.call_count, 3)
+        self.assertEqual(reader.call_count, 4)
         self.assertEqual(team.proof("fact-check-posts-2")["verdict"], "revise")
         self.assertEqual(team.proof("fact-check-posts-2")["gui_observations"], {"browser-alpha":[]})
         self.assertEqual(team.proof("fact-check-posts-3")["worker_id"], "gemini")
+
+    def test_neon_outage_in_second_review_resumes_without_rewriting(self):
+        attempts: list[str] = []
+
+        async def snapshots(server: StdioTool, urls: list[str], _deadline: float, *, review_bodies: dict[str,str]) -> dict[str,str]:
+            self.assertEqual(set(review_bodies), set(urls))
+            attempts.append(urls[0])
+            if len(attempts) in (2, 3):
+                raise TimeoutError
+            if len(attempts) == 4:
+                return {urls[0]:""}
+            audit = Path(server.args[server.args.index("--audit-file") + 1])
+            record(audit, "browser_navigate", urls[0].encode())
+            record(audit, "browser_snapshot", b"independent snapshot")
+            record(audit, "research_url", urls[0].encode())
+            return {urls[0]: "independent snapshot"}
+
+        with (patch("core.agent_registry.subscription_available", return_value=True),
+              patch("workflows.x_posts.read_pages", side_effect=snapshots)):
+            team = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True,
+                                    linked=True, neon=True, polish="rewrite", scoped_skills=True, interruption="browser")
+        self.assertEqual(team.proof("draft-2")["attempt"],1)
+        self.assertEqual(team.proof("fact-check-posts-2")["attempt"],2)
 
     def test_neon_unreadable_page_cannot_be_approved(self):
         from workflows.x_posts import enforce_sources

@@ -36,6 +36,18 @@ class SupervisorTests(ManagementFixture):
         gateway = Gateway(self.db, ctl.cfg, ctl.policy, access, Bot("fixture", "http://127.0.0.1"), supervisor)
         return supervisor, gateway
 
+    def test_find_turn_in_second_page_and_detect_repeated_cursor(self):
+        session = object.__new__(Session)
+        item = {"id": "old", "items": [{"type": "userMessage", "clientId": "mine"}]}
+        with patch.object(session, "call", side_effect=[
+            {"data": [], "nextCursor": "older"}, {"data": [item], "nextCursor": None}
+        ]) as rpc:
+            self.assertEqual(session.find("mine", "old"), item)
+            self.assertEqual(document(cast(object, rpc.call_args.args[1]))["cursor"], "older")
+        with patch.object(session, "call", return_value={"data": [], "nextCursor": "same"}) as rpc:
+            self.assertIsNone(session.find("mine", None))
+            self.assertEqual(rpc.call_count, 2)
+
     def test_global_owner_mode_dedup_and_project_isolation(self):
         supervisor, gateway = self.bridge()
         self.assertIn("/sv", gateway.help_text(gateway.control(711), 711))

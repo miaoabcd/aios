@@ -172,7 +172,7 @@ def format_board(board: Document, *, notification: bool = False) -> str:
             pick = choices[int(str(board["choice"])) - 1]
             if state == "submitted":
                 return label + f"本周已选《{pick.title}》，任务已受理。"
-            return label + f"本周已选《{pick.title}》。" + ("正在等待该系列前一期完成交付。" if board.get("waiting_previous") else "即将安排任务。")
+            return label + f"本周已选《{pick.title}》。" + ("正在等待该系列前一期完成创作。" if board.get("waiting_previous") else "即将安排任务。")
         topic = str(board.get("topic_label", ""))
         count = sum(len(TypeAdapter(list[Pitch]).validate_python(b["choices"])) for b in batches)
         group = f"第 {board.get('batch_number', len(batches))} 批 · 共 {count} 题选一" if len(batches) > 1 else f"{len(choices)} 选一"
@@ -456,17 +456,16 @@ def propose(ctl: Control, board: Document, rows: dict[str, Document]) -> Documen
     return result
 
 
-def _previous_unsettled(db: Database[Document], key: str, day: str) -> bool:
+def previous_unsettled(db: Database[Document], key: str, day: str) -> bool:
     previous = db.editorial_ballots.find_one({"series_key": key, "day": {"$lt": day}, "state": {"$in": ["selected", "submitted"]}},
                                              sort=[("day", -1)])
     if not previous:
         return False
-    run = db.workflow_runs.find_one({"_id": previous.get("run_id")}, {"queue": 1, "drive_delivery.state": 1})
+    run = db.workflow_runs.find_one({"_id": previous.get("run_id")}, {"queue.state": 1})
     if not run:
         return not db.team_requests.find_one({"_id": previous.get("run_id"), "status": "cancelled"}, {"_id": 1})
-    queue = document(run["queue"])
-    return queue["state"] != "done" or (queue.get("outcome") == "completed" and "drive_delivery" in run
-                                        and document(run["drive_delivery"])["state"] != "uploaded")
+    # Transfer retries are independent. Only unfinished production owns this slot.
+    return document(run["queue"])["state"] != "done"
 
 
 def produce(ctl: Control, board: Document, row: Document) -> Document:
@@ -476,11 +475,17 @@ def produce(ctl: Control, board: Document, row: Document) -> Document:
     request = "daily-" + string_field(row, "instance") + "-" + day
     run = ctl.context(project, request).run_id
     key = series_key(row)
-    if _previous_unsettled(db, key, day):
+    if previous_unsettled(db, key, day):
         return {"next": time.time() + 60, "waiting_previous": True}
     prior = history(db, key)
     pitch = TypeAdapter(list[Pitch]).validate_python(board["choices"])[int(str(board["choice"])) - 1]
-    number = int(str(prior[0]["number"])) + 1 if prior else 1
+    # Unpublished articles reserve their number but are not public history.
+    latest = db.workflow_runs.find_one(
+        {"series_episode.key": key, "queue.state": "done", "queue.outcome": "completed",
+         "report.series_entry": {"$exists": True}},
+        {"series_episode.number": 1}, sort=[("series_episode.number", -1)],
+    )
+    number = int(str(document(latest["series_episode"])["number"])) + 1 if latest else 1
     episode: Document = {"key": key, "number": number, "selected": pitch.model_dump(), "previous": prior[:8], "issue_label": spec.issue_label}
     if spec.pitch_research:
         sources = bindings(board)

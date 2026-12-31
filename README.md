@@ -32,7 +32,7 @@ Personal AI OS 把一台 Linux 主机变成可以通过 **Telegram** 指挥的�
 
 只有超级用户可以创建项目，并在控制台「项目设置 → 项目成员」或 Telegram 分配给已登记的普通用户。普通用户通过项目选择器或 `/use` 选择已分配的项目。用 `/new <项目名>` 或控制台的「创建项目」会在部署用户的 `~/work/agentWorks/` 下新建独立目录。`workspace/` 存放项目文件和 Git 仓库，`artifacts/` 存放任务产物和执行日志。创建回执显示实际目录。项目设置和运行数据分布在 MongoDB 与项目目录中。新项目的 Git 只管理 `workspace/`，该仓库的忽略规则由项目自行添加。[项目目录与版本控制](doc/User_Manual.md#projects)
 
-项目成员可在控制台「团队 → 项目技能」上传技能文件或从公开 GitHub 安装。Telegram 在后台下载技能，最终回执会写明原项目和技能名。项目成员共用安装清单。编辑成品可按撰稿、审核和设计阶段分配技能，每个阶段只加载分给它的已安装技能。单独委托的素材包也可使用自己的技能清单。安装人或超级用户可发 `/skill_remove <名称>` 卸载，全局技能按角色加载。白名单用户可用 `/skills` 查看全局技能，选中项目后还会列出该项目的技能。
+项目成员可在控制台「团队 → 项目技能」上传技能文件或从公开 GitHub 安装。Telegram 在后台下载技能，最终回执会写明原项目和技能名。项目成员共用安装清单。编辑成品可按撰稿、审核和设计阶段分配技能，每个阶段只加载分给它的已安装技能。单独委托的素材包也可使用自己的技能清单。管理员可按成品指定必须加载的技能版本。派工时发现缺失或版本不符，任务会暂停，恢复原版本后可继续。安装人或超级用户可发 `/skill_remove <名称>` 卸载，全局技能按角色加载。白名单用户可用 `/skills` 查看全局技能，选中项目后还会列出该项目的技能。
 
 Claude 和 Codex Worker 可复用宿主登录。若 CLI 在开始工作前报告令牌过期，AIOS 会按需续期并重试一次。续期失败时暂停任务，通过 Telegram 通知项目超管。
 
@@ -100,7 +100,7 @@ Only superusers can create projects. In **Project settings → Project members**
 
 Each managed project’s Git repository covers only `workspace/`. Add ignore rules there for files specific to the project. MongoDB and sibling directories hold project settings and runtime data. [Project storage (Chinese)](doc/User_Manual.md#projects)
 
-Project members can install skills in **Team → Project skills** by uploading a `SKILL.md` or ZIP package, or by pasting a public GitHub repository or skill directory URL. On Telegram, use `/skills` and `/skill_install <GitHub URL>`, or send a file with the caption `/skill_install`. Telegram downloads the package in the background and replies with the original project and skill name when installation completes. Members share a project skill library. Editorial products can assign installed skills separately to writing, review and design, so each stage loads its own selection. The installer or a superuser can remove one with `/skill_remove <name>`. Allowlisted users can list global skills with `/skills`. The reply also lists project skills when a project is selected. Global skills load according to each worker’s role.
+Project members can install skills in **Team → Project skills** by uploading a `SKILL.md` or ZIP package, or by pasting a public GitHub repository or skill directory URL. On Telegram, use `/skills` and `/skill_install <GitHub URL>`, or send a file with the caption `/skill_install`. Telegram downloads the package in the background and replies with the original project and skill name when installation completes. Members share a project skill library. Editorial products can assign installed skills separately to writing, review and design, so each stage loads its own selection. Administrators can pin required skill versions per product. A missing or mismatched pin pauses the task until the correct package is restored and the task is resumed. The installer or a superuser can remove one with `/skill_remove <name>`. Allowlisted users can list global skills with `/skills`. The reply also lists project skills when a project is selected. Global skills load according to each worker’s role.
 
 Claude and Codex workers can share the host login for their respective CLI. If a CLI reports an expired token before work begins, AIOS attempts to renew the login and retries the call once. If renewal fails, it pauses the task and alerts project administrators on Telegram.
 

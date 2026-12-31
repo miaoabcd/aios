@@ -14,7 +14,7 @@ from core.accounts import Accounts, AccountSpec, binding_hash
 from core.approvals import Approval, PublishDraft
 from core.credential_vault import CredentialVault
 from core.documents import Document, document, string_field
-from core.emergency import action_window, check_running
+from core.emergency import EmergencyStop, action_window, check_running
 from core.platform_handlers import (
     AuthRequired,
     PlatformRefused,
@@ -256,6 +256,7 @@ class Publishing:
                 ):
                     raise ValueError("Frozen attachment failed verification")
                 media.append((string_field(m, "path"), blob))
+            check_running()
             _ = action.claim(raw)
             try:
                 media_ids = upload_media(spec, secret, media)
@@ -264,9 +265,17 @@ class Publishing:
                     {"$set": {"media_ids": media_ids}},
                 ).matched_count:
                     raise ValueError("Publication receipt unavailable")
+                check_running()
                 post = send_post(
                     spec, secret, string_field(snapshot, "text"), media_ids
                 )
+            except EmergencyStop:
+                # No create-post request was sent. Never reuse the consumed grant.
+                _ = action.rows.update_one(
+                    {**action.scope, "status": "EXECUTING"},
+                    {"$set": {"status": "INVALIDATED", "active": False, "closed_by": "emergency-stop"}},
+                )
+                raise
             except PlatformRefused:
                 _ = action.rows.update_one(
                     {**action.scope, "status": "EXECUTING"},

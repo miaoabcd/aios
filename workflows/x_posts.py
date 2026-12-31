@@ -29,9 +29,10 @@ class PartialPosts(PolicyModel):
     bodies: dict[str, str]
     notes: str
     minimum: int
+    excluded: tuple[str, ...] = ()
 
     def retained_events(self) -> list[Document]:
-        return [e for n,e in zip(self.slots,self.events,strict=True) if n in self.bodies]
+        return [e for n,e in zip(self.slots,self.events,strict=True) if n not in self.excluded]
 
     def missing(self) -> list[str]:
         return [n for n in self.slots if n not in self.bodies]
@@ -84,6 +85,10 @@ def source_issue(text: str, sources: str, limit: int) -> str | None:
     return None
 
 
+class ReviewUnavailable(RuntimeError):
+    """A missing transport receipt is not evidence against the manuscript."""
+
+
 def review_snapshots(server: StdioTool, drafts: dict[str, str], deadline: float) -> dict[str, str]:
     """Open this revision's public citations independently of the author and scout."""
     if (not {"--research-only", "--scheduler-run", "--audit-file"}.issubset(server.args)
@@ -109,14 +114,25 @@ def review_snapshots(server: StdioTool, drafts: dict[str, str], deadline: float)
             continue
         if len(url) <= 4096:
             urls.append(url)
-    if not urls or time.monotonic() >= deadline:
+    if not urls:
         return {}
-    try:
-        pages = asyncio.run(read_pages(server, urls[:POST_SLOTS], deadline, review_bodies=links))
-    except (ExceptionGroup, OSError, TimeoutError, McpError):
+    requested = urls[:POST_SLOTS]
+    for _ in range(2):
         if check := cancellation_check.get():
             check()
-        return {}
+        if time.monotonic() >= deadline:
+            raise ReviewUnavailable
+        try:
+            pages = asyncio.run(read_pages(server, requested, deadline, review_bodies=links))
+        except (ExceptionGroup, OSError, McpError):
+            if check := cancellation_check.get():
+                check()
+            continue
+        # read_pages records a key even when a particular site refuses navigation.
+        if set(requested) <= pages.keys() and time.monotonic() < deadline:
+            break
+    else:
+        raise ReviewUnavailable
     audit = Path(server.args[server.args.index("--audit-file")+1])
     if not any(pages.values()):
         return {}
