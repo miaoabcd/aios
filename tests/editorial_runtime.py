@@ -235,12 +235,14 @@ class EditorialRuntimeTests(CollaborationFixture):
         writing_skills = ("trends",) if polish and per_post else ("openings",) if polish else ("polish", "openings") if long else ("polish",)
         art_skills = ("visuals",) if long and polish else ()
         package = Package.read(b"---\nname: copyedit\ndescription: Revise\n---\nEdit prose.", archive=False)
-        strict = polish in {"rewrite", "unchanged", "retry_rewrite"}
+        route = polish == "route"
+        strict = polish in {"rewrite", "unchanged", "retry_rewrite", "route", "wording"}
         if strict:
             home = self.root / "editor"
             home.mkdir()
             policy.agents["editor"] = policy.agents["claude"].model_copy(update={"home": home, "roles": frozenset({"reviewer"})})
         required = RequiredPolish.model_validate({"skill": package.name, "sha256": package.checksum(),
+            **({"route_revisions":True} if route or polish == "wording" else {}),
             **({"rewrite_worker": "editor"} if strict else {})}) if polish else None
         member = EditorialTeam(
             writer="claude", language="Italian",
@@ -353,6 +355,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         ) -> WorkerReply:
             material = load_document(prompt)
             stage = string_field(material, "stage")
+            second = {"four.md", "two.md"} if route and stage.endswith("-2") else {"four.md"}
             stages.append(stage)
             if per_post and tools:
                 self.assertEqual("--research-only" in next(iter(tools.values())).args, bool(interruption or neon))
@@ -399,9 +402,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertFalse(any(_cwd.iterdir()))
                 if per_post:
                     items = cast(list[Document], material["posts"])
-                    self.assertCountEqual([it["filename"] for it in items], posts if stage.endswith("-1") else ["four.md"])
+                    self.assertCountEqual([it["filename"] for it in items], posts if stage.endswith("-1") else second)
+                    if route and stage.endswith("-2"):
+                        self.assertEqual(material["language_feedback"], {"two.md":"Mechanical cadence."})
                     self.assertNotIn(URL, str(items))
-                    self.assertIn("250", string_field(material, "role_guide"))
+                    self.assertIn("250" if linked else "500", string_field(material, "role_guide"))
                     for item in items:
                         body = string_field(item, "body")
                         if polish == "unchanged" and item["filename"] == "two.md":
@@ -416,7 +421,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                         return WorkerReply(CommandOutput(1, output, output), "process_failed")
                     return WorkerReply(CommandOutput(0, output, output), "completed", output.read_text())
                 body = string_field(material, "article")
-                self.assertTrue(body.endswith(stage.replace("draft-polished-", "draft-")))
+                if route and stage != "draft-polished-1":
+                    self.assertIn("Mechanical cadence", str(material["language_feedback"]))
+                    self.assertTrue(body.endswith(" edited"))
+                else:
+                    self.assertTrue(body.endswith(stage.replace("draft-polished-", "draft-")))
                 output = logs / (stage + "-output")
                 suffix = URL if polish == "invalid" else " edited"
                 if polish == "unchanged" or (polish == "retry_rewrite" and stages.count(stage) == 1):
@@ -457,9 +466,20 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertNotIn("sources.md", before)
                 self.assertIn("Compare", string_field(material, "role_guide"))
                 if per_post:
-                    self.assertEqual(set(before), set(posts) if stage.endswith("-1") else {"four.md"})
+                    self.assertEqual(set(before), set(posts) if stage.endswith("-1") else second)
+                elif route:
+                    self.assertEqual(before["article.md"], "# Two surveys\ndraft-1" + " edited"*(int(stage[-1])-1))
                 else:
                     self.assertEqual(before["article.md"], "# Two surveys\ndraft-" + stage[-1])
+                if route:
+                    self.assertIn("language", string_field(material, "role_guide"))
+                    if not stage.endswith("-1") and (long or stage.endswith("-2")):
+                        anchors = document(material["author_originals"])
+                        if long:
+                            self.assertEqual(anchors["article.md"], "# Two surveys\ndraft-1")
+                        else:
+                            self.assertEqual(set(anchors), {"two.md"})
+                            self.assertTrue(string_field(anchors,"two.md").startswith("An opinion"))
             answer: Document = {"text": stage, "verdict": "pass"}
             previous = {string_field(i, "stage"): i for i in inputs}
             if review_rounds is not None and not stage.startswith("artwork-") and not (gap_at_start and stage == "fact-check-1"):
@@ -503,12 +523,12 @@ class EditorialRuntimeTests(CollaborationFixture):
                 draft = reviewed_stage(int(stage.split("-")[-1]))
                 self.assertNotIn("writing_sample_comparison", previous[draft])
                 originals = document(previous[draft]["draft_documents"])
-                reviewed = set(posts) if stage == "fact-check-posts-1" else {"four.md"}
+                reviewed = set(posts) if stage == "fact-check-posts-1" else second
                 self.assertEqual(set(originals), {*reviewed, "sources.md"})
                 if polish:
-                    self.assertEqual(originals["sources.md"], source)
+                    self.assertIn(source, string_field(originals, "sources.md"))
                     self.assertTrue(all(string_field(originals, n).startswith("Edited ") for n in reviewed))
-                    if stage != "fact-check-posts-1":
+                    if linked and stage != "fact-check-posts-1":
                         self.assertTrue(string_field(originals, "four.md").endswith("\n\n" + source))
                 self.assertCountEqual(cast(list[str], material["posts_to_review"]), reviewed)
                 if stage == "fact-check-posts-1" and scheduled and overflow:
@@ -522,6 +542,15 @@ class EditorialRuntimeTests(CollaborationFixture):
                 answer.update(verdict=verdict, posts=[{"filename": n, "title": n.split(".")[0], "sources": notes(n),
                               "verdict": verdict if n == "four.md" else "pass", "reason": "Check the date."}
                              for n in originals if n != "sources.md"])
+                if polish == "wording":
+                    for post in cast(list[Document], answer["posts"]):
+                        if post["verdict"] == "revise":
+                            post.update(repair="language", reason="Awkward filler.")
+                if route and stage.endswith("-1"):
+                    answer["verdict"] = "revise"
+                    for post in cast(list[Document], answer["posts"]):
+                        if post["filename"] == "two.md":
+                            post.update(verdict="revise", reason="Mechanical cadence.", repair="language")
             elif gap_at_start and stage == "draft-1":
                 self.assertIn("article_instructions", material)
                 answer.update(verdict="revise", delivery={"kind": "files", "documents": [
@@ -568,7 +597,8 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertNotIn("openings", document(material["project_skills"]))
                 self.assertEqual(
                     document(previous[draft]["draft_documents"])["article.md"],
-                    article_heading + "\ndraft-" + stage[-1] + (" edited" if polish else ""),
+                    article_heading + "\ndraft-1" + " edited"*int(stage[-1]) if route
+                    else article_heading + "\ndraft-" + stage[-1] + (" edited" if polish else ""),
                 )
                 answer["verdict"] = (
                     "pass" if passes and (stage == f"fact-check-{pass_at}" or serial or bundle) else "revise"
@@ -580,6 +610,8 @@ class EditorialRuntimeTests(CollaborationFixture):
                     )
                 if charts and answer["verdict"] == "pass":
                     answer["charts"] = [SERIES]
+                if route and answer["verdict"] == "revise":
+                    answer.update(repair="language", text="Mechanical cadence. " + stage)
             else:
                 self.assertEqual(agent.home, policy.agents["claude-2"].home)
                 self.assertFalse(tools)
@@ -688,9 +720,12 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertIn("04 · four · 通过", saved[-1].read_text())
                 self.assertIn(f"{len(posts)}/{len(posts)} 篇通过", readable("/result", final))
                 self.assertEqual([p["draft"] for p in cast(list[Document], final["post_reviews"])],
-                                 [reviewed_stage(3 if name == "four.md" else 1) for name in posts])
+                                 [reviewed_stage(3 if name == "four.md" else 2 if route and name=="two.md" else 1)
+                                  for name in posts])
                 expected_stages = [stage for i in range(1, 4) for stage in
                                    dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-posts-{i}"])]
+                if polish == "wording":
+                    expected_stages = [s for s in expected_stages if s not in {"draft-2","draft-3"}]
                 if interruption in ("timeout", "sleep_twice"):
                     expected_stages = expected_stages[:4] + expected_stages[-3:]
                 if interruption == "polish":
@@ -703,8 +738,31 @@ class EditorialRuntimeTests(CollaborationFixture):
         expected = [name for i in range(1, last + 1) for name in dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-{i}"])]
         if polish == "retry_rewrite":
             expected = [name for name in expected for _ in range(2 if name.startswith("draft-polished-") else 1)]
+        if route:
+            expected = [s for s in expected if not s.startswith("draft-") or s=="draft-1" or s.startswith("draft-polished-")]
         self.assertEqual(stages, expected + ([f"artwork-{last}"] if long and passes else []))
         return team
+
+    def test_language_repairs_skip_writer_and_keep_approved_artwork_binding(self):
+        team = self.run_edition(long=True, polish="route", pass_at=3, review_rounds=3)
+        self.assertEqual(team.result()["reviewed_draft"], "draft-polished-3")
+        self.assertEqual(set(document(team.proof("draft-polished-3")["input_artifacts"])),
+                         {"draft-polished-2", "fact-check-2"})
+
+    def test_language_repairs_split_mixed_posts_and_keep_accepted_items(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, scheduled=True, archive_rejected=True,
+                             polish="route", scoped_skills=True)
+
+    def test_language_repairs_resume_single_post_without_writer(self):
+        _ = self.run_edition(long=False, per_post=True, scheduled=True, archive_rejected=True,
+                             polish="wording", scoped_skills=True)
+
+    def test_language_repairs_cannot_bypass_citation_defects(self):
+        from workflows.x_posts import enforce_sources
+
+        post = {"filename":"one.md", "verdict":"revise", "repair":"language", "sources":URL}
+        result = enforce_sources({"posts":[post]}, {"one.md":"No source"}, 250)
+        self.assertEqual(cast(list[Document],result["posts"])[0]["repair"],"author")
 
     def test_rewrite_uses_independent_worker_and_shows_both_versions(self):
         team = self.run_edition(long=True, polish="retry_rewrite", scoped_skills=True)

@@ -35,6 +35,13 @@ class PinnedSkill(PolicyModel):
 
 class RequiredPolish(PinnedSkill):
     rewrite_worker: Name | None = Field(default=None, exclude_if=_absent)
+    route_revisions: bool = Field(default=False, strict=True, exclude_if=not_)
+
+    @model_validator(mode="after")
+    def independent_editor(self):
+        if self.route_revisions and not self.rewrite_worker:
+            raise ValueError("Language repairs require an independent rewrite worker")
+        return self
 
 
 def valid_rewrite(original: str, rewritten: str) -> bool:

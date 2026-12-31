@@ -108,5 +108,5 @@ def revise_missing(
         )
     for post in sorted(available, key=lambda p: p["verdict"] == "pass")[:gap]:
         prior = str(post["reason"]) if post["verdict"] == "revise" else ""
-        post.update(verdict="revise", reason=(reason + " " + prior).strip()[:1500])
+        post.update(verdict="revise", repair="author", reason=(reason + " " + prior).strip()[:1500])
     return {**review, "posts": posts, "verdict": "revise", "text": reason}

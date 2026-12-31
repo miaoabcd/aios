@@ -34,6 +34,7 @@ class PostDecision(PolicyModel):
     verdict: Literal["pass", "revise"]
     reason: str = Field(min_length=1, max_length=1500, pattern=r"\S")
     sources: str = Field(min_length=1, max_length=6000, pattern=r"\S")
+    repair: Literal["author", "language"] | None = Field(default=None, exclude_if=not_)
 
     @model_validator(mode="after")
     def cited(self):

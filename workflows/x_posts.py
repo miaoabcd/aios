@@ -91,13 +91,13 @@ def enforce_sources(review: Document, drafts: dict[str, str], limit: int, *, ver
     corrections: list[str] = []
     for post in posts:
         filename = string_field(post, "filename")
-        if post.get("verdict") != "pass" or filename not in drafts:
+        if (post.get("verdict") != "pass" and post.get("repair") != "language") or filename not in drafts:
             continue
         issue = source_issue(drafts[filename], string_field(post, "sources"), limit)
         if not issue and verified is not None and drafts[filename].strip().splitlines()[-1] not in verified:
             issue = "The independent browser could not read this source. Supply a verifiable public citation."
         if issue:
-            post.update(verdict="revise", reason=issue)
+            post.update(verdict="revise", reason=issue, repair="author")
             corrections.append(f"{filename}: {issue}")
     if not corrections:
         return review
