@@ -219,8 +219,10 @@ class ReaderTests(TestCase):
         self.assertIn("scout", overview_text(view))
         view.update(product_parents={"notes": "Features"}, product_folders={"notes": "Guides"},
                     drive={"connected": True, "date_timezone": "UTC"},
-                    editorial_teams={"notes": {"writer": "writer", "fact_checker": "reviewer", "article_bundle": True}})
+                    editorial_teams={"notes": {"writer": "writer", "fact_checker": "reviewer", "article_bundle": True,
+                                               "required_polish": {"skill": "style", "rewrite_worker": "copydesk"}}})
         text = overview_text(view)
+        self.assertIn("copydesk", text)
         self.assertIn("Features/YYYY-MM-DD/Guides/", text)
         self.assertNotIn("按标题建目录", text)
         view["drive"] = {"connected": True}

@@ -1,6 +1,7 @@
 """Project-owned production briefs used when a user commissions a named product."""
 
 import re
+import unicodedata
 from operator import not_
 from typing import Annotated, Literal
 
@@ -32,7 +33,25 @@ class PinnedSkill(PolicyModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-RequiredPolish = PinnedSkill
+class RequiredPolish(PinnedSkill):
+    rewrite_worker: Name | None = Field(default=None, exclude_if=_absent)
+
+
+def valid_rewrite(original: str, rewritten: str) -> bool:
+    """Require changed wording outside protected material. The reviewer judges quality."""
+    protected = re.compile(
+        r'https?://[^\s)>\]]+|“[^”\n]+”|"[^"\n]+"|(?<!\w)‘[^’\n]+’(?!\w)|'
+        + r"(?<!\w)'[^'\n]+'(?!\w)|\x60[^\x60\n]+\x60|[-+−]?[$€£¥]?\d+(?:[.,:/]\d+)*%?"
+    )
+    if sorted(protected.findall(original)) != sorted(protected.findall(rewritten)):
+        return False
+
+    def words(text: str) -> str:
+        plain = unicodedata.normalize("NFKC", protected.sub(" ", text)).casefold()
+        return "".join(c for c in plain if c.isalpha())
+
+    after = words(rewritten)
+    return bool(after) and after != words(original)
 
 
 class PostResearch(PolicyModel):
@@ -77,6 +96,8 @@ class EditorialTeam(PolicyModel):
         if (self.post_character_limit or self.source_index_name) and not self.review_each_post:
             raise ValueError("Post limits and the batch index require per-item review")
         members = [self.writer, self.fact_checker, *([self.designer] if self.designer else [])]
+        if self.required_polish and self.required_polish.rewrite_worker:
+            members.append(self.required_polish.rewrite_worker)
         if self.post_research:
             if not self.review_each_post:
                 raise ValueError("Independent topic selection needs per-post review")
@@ -145,6 +166,8 @@ class ProjectProduct(PolicyModel):
             if set(task.assignments) - set(members):
                 raise ProductConflict("所选角色与该成品的制作流程不符。")
             members.update(task.assignments)
+        if self.editorial.required_polish and self.editorial.required_polish.rewrite_worker in members.values():
+            raise ProductConflict("改写人不能兼任本轮的其他制作角色。")
         if self.editorial.post_research and (
             self.editorial.post_research.worker in members.values() or task.data_class != "public" or task.account_reads
         ):

@@ -203,6 +203,7 @@ class EditorialRuntimeTests(CollaborationFixture):
         resume_research: bool = False,
         overflow: int = 0,
         interruption: str = "",
+        neon: bool = False,
     ) -> Collaboration:
         raw = self.cfg.model_dump(mode="json")
         raw["project_tools"] = {
@@ -216,7 +217,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             }
         }
         _ = (self.root / "controller.json").write_text(json.dumps(raw))
-        if interruption:
+        if interruption or neon:
             defaults = self.cfg.gui_permissions("p")
             current = project_permissions(self.cfg.resource_root, "p", defaults, None)
             current.permissions.browsers["browser:alpha"] = defaults.browsers["browser:alpha"].model_copy(
@@ -234,7 +235,13 @@ class EditorialRuntimeTests(CollaborationFixture):
         writing_skills = ("trends",) if polish and per_post else ("openings",) if polish else ("polish", "openings") if long else ("polish",)
         art_skills = ("visuals",) if long and polish else ()
         package = Package.read(b"---\nname: copyedit\ndescription: Revise\n---\nEdit prose.", archive=False)
-        required = RequiredPolish(skill=package.name, sha256=package.checksum()) if polish else None
+        strict = polish in {"rewrite", "unchanged", "retry_rewrite"}
+        if strict:
+            home = self.root / "editor"
+            home.mkdir()
+            policy.agents["editor"] = policy.agents["claude"].model_copy(update={"home": home, "roles": frozenset({"reviewer"})})
+        required = RequiredPolish.model_validate({"skill": package.name, "sha256": package.checksum(),
+            **({"rewrite_worker": "editor"} if strict else {})}) if polish else None
         member = EditorialTeam(
             writer="claude", language="Italian",
             post_research=PostResearch.model_validate({"worker":"reader","skills":["trends"],
@@ -249,7 +256,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             illustrated_pdf=illustrated,
             publish_html=publish_html,
             required_polish=required,
-            fact_checker="codex",
+            fact_checker="gemini" if neon else "codex",
             designer="claude-2" if long else None,
             archive_rejected=archive_rejected, review_each_post=per_post, review_rounds=review_rounds,
             stage_skills={"operator": writing_skills, "researcher": ("originality",), "architect": art_skills} if scoped_skills else None,
@@ -348,7 +355,7 @@ class EditorialRuntimeTests(CollaborationFixture):
             stage = string_field(material, "stage")
             stages.append(stage)
             if per_post and tools:
-                self.assertEqual("--research-only" in next(iter(tools.values())).args, bool(interruption))
+                self.assertEqual("--research-only" in next(iter(tools.values())).args, bool(interruption or neon))
             if interruption == "review_timeout" and stage == "fact-check-posts-2":
                 raise subprocess.TimeoutExpired("reviewer", 1800)
             if interruption == "timeout" and stage == "draft-2":
@@ -382,7 +389,10 @@ class EditorialRuntimeTests(CollaborationFixture):
                 fresh.return_value = True
             if stage.startswith("draft-polished-"):
                 self.assertFalse(tools)
-                self.assertEqual(agent.home, policy.agents["claude"].home)
+                self.assertEqual(agent.home, policy.agents["editor" if strict else "claude"].home)
+                if strict:
+                    self.assertIn("Rewrite", string_field(material, "role_guide"))
+                    self.assertNotIn("Keep good prose", string_field(material, "role_guide"))
                 self.assertEqual(set(document(material["project_skills"])), {"copyedit"})
                 self.assertNotIn("objective", material)
                 self.assertNotIn("verified_inputs", material)
@@ -393,7 +403,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertNotIn(URL, str(items))
                     self.assertIn("250", string_field(material, "role_guide"))
                     for item in items:
-                        item["body"] = "Edited " + string_field(item, "body")
+                        body = string_field(item, "body")
+                        if polish == "unchanged" and item["filename"] == "two.md":
+                            item["body"] = body.upper() + "!!"
+                        else:
+                            item["body"] = "Edited " + body
                     if polish == "invalid":
                         items[1] = items[0]
                     output = logs / (stage + "-output")
@@ -404,7 +418,10 @@ class EditorialRuntimeTests(CollaborationFixture):
                 body = string_field(material, "article")
                 self.assertTrue(body.endswith(stage.replace("draft-polished-", "draft-")))
                 output = logs / (stage + "-output")
-                _ = output.write_text(json.dumps({"markdown": body + (URL if polish == "invalid" else " edited")}))
+                suffix = URL if polish == "invalid" else " edited"
+                if polish == "unchanged" or (polish == "retry_rewrite" and stages.count(stage) == 1):
+                    suffix = "!!"
+                _ = output.write_text(json.dumps({"markdown": body + suffix}))
                 if polish == "failed":
                     return WorkerReply(CommandOutput(1, output, output), "process_failed")
                 return WorkerReply(CommandOutput(0, output, output), "completed", output.read_text())
@@ -434,6 +451,15 @@ class EditorialRuntimeTests(CollaborationFixture):
                     for skill in want:
                         self.assertEqual((snapshot.directory / skill / "references/note.txt").read_text(), skill)
             inputs = cast(list[Document], material.get("verified_inputs", []))
+            if strict and stage.startswith("fact-check-"):
+                before = document(material["before_rewrite"])
+                self.assertTrue(before)
+                self.assertNotIn("sources.md", before)
+                self.assertIn("Compare", string_field(material, "role_guide"))
+                if per_post:
+                    self.assertEqual(set(before), set(posts) if stage.endswith("-1") else {"four.md"})
+                else:
+                    self.assertEqual(before["article.md"], "# Two surveys\ndraft-" + stage[-1])
             answer: Document = {"text": stage, "verdict": "pass"}
             previous = {string_field(i, "stage"): i for i in inputs}
             if review_rounds is not None and not stage.startswith("artwork-") and not (gap_at_start and stage == "fact-check-1"):
@@ -466,6 +492,14 @@ class EditorialRuntimeTests(CollaborationFixture):
                 answer["delivery"] = {"kind": "files", "documents": [
                     {"name": n, "source": "utf8", "content": content(n)} for n in names]}
             elif stage.startswith("fact-check-posts-"):
+                if neon:
+                    self.assertEqual(agent.engine, "gemini")
+                    self.assertFalse(tools)
+                    self.assertNotIn("browser-use", document(material["skills"]))
+                    if stage == "fact-check-posts-2":
+                        self.assertEqual(material["source_snapshots"], {})
+                    else:
+                        self.assertIn("independent snapshot", str(material["source_snapshots"]))
                 draft = reviewed_stage(int(stage.split("-")[-1]))
                 self.assertNotIn("writing_sample_comparison", previous[draft])
                 originals = document(previous[draft]["draft_documents"])
@@ -583,6 +617,11 @@ class EditorialRuntimeTests(CollaborationFixture):
                     notices.add(text)
                     self.assertEqual(Scheduler(self.db, capacity=self.capacity).control(team.ctx, "resume"), "queued")
                 self.assertEqual(len(notices), 2, "Repeated pauses must not get deduplicated by Telegram")
+            if polish == "unchanged":
+                self.assertEqual(self.dispatch(team), "polish_failed")
+                self.assertEqual(stages, ["draft-1", "draft-polished-1", "draft-polished-1"])
+                self.assertFalse(deliver_next(self.db, self.cfg, "p"))
+                return team
             if polish in ("missing", "wrong", "failed", "invalid"):
                 self.assertEqual(self.dispatch(team), "polish_failed")
                 self.assertEqual(stages, ["draft-1", "draft-polished-1"] if polish in ("failed", "invalid") else ["draft-1"])
@@ -662,8 +701,37 @@ class EditorialRuntimeTests(CollaborationFixture):
                 return team
         last = pass_at if passes else 1 if gap_at_start else effective_rounds
         expected = [name for i in range(1, last + 1) for name in dict.fromkeys([f"draft-{i}", reviewed_stage(i), f"fact-check-{i}"])]
+        if polish == "retry_rewrite":
+            expected = [name for name in expected for _ in range(2 if name.startswith("draft-polished-") else 1)]
         self.assertEqual(stages, expected + ([f"artwork-{last}"] if long and passes else []))
         return team
+
+    def test_rewrite_uses_independent_worker_and_shows_both_versions(self):
+        team = self.run_edition(long=True, polish="retry_rewrite", scoped_skills=True)
+        self.assertEqual(team.proof("draft-polished-2")["worker_id"], "editor")
+        self.assertEqual(team.result()["reviewed_draft"], "draft-polished-2")
+
+    def test_rewrite_blocks_punctuation_only_article(self):
+        _ = self.run_edition(long=True, polish="unchanged", scoped_skills=True)
+
+    def test_rewrite_protects_numbers_quotes_and_ignores_formatting(self):
+        from core.project_products import valid_rewrite
+
+        old = 'I paid $20. She said "No way."'
+        self.assertTrue(valid_rewrite(old, 'It cost me $20. She said "No way."'))
+        for bad in ('**I paid $20!** She said "No way."', 'It cost me $25. She said "No way."',
+                    'It cost me $20. She said "Fine."', 'I paid $20. She said "No way."!!'):
+            self.assertFalse(valid_rewrite(old, bad))
+        with self.assertRaises(ValueError):
+            _ = EditorialTeam(writer="a", fact_checker="b", review_each_post=True,
+                              required_polish=RequiredPolish.model_validate(
+                                  {"skill": "style", "sha256": "a"*64, "rewrite_worker": "b"}))
+
+    def test_rewrite_blocks_single_unedited_post(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, polish="unchanged", scoped_skills=True)
+
+    def test_rewrite_retry_only_includes_returned_posts(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, archive_rejected=True, polish="rewrite", scoped_skills=True)
 
     def test_revision_timeout_delivers_previous_approvals_and_allows_targeted_retry(self):
         _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
@@ -804,6 +872,38 @@ class EditorialRuntimeTests(CollaborationFixture):
 
     def test_missing_post_skill_blocks_review_and_upload(self):
         _ = self.run_edition(long=False, per_post=True, linked=True, polish="missing")
+
+    def test_neon_reviews_public_linked_posts_without_receiving_tools(self):
+        opened: list[str] = []
+
+        async def pages(server: StdioTool, urls: list[str], _deadline: float) -> dict[str,str]:
+            self.assertIn("--research-only", server.args)
+            self.assertEqual(len(urls), 1)
+            opened.extend(urls)
+            if len(opened) == 2:
+                return {}
+            audit = Path(server.args[server.args.index("--audit-file") + 1])
+            record(audit, "browser_navigate", urls[0].encode())
+            record(audit, "browser_snapshot", b"independent snapshot")
+            record(audit, "research_url", urls[0].encode())
+            return {urls[0]: "independent snapshot"}
+
+        with (patch("core.agent_registry.subscription_available", return_value=True),
+              patch("workflows.x_posts.read_pages", side_effect=pages) as reader):
+            team = self.run_edition(long=False, scheduled=True, archive_rejected=True, per_post=True,
+                                    linked=True, neon=True, polish="rewrite", scoped_skills=True)
+        self.assertEqual(reader.call_count, 3)
+        self.assertEqual(team.proof("fact-check-posts-2")["verdict"], "revise")
+        self.assertEqual(team.proof("fact-check-posts-2")["gui_observations"], {"browser-alpha":[]})
+        self.assertEqual(team.proof("fact-check-posts-3")["worker_id"], "gemini")
+
+    def test_neon_unreadable_page_cannot_be_approved(self):
+        from workflows.x_posts import enforce_sources
+
+        links = [URL + "/one", URL + "/two"]
+        review: Document = {"posts": [{"filename":u, "verdict":"pass", "sources":u} for u in links]}
+        answer = enforce_sources(review, {u:"An opinion\n\n" + u for u in links}, 250, verified={links[0]})
+        self.assertEqual([p["verdict"] for p in cast(list[Document],answer["posts"])], ["pass","revise"])
 
     def test_linked_manual_posts_repair_only_missing_or_oversized_item(self):
         team = self.run_edition(long=False, archive_rejected=True, per_post=True, linked=True)

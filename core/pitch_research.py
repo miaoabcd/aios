@@ -215,7 +215,8 @@ def collect(ctl: Control, project: str, ballot: str, spec: DailySchedule, *, ser
             start = end - timedelta(days=research.days)
             navigation = (
                 "Request BOTH exact URLs through the reader protocol. " if text_reader else
-                "Directly call browser_navigate on BOTH URLs exactly as returned, then inspect the pages. Use browser_snapshot for evidence. "
+                "Use direct browser tools for any reader requests in the skill, including listings. No JSON URL requests. "
+                + "Call browser_navigate on BOTH URLs exactly as returned and inspect each with browser_snapshot. "
             )
             minimum = max(0, (spec.candidate_count or 3) - len(cards) - saved)
             prompt: Document = {

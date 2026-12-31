@@ -48,6 +48,7 @@ from core.project_products import (
     PinnedSkill,
     ProjectProduct,
     ProjectProducts,
+    RequiredPolish,
 )
 from core.project_schedules import (
     DailySchedule,
@@ -91,6 +92,44 @@ def daily(clock: str = "09:00", zone: str = "Asia/Shanghai") -> DailySchedule:
 
 
 class ScheduleTests(ManagementFixture):
+    def test_neon_checker_requires_linked_posts_and_disposable_browser(self):
+        ctl = self.control()
+        agent = ctl.policy.agents["worker"]
+        ctl.policy.agents["neon"] = agent.model_copy(update={"engine": "gemini", "models": frozenset(),
+                                                               "roles": frozenset({"researcher"})})
+        browser = BrowserBinding(root=self.root / "profiles", chrome=chrome_executable(), origin="https://example.org")
+        ctl.cfg.project_tools["p"] = {"browser:p": browser}
+        ctl.policy.agents["writer"] = agent.model_copy(update={"roles": frozenset({"operator"})})
+        staff = EditorialTeam(writer="writer", fact_checker="neon", review_each_post=True, post_character_limit=250)
+        product = ProjectProduct(names=("posts",), files=("post.md", "sources.md"), browser="browser:p",
+                                 instructions="Write posts", editorial=staff)
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": ProjectWorkers.key("p", ctl.context("p").project)})
+        with self.assertRaises(ValueError):
+            _ = ctl.products("p", ProjectProducts(products=(product,)))
+        linked = staff.model_copy(update={"post_format":"x_with_source"})
+        catalog = ProjectProducts(products=(product.model_copy(update={"editorial":linked}),))
+        self.assertEqual(ctl.products("p", catalog), catalog)
+        ctl.cfg.project_tools["p"]["browser:p"] = browser.model_copy(update={"persistent":True})
+        with self.assertRaises(ValueError):
+            _ = ctl.products("p", catalog)
+
+    def test_rewrite_worker_must_be_available_for_text_review(self):
+        ctl = self.control()
+        worker = ctl.policy.agents["worker"]
+        ctl.policy.agents["writer"] = worker.model_copy(update={"roles": frozenset({"operator"})})
+        ctl.policy.agents["checker"] = worker.model_copy(update={"roles": frozenset({"operator", "researcher"})})
+        ctl.cfg.project_tools["p"] = {"browser:p": BrowserBinding(
+            root=self.root / "profiles", chrome=chrome_executable(), origin="https://example.org")}
+        product = ProjectProduct(names=("posts",), files=("post.md", "sources.md"), browser="browser:p",
+            instructions="Write posts", editorial=EditorialTeam(writer="writer", fact_checker="checker",
+                review_each_post=True, required_polish=RequiredPolish(skill="style", sha256="1"*64, rewrite_worker="copydesk")))
+        catalog = ProjectProducts(products=(product,))
+        self.addCleanup(self.db.project_briefs.delete_one, {"_id": ProjectWorkers.key("p", ctl.context("p").project)})
+        with self.assertRaisesRegex(ValueError, "copydesk"):
+            _ = ctl.products("p", catalog)
+        ctl.policy.agents["copydesk"] = worker.model_copy(update={"roles": frozenset({"reviewer"})})
+        self.assertEqual(ctl.products("p", catalog), catalog)
+
     def test_pitch_sources_need_recent_independent_evidence_and_browser_visits(self):
         start = datetime.fromisoformat("2026-03-01T06:00:00+00:00")
         end = datetime.fromisoformat("2026-03-08T06:00:00+00:00")

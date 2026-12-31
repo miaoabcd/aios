@@ -620,7 +620,18 @@ class Control:
                 if staff := product.editorial:
                     if staff.review_rounds and staff.review_rounds > cfg.article_review_limits.get(key, self.policy.max_rounds):
                         raise ValueError("长文审核轮数超过此工作区的部署上限。")
-                    duties = [(staff.writer, {"operator"}), (staff.fact_checker, {"operator", "researcher"})]
+                    checker = self.policy.agents.get(staff.fact_checker)
+                    check_roles = {"operator", "researcher"}
+                    if checker and checker.engine == "gemini":
+                        binding = cfg.project_tools.get(project, {}).get(product.browser or "")
+                        if (staff.post_format != "x_with_source" or "public" not in checker.data_classes
+                                or not roster.allows_model(staff.fact_checker, checker)
+                                or not isinstance(binding, BrowserBinding) or binding.persistent or binding.display is not None):
+                            raise ValueError("Text review needs public linked posts and a disposable headless browser")
+                        check_roles = {"researcher"}
+                    duties = [(staff.writer, {"operator"}), (staff.fact_checker, check_roles)]
+                    if staff.required_polish and staff.required_polish.rewrite_worker:
+                        duties.append((staff.required_polish.rewrite_worker, {"reviewer"}))
                     if scout := staff.post_research:
                         reader = self.policy.agents.get(scout.worker)
                         binding = cfg.project_tools.get(project, {}).get(product.browser or "")
@@ -742,7 +753,8 @@ class Control:
         team.budget.model_policy().check_data(task.data_class)
         tool = cfg.tool_servers()[project][key]
         operators = [worker]
-        if task.mode == "editorial" and (checker := task.assignments.get("researcher")):
+        if (task.mode == "editorial" and (checker := task.assignments.get("researcher"))
+                and not ((agent := self.policy.agents.get(checker)) and agent.engine == "gemini")):
             operators.append(checker)
         for worker in operators:
             team.registry.ensure_browser(

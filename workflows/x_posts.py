@@ -1,13 +1,24 @@
 """Per-post checks for an opt-in, source-linked X publication."""
 
+import asyncio
+import hashlib
 import re
+import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
+from exceptiongroup import ExceptionGroup
+from mcp import McpError
 from pydantic import TypeAdapter
 from twitter_text import extract_urls, parse_tweet
 
+from core.cancellation import cancellation_check
 from core.documents import Document, string_field
 from core.project_permissions import https_origin
+from core.project_products import source_note
+from core.research_reader import read_pages
+from core.tool_receipts import observations
+from workers.mcp import StdioTool
 
 
 def source_issue(text: str, sources: str, limit: int) -> str | None:
@@ -34,7 +45,47 @@ def source_issue(text: str, sources: str, limit: int) -> str | None:
     return None
 
 
-def enforce_sources(review: Document, drafts: dict[str, str], limit: int) -> Document:
+def review_snapshots(server: StdioTool, drafts: dict[str, str], deadline: float) -> dict[str, str]:
+    """Open this revision's public citations independently of the author and scout."""
+    if (not {"--research-only", "--scheduler-run", "--audit-file"}.issubset(server.args)
+            or {"--display", "--persistent"}.intersection(server.args)):
+        raise ValueError("Text review requires an audited disposable browser")
+    links: dict[str, None] = {}
+    for name, text in drafts.items():
+        if source_note(name):
+            continue
+        link = text.strip().splitlines()[-1] if text.strip() else ""
+        if link.startswith("https://") and len(link) <= 4096 and extract_urls(link) == [link]:
+            links[link] = None
+    # A malformed draft may lack a final URL. Read its source note for repair advice.
+    if not links:
+        for name, text in drafts.items():
+            if source_note(name):
+                links.update(dict.fromkeys(u for u in extract_urls(text) if u.startswith("https://")))
+    urls: list[str] = []
+    for url in links:
+        try:
+            _ = https_origin("https://" + urlsplit(url).netloc)
+        except ValueError:
+            continue
+        if len(url) <= 4096:
+            urls.append(url)
+    if not urls or time.monotonic() >= deadline:
+        return {}
+    try:
+        pages = asyncio.run(read_pages(server, urls[:30], deadline))
+    except (ExceptionGroup, OSError, TimeoutError, McpError):
+        if check := cancellation_check.get():
+            check()
+        return {}
+    audit = Path(server.args[server.args.index("--audit-file")+1])
+    if not any(pages.values()):
+        return {}
+    visited = {entry["sha256"] for entry in observations(audit, "browser:review") if entry["operation"] == "research_url"}
+    return {u: text for u, text in pages.items() if text.strip() and hashlib.sha256(u.encode()).hexdigest() in visited}
+
+
+def enforce_sources(review: Document, drafts: dict[str, str], limit: int, *, verified: set[str] | None = None) -> Document:
     """Downgrade only false passes before freezing the validated review for retries."""
     posts = TypeAdapter(list[Document]).validate_python(review["posts"])
     corrections: list[str] = []
@@ -43,6 +94,8 @@ def enforce_sources(review: Document, drafts: dict[str, str], limit: int) -> Doc
         if post.get("verdict") != "pass" or filename not in drafts:
             continue
         issue = source_issue(drafts[filename], string_field(post, "sources"), limit)
+        if not issue and verified is not None and drafts[filename].strip().splitlines()[-1] not in verified:
+            issue = "The independent browser could not read this source. Supply a verifiable public citation."
         if issue:
             post.update(verdict="revise", reason=issue)
             corrections.append(f"{filename}: {issue}")

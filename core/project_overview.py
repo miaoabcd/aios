@@ -128,8 +128,12 @@ def overview_text(view: Document) -> str:
             lines.append(f"• {product}通过审核后{layout}，随文交付来源说明中的独立文本附件。")
         elif staff.get("article_title_filenames"):
             lines.append(f"• {product}交付文件按最终文章标题命名。")
+        polish = ""
+        if is_document(pin := staff.get("required_polish")):
+            polish = (f"每轮由 {editor} 使用 {pin['skill']} 改写正文，审核员对照原稿审核。"
+                      if (editor := pin.get("rewrite_worker")) else f"每轮送审前必须单独使用 {pin['skill']} 润色本轮正文。")
         lines.append(f"• {product}由 {staff['writer']} 撰稿，{staff['fact_checker']} 独立查证并审核。"
-                     + (f"每轮送审前必须单独使用 {pin['skill']} 润色本轮正文。" if is_document(pin := staff.get("required_polish")) else "")
+                     + polish
                      + (f"最多审核 {staff['review_rounds']} 轮（含初审）。" if staff.get("review_rounds") else "")
                      + (f"通过后由 {staff['designer']} 设计封面，按核准数据绘制必要的图表。" if staff.get("designer") else "")
                      + ("逐篇放行，只返修未通过的稿件；Drive 和 Telegram 仅交付最终结果。" if staff.get("review_each_post") else "")
