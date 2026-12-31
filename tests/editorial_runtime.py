@@ -745,9 +745,15 @@ class EditorialRuntimeTests(CollaborationFixture):
 
     def test_language_repairs_skip_writer_and_keep_approved_artwork_binding(self):
         team = self.run_edition(long=True, polish="route", pass_at=3, review_rounds=3)
-        self.assertEqual(team.result()["reviewed_draft"], "draft-polished-3")
+        result = team.result()
+        self.assertEqual(result["reviewed_draft"], "draft-polished-3")
         self.assertEqual(set(document(team.proof("draft-polished-3")["input_artifacts"])),
                          {"draft-polished-2", "fact-check-2"})
+        files = final_documents(team.ws.root, result, "files")
+        self.assertEqual(files["article.md"][0].read_text(), "# Two surveys\ndraft-1 edited edited edited")
+        self.assertIn("article-cover.png", files)
+        with self.assertRaises(RecoveryError):
+            _ = final_documents(team.ws.root, {**result, "reviewed_draft": "draft-1"}, "files")
 
     def test_language_repairs_split_mixed_posts_and_keep_accepted_items(self):
         _ = self.run_edition(long=False, per_post=True, linked=True, scheduled=True, archive_rejected=True,
@@ -767,7 +773,10 @@ class EditorialRuntimeTests(CollaborationFixture):
     def test_rewrite_uses_independent_worker_and_shows_both_versions(self):
         team = self.run_edition(long=True, polish="retry_rewrite", scoped_skills=True)
         self.assertEqual(team.proof("draft-polished-2")["worker_id"], "editor")
-        self.assertEqual(team.result()["reviewed_draft"], "draft-polished-2")
+        result = team.result()
+        self.assertEqual(result["reviewed_draft"], "draft-polished-2")
+        files = final_documents(team.ws.root, result, "files")
+        self.assertEqual(files["article.md"][0].read_text(), "# Two surveys\ndraft-2 edited")
 
     def test_rewrite_blocks_punctuation_only_article(self):
         _ = self.run_edition(long=True, polish="unchanged", scoped_skills=True)

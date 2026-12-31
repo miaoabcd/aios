@@ -37,6 +37,9 @@ class Delivery(PolicyModel):
 
 def producing_stage(mode: object, role: str, stage: str) -> bool:
     if mode == "editorial":
+        # A dedicated rewrite worker records the polished draft under the reviewer role.
+        if role == "reviewer":
+            return stage.startswith("draft-polished-") and stage.removeprefix("draft-polished-").isdecimal()
         return role == "operator" and stage.startswith("draft-")
     if mode == "study":
         return stage.startswith("report-")
