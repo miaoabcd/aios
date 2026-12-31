@@ -16,9 +16,48 @@ from core.cancellation import cancellation_check
 from core.documents import Document, string_field
 from core.project_permissions import https_origin
 from core.project_products import source_note
-from core.research_reader import read_pages
+from core.research_reader import POST_SLOTS, read_pages
+from core.team_policy import PolicyModel
 from core.tool_receipts import observations
 from workers.mcp import StdioTool
+
+
+class PartialPosts(PolicyModel):
+    """Unreviewed, read-only first-turn work. Reuse only on an exact lead match."""
+    slots: list[str]
+    events: list[Document]
+    bodies: dict[str, str]
+    notes: str
+    minimum: int
+
+    def retained_events(self) -> list[Document]:
+        return [e for n,e in zip(self.slots,self.events,strict=True) if n in self.bodies]
+
+    def missing(self) -> list[str]:
+        return [n for n in self.slots if n not in self.bodies]
+
+    def arrange(self, slots: list[str], events: list[Document]) -> tuple[list[Document], dict[str,str]]:
+        # A recheck can invalidate a page, change the order, or shrink an oversized batch.
+        # Keep surviving drafts at their old indices when possible. Never transfer a
+        # previous draft to a different event, even if it occupied the same filename.
+        unused = events.copy()
+        ordered: dict[str, Document] = {}
+        bodies: dict[str, str] = {}
+        for name, lead in zip(self.slots,self.events,strict=True):
+            if name in slots and name in self.bodies and lead in unused:
+                ordered[name] = lead
+                bodies[name] = self.bodies[name]
+                unused.remove(lead)
+        for name in slots:
+            if name in ordered:
+                continue
+            lead = unused.pop(0)
+            ordered[name] = lead
+            if lead in self.events:
+                old_name = self.slots[self.events.index(lead)]
+                if old_name in self.bodies:
+                    bodies[name] = self.bodies[old_name]
+        return [ordered[n] for n in slots], bodies
 
 
 def source_issue(text: str, sources: str, limit: int) -> str | None:
@@ -50,18 +89,18 @@ def review_snapshots(server: StdioTool, drafts: dict[str, str], deadline: float)
     if (not {"--research-only", "--scheduler-run", "--audit-file"}.issubset(server.args)
             or {"--display", "--persistent"}.intersection(server.args)):
         raise ValueError("Text review requires an audited disposable browser")
-    links: dict[str, None] = {}
+    links: dict[str, str] = {}
     for name, text in drafts.items():
         if source_note(name):
             continue
         link = text.strip().splitlines()[-1] if text.strip() else ""
         if link.startswith("https://") and len(link) <= 4096 and extract_urls(link) == [link]:
-            links[link] = None
+            links[link] = links.get(link, "") + text.rsplit(link, 1)[0]
     # A malformed draft may lack a final URL. Read its source note for repair advice.
     if not links:
         for name, text in drafts.items():
             if source_note(name):
-                links.update(dict.fromkeys(u for u in extract_urls(text) if u.startswith("https://")))
+                links.update(dict.fromkeys((u for u in extract_urls(text) if u.startswith("https://")), ""))
     urls: list[str] = []
     for url in links:
         try:
@@ -73,7 +112,7 @@ def review_snapshots(server: StdioTool, drafts: dict[str, str], deadline: float)
     if not urls or time.monotonic() >= deadline:
         return {}
     try:
-        pages = asyncio.run(read_pages(server, urls[:30], deadline))
+        pages = asyncio.run(read_pages(server, urls[:POST_SLOTS], deadline, review_bodies=links))
     except (ExceptionGroup, OSError, TimeoutError, McpError):
         if check := cancellation_check.get():
             check()

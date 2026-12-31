@@ -87,15 +87,25 @@ def readable(cmd: str, value: object) -> str:
         return f"已切换到项目 {value['project']}。"
     if (cmd in ("/status", "/result", "/resume", "/pause") and value.get("status") == "paused"
             and is_document(gap := value.get("research_gap"))):
+        step = {"draft-1":"写作","draft-polished-1":"润色","fact-check-posts-1":"审核"}.get(str(gap.get("step")))
+        if step and not gap.get("preserved"):
+            return (f"短帖{step}暂停 · 第 {gap['attempt']} 次 · {gap['reason']}。未上传。\n"
+                    f"继续原任务 /resume {value['run_id']}\n停止 /stop {value['run_id']}")
         reason = {"browser":"浏览器读取中断", "worker":"调研员未返回有效结果", "deadline":"调研时间已用完",
-                  "rounds":"调研和补采轮次已用完"}.get(str(gap.get("reason")), "可核实的选题不足")
+                  "rounds":"调研和补采轮次已用完"}.get(str(gap.get("reason")), str(gap.get("reason","可核实的选题不足")))
         count, minimum = int(str(gap["accepted"])), int(str(gap["minimum"]))
-        lines = [f"短帖调研暂停 · 第 {gap.get('attempt', 1)} 次 · {reason}。",
-                 f"已保留 {count}/{minimum} 个选题，还差 {minimum-count} 个。"]
+        lines = [f"短帖{step or '调研'}暂停 · 第 {gap.get('attempt', 1)} 次 · {reason}。",
+                 f"已保留 {count}/{minimum} 个选题" + (f"，还差 {minimum-count} 个。" if count < minimum else "。")]
         if target := int(str(gap.get("feed_minimum", 0))):
             used = int(str(gap["signals"]))
             lines.append(f"其中指定来源 {used}/{target} 个" + (f"，还差 {target-used} 个。" if used < target else "，已达标。"))
-        lines.extend(["尚未写作，未上传。继续后会重新核验已有线索并补采。", f"继续原任务 /resume {value['run_id']}",
+        if gap.get("preserved"):
+            lines.append(f"已保存 {gap['preserved']} 篇初稿，未上传。继续后核验选题并补齐缺稿。")
+            if gap.get("missing"):
+                lines.append("待补文件：" + _plain(gap["missing"]))
+        else:
+            lines.append("尚未写作，未上传。继续后会重新核验已有线索并补采。")
+        lines.extend([f"继续原任务 /resume {value['run_id']}",
                       f"停止 /stop {value['run_id']}"])
         return "\n".join(lines)
     if cmd in ("/status", "/result", "/resume", "/pause") and value.get("run_id"):

@@ -27,6 +27,14 @@ ENTRY: Document = {
 
 
 class PostSignals(TestCase):
+    def test_partial_author_gap_notice_reports_saved_drafts_and_recovery(self):
+        text = readable("/status", {"status":"paused", "run_id":"edition", "research_gap":{
+            "step":"draft-1", "reason":"缺稿或重复选题", "attempt":2, "accepted":10, "minimum":10, "preserved":10,
+            "signals":4, "feed_minimum":5, "missing":["short-post-10.md"]}})
+        for part in ("缺稿", "10 篇初稿", "short-post-10.md", "4/5", "未上传", "/resume edition"):
+            self.assertIn(part,text)
+        self.assertNotIn("尚未写作",text)
+
     def test_isolated_and_fresh(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

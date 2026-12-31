@@ -363,6 +363,10 @@ class EditorialRuntimeTests(CollaborationFixture):
                 raise subprocess.TimeoutExpired("reviewer", 1800)
             if interruption == "timeout" and stage == "draft-2":
                 raise subprocess.TimeoutExpired("writer", 1800)
+            if interruption == "initial_timeout" and stage == "draft-1" and stages.count(stage) == 1:
+                raise subprocess.TimeoutExpired("writer", 1800)
+            if interruption == "invalid" and stage == "draft-1" and stages.count(stage) <= 2:
+                return WorkerReply(CommandOutput(0, logs/"out", logs/"err"), "completed", "invalid")
             if stage == "draft-2" and (interruption == "sleep_twice" or
                                        (interruption == "sleep" and stages.count(stage) == 1)):
                 self.assertLessEqual(stages.count(stage), 2)
@@ -496,12 +500,28 @@ class EditorialRuntimeTests(CollaborationFixture):
                     self.assertIn("revision_sources", material)
                     continue
                 audit = Path(tool.args[tool.args.index("--audit-file") + 1])
+                if interruption == "no_evidence" and stage == "draft-1" and stages.count(stage) == 1:
+                    continue
                 record(audit, "browser_navigate", URL.encode())
                 record(audit, "browser_snapshot", stage.encode())
             source = URL + "/story/" + "a" * 280 if linked else URL
             if per_post and stage.startswith("draft-"):
                 names = cast(list[str], material["required_files_this_turn"])
-                self.assertEqual(names, [*posts, "sources.md"] if stage == "draft-1" else ["four.md", "sources.md"])
+                if interruption == "no_notes" and stage == "draft-1":
+                    if stages.count(stage) == 1:
+                        names.remove("sources.md")
+                    else:
+                        self.assertEqual(names, ["sources.md"])
+                        self.assertEqual(len(document(material["retained_posts"])), len(posts))
+                elif interruption == "missing" and stage == "draft-1":
+                    if stages.count(stage) == 1:
+                        names.remove("ten.md")
+                        answer.update(verdict="revise", text="One story duplicates the first.")
+                    else:
+                        self.assertEqual(names, ["ten.md", "sources.md"])
+                        self.assertEqual(len(document(material["retained_posts"])), 10)
+                else:
+                    self.assertEqual(names, [*posts, "sources.md"] if stage == "draft-1" else ["four.md", "sources.md"])
                 def content(n: str) -> str:
                     if n == "sources.md":
                         return source
@@ -636,6 +656,13 @@ class EditorialRuntimeTests(CollaborationFixture):
             patch("workflows.collaboration.run_turn", side_effect=turn),
         ):
             _ = team.submit(req, self.cfg.tool_servers()["p"])
+            if interruption == "invalid":
+                self.assertEqual(self.dispatch(team),"paused")
+                text = readable("/result",team.result())
+                for fragment in ("短帖写作暂停","返回格式错误","未上传","/resume "):
+                    self.assertIn(fragment,text)
+                self.assertFalse(deliver_next(self.db,self.cfg,"p"))
+                self.assertEqual(Scheduler(self.db, capacity=self.capacity).control(team.ctx,"resume"),"queued")
             if resume_research:
                 notices: set[str] = set()
                 for _attempt in range(2):
@@ -732,6 +759,10 @@ class EditorialRuntimeTests(CollaborationFixture):
                     expected_stages.remove("fact-check-posts-2")
                 if interruption in ("sleep", "sleep_twice"):
                     expected_stages.insert(3, "draft-2")
+                if interruption in ("initial_timeout", "missing", "no_evidence", "no_notes"):
+                    expected_stages.insert(0, "draft-1")
+                if interruption == "invalid":
+                    expected_stages = ["draft-1","draft-1",*expected_stages]
                 self.assertEqual(stages, expected_stages)
                 return team
         last = pass_at if passes else 1 if gap_at_start else effective_rounds
@@ -943,9 +974,10 @@ class EditorialRuntimeTests(CollaborationFixture):
     def test_neon_reviews_public_linked_posts_without_receiving_tools(self):
         opened: list[str] = []
 
-        async def pages(server: StdioTool, urls: list[str], _deadline: float) -> dict[str,str]:
+        async def pages(server: StdioTool, urls: list[str], _deadline: float, *, review_bodies: dict[str,str]) -> dict[str,str]:
             self.assertIn("--research-only", server.args)
             self.assertEqual(len(urls), 1)
+            self.assertEqual(set(review_bodies), set(urls))
             opened.extend(urls)
             if len(opened) == 2:
                 return {}
@@ -1013,6 +1045,36 @@ class EditorialRuntimeTests(CollaborationFixture):
             _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True, polish="required", scoped_skills=True, scout=True)
             reader.assert_called_once()
             self.assertEqual(reader.call_args.args[5]["minimum"], 10)
+
+    def test_post_first_draft_timeout_retries_read_only_without_losing_workflow(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, scheduled=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="initial_timeout")
+
+    def test_missing_browser_evidence_never_freezes_an_unaudited_draft(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, scheduled=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="no_evidence")
+
+    def test_missing_sources_note_preserves_audited_bodies(self):
+        events = [{"event": f"story {i}", "source":URL+f"/s{i}", "signal_url":URL+"/rank"} for i in range(11)]
+        with patch("workflows.collaboration.read_research", return_value=events):
+            _ = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                                 polish="required", scoped_skills=True, scout=True, overflow=1, interruption="no_notes")
+
+    def test_unreadable_result_pauses_with_an_actionable_notice_after_one_retry(self):
+        _ = self.run_edition(long=False, per_post=True, linked=True, scheduled=True, archive_rejected=True,
+                             polish="required", scoped_skills=True, interruption="invalid")
+
+    def test_missing_post_reselects_only_gap_and_preserves_overflow_through_drive(self):
+        events: list[Document] = [{"event": f"story {i}", "source":URL+f"/s{i}", "signal":"listed",
+                                   "signal_url":URL+"/rank"} for i in range(11)]
+        original = [*events[:9], {**events[9], "event":"duplicate"}, events[10]]
+        with patch("workflows.collaboration.read_research", side_effect=[original, [*events[:9],events[10],events[9]]]) as reader:
+            team = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                                    polish="required", scoped_skills=True, scout=True, overflow=1, interruption="missing")
+            self.assertEqual(reader.call_count,2)
+            self.assertEqual(reader.call_args.args[5]["minimum"],10)
+            self.assertEqual(reader.call_args.args[5]["previous_events"],[*events[:9],events[10]])
+            self.assertEqual(len(cast(list[Document], team.result()["post_reviews"])),11)
 
     def test_scheduled_extras_reach_polish_review_drive_and_individual_retry(self):
         events = [{"event": f"story {i}"} for i in range(17)]

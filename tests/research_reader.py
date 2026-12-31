@@ -23,6 +23,53 @@ from workers.reply import WorkerReply
 
 
 class ReaderTests(TestCase):
+    def test_topup_requests_only_signals_that_fit_remaining_delivery_slots(self):
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
+        base = "https://example.org/"
+        leads = [{"event":f"News {n}", "source":base+str(n), "signal":"Trend",
+                  "signal_url":base+("shared" if n<24 else f"signal-{n}")} for n in range(39)]
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
+            "core.research_reader.read_pages", return_value={base+str(n):"read" for n in [*range(39),"shared"]}
+        ):
+            job = Path(tmp)
+            output = CommandOutput(0,job/"out",job/"err")
+            turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in
+                                ({"urls":[base+"shared"]},{"events":leads[:9]},{"events":leads[9:24]},{"events":leads[24:]})]
+            result = read_research(registry,"reader",server,job,120,
+                {"stage":"post_research","minimum":10,"project_signals":[{"url":e["signal_url"]} for e in leads[24:]],
+                 "feed_minimum":5,"include_all":True},
+                lambda reply: cast(list[Document],load_document(reply.text or "")["events"]))
+            given = load_document(cast(str,turn.call_args.args[1]))["project_signals"]
+            self.assertEqual(len(cast(list[Document],given)),7)
+            self.assertCountEqual(result,leads[:31])
+
+    def test_cross_outlet_duplicate_and_signal_deficit_survive_extra_posts(self):
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
+        base = "https://example.org/"
+        leads = [{"event":f"Story {i}", "source":base+str(i), "signal":"Trend",
+                  "signal_url":base+("rank" if i in (1,2) else "signal"+str(i))} for i in range(4)]
+        leads[0]["event"] = ("Lakeside judge Clara Jenkins issued an order temporarily halting the planned "
+                             "tax break for Acme's new server campus in North County after a resident appealed.")
+        leads[1]["event"] = ("North County judge Clara Jenkins issued an emergency order temporarily halting "
+                             "the planned tax break for Acme's new server campus in Lakeside after a resident appealed.")
+        leads[2]["event"] = "Clara Jenkins dismissed a distinct zoning challenge to the Acme server campus."
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
+            "core.research_reader.read_pages", return_value={base+x:"read" for x in ("0","1","2","3","rank")}
+        ):
+            job = Path(tmp)
+            output = CommandOutput(0,job/"out",job/"err")
+            turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in
+                                ({"urls":[base+"rank"]},{"events":leads[:3]},{"events":leads[3:]})]
+            result = read_research(registry,"reader",server,job,120,
+                {"stage":"post_research","minimum":2,"project_signals":[{"url":leads[n]["signal_url"]} for n in (0,3)],
+                 "feed_minimum":2,"include_all":True},
+                lambda reply: cast(list[Document],load_document(reply.text or "")["events"]))
+            self.assertCountEqual(result,[leads[0],leads[2],leads[3]])
+            self.assertEqual(load_document(cast(str,turn.call_args.args[1]))["remaining_topics"],0)
+            self.assertEqual(load_document(cast(str,turn.call_args.args[1]))["remaining_signals"],1)
+
     def test_include_all_stops_fetching_at_target_and_keeps_every_event_across_rounds(self):
         registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
         server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
@@ -32,6 +79,7 @@ class ReaderTests(TestCase):
                               "after outside developers discovered device scans affecting students with legacy laptops "
                               "running insecure versions across multiple university networks.")
         leads[1]["event"] = "Example launched a new public fraud-prevention feature on River Desktop to limit device data collection."
+        leads[1]["signal_url"] = base+"supplement"
         duplicate = {**leads[0], "event": ("Example turned off a previously undisclosed cybersecurity fraud prevention test "
                      "on River Desktop in 2026 after researchers revealed device scanning targeting students attending remote "
                      "courses using home computers without informed consent. Customers requested full refunds."),
@@ -269,6 +317,33 @@ class ReaderTests(TestCase):
                 {"stage":"post_research","minimum":1,"feed_minimum":1,"project_signals":[{"url":base+"video"}]},
                 lambda _: [lead])
             self.assertEqual(result,[lead])
+
+    def test_review_sees_source_context_past_navigation_without_echoing_a_draft(self):
+        from workflows.x_posts import review_snapshots
+
+        url = "https://example.org/model-card"
+        claim = "The published model activates 52.8 billion of 2.66 trillion parameters. It needs 5.32 TB."
+        evidence = "Correction: the prototype, not the published model, used 52.8B of 2.66T parameters."
+        body = ("Source title\n" + "menu and widgets\n"*1100 + evidence + " End of footnote.\n"
+                + "table\n"*1500 + "Disk usage was 5.32 TB before compression.\n" + "footer\n"*1000)
+        snapshot = MagicMock(isError=False, content=[TextContent(type="text", text=body)])
+        client = AsyncMock(call_tool=AsyncMock(return_value=snapshot))
+        with (
+            TemporaryDirectory() as tmp,
+            patch("core.research_reader.stdio_client", return_value=nullcontext((None, None))),
+            patch("core.research_reader.ClientSession", return_value=nullcontext(client)),
+        ):
+            audit = Path(tmp)/"browser.jsonl"
+            record(audit, "browser_snapshot", body.encode())
+            record(audit, "research_url", url.encode())
+            server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file",str(audit)), {})
+            excerpt = review_snapshots(server, {"one.md":claim + "\n\n" + url}, time.monotonic()+30)[url]
+            self.assertLessEqual(len(excerpt),9000)
+            self.assertIn("Source title",excerpt)
+            self.assertIn(evidence + " End of footnote.",excerpt)
+            self.assertIn("Disk usage was 5.32 TB before compression.",excerpt)
+            self.assertIn("[snapshot truncated]",excerpt)
+            self.assertNotIn(claim,excerpt)
 
     def test_extended_snapshot_is_bounded_and_marks_incomplete_lists(self):
         server = StdioTool("browser", (), {})
