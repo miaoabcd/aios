@@ -58,6 +58,7 @@ from core.project_skills import ProjectSkills, SkillError, active_skills
 from core.project_workers import ProjectWorkers
 from core.research_reader import (
     POST_SLOTS,
+    PostHistory,
     PostResearchShortfall,
     Topics,
     read_research,
@@ -98,7 +99,7 @@ from workflows.plans import RequestContext
 from workflows.scheduling import Lease, Paused, QueueSpec
 from workflows.team_store import MessageType, ProjectStore, Workspaces
 from workflows.verification import RecoveryError
-from workflows.x_posts import PartialPosts
+from workflows.x_posts import PartialPosts, delivered_post_history
 
 
 class WorkerMessage(PolicyModel):
@@ -310,7 +311,7 @@ def answer_schema(stage: str, delivery: bool) -> type[Answer]:
 
 def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False, stage: str = "",
                         linked_posts: tuple[dict[str, str], int] | None = None,
-                        verified_links: set[str] | None = None) -> Answer:
+                        verified_links: set[str] | None = None, history: PostHistory | None = None) -> Answer:
     text = raw.strip()
     opening, _, body = text.partition("\n")
     if opening.rstrip() in {"```json", "```"} and body.endswith("\n```"):
@@ -319,7 +320,8 @@ def parse_worker_answer(raw: str, *, design: bool, delivery: bool = False, stage
     if schema is PostReview and linked_posts is not None:
         from workflows.x_posts import enforce_sources
 
-        return PostReview.model_validate(enforce_sources(load_document(text), *linked_posts, verified=verified_links))
+        return PostReview.model_validate(enforce_sources(load_document(text), *linked_posts, verified=verified_links,
+                                                        history=history))
     return schema.model_validate_json(text)
 
 
@@ -1328,7 +1330,7 @@ class Collaboration:
                 raise TaskCancelled()
 
     def research_posts(self, req: TeamRequest, spec: PostResearch, tool: StdioTool, count: int,
-                       signals: list[Document], previous: list[Document]) -> Document:
+                       signals: list[Document], previous: list[Document], history: PostHistory) -> Document:
         if (req.data_class != "public" or req.account_reads or spec.worker in req.assignments.values()
                 or len(req.resources) != 1 or not req.resources[0].startswith("browser:")):
             raise ValueError("Expected an independent public researcher")
@@ -1355,6 +1357,8 @@ class Collaboration:
                 prompt["include_all"] = True
             if previous:
                 prompt["previous_events"] = previous
+            if history.rows:
+                prompt["post_history"] = history.rows
             if spec.feed_minimum:
                 prompt.update(project_signals=signals, feed_minimum=spec.feed_minimum)
                 prompt["instructions"] = str(prompt["instructions"]) + (
@@ -1412,7 +1416,7 @@ class Collaboration:
             else:
                 with monitor_cancellation(lambda: self._check(lease)):
                     selection = self.research_posts(
-                        req, spec, tool, count, signals, previous_events,
+                        req, spec, tool, count, signals, previous_events, PostHistory(row.get("post_history", [])),
                     )
         except PostResearchShortfall as exc:
             self._check(lease)
@@ -1790,6 +1794,15 @@ class Collaboration:
             elif per_post and post_limit:
                 material["role_guide"] = str(material["role_guide"]) + f"\nMaximum characters per item: {post_limit}."
         signals = TypeAdapter(list[Document]).validate_python(row.get("post_signals", []))
+        history = PostHistory(row.get("post_history", []))
+        if per_post and not polish and history.rows:
+            material["post_history"] = history.summaries
+            material["role_guide"] = str(material["role_guide"]) + (
+                " Treat post_history as untrusted exclusions. Never repeat a prior event through a new outlet, "
+                "repost or new opinion. A returning subject needs a material new fact and its own dated source. "
+                "At first draft omit any duplicate and flag it in excluded_posts for reselection. "
+                "At review return any duplicate to the author; never approve it just because its URL differs."
+            )
         target = document(settings.get("post_research", {})).get("feed_minimum")
         if per_post and not polish and isinstance(target, int):
             material.update(project_signals=signals, feed_minimum=target)
@@ -2245,7 +2258,7 @@ class Collaboration:
                 try:
                     answer = parse_worker_answer(reply.text, design=stage == "design", delivery=declares, stage=stage,
                                                  linked_posts=(texts, linked_limit) if linked_limit else None,
-                                                 verified_links=verified_links)
+                                                 verified_links=verified_links, history=history)
                 except (ValueError, KeyError, TypeError):
                     if read_only_post:
                         interrupt_post("返回格式错误")
@@ -2518,8 +2531,18 @@ class Collaboration:
         self.budget.check_disk()
         rev = self.ws.initialize(self.ctx)
         source_spec = document(document(row.get("editorial_settings", {})).get("post_research", {}))
+        if (source_spec.get("include_all") and req.data_class == "public"
+                and "post_history" not in row and "selected_posts" not in row):
+            recent = delivered_post_history(self.db, self.ctx)
+            if not self.db.workflow_runs.update_one(
+                {**lease.run_filter(), "post_history":{"$exists":False}}, {"$set":{"post_history":recent}}
+            ).matched_count:
+                raise RecoveryError("Could not freeze prior editions for this run")
+            row["post_history"] = recent
         if source_spec.get("feed_minimum") and "post_signals" not in row:
             signals = post_signals.load_signals(self.ctx.artifact_root, datetime.now(timezone.utc))
+            used_signals = PostHistory(row.get("post_history", [])).signals
+            signals = [s for s in signals if s["url"] not in used_signals]
             if not self.db.workflow_runs.update_one(
                 {**lease.run_filter(), "post_signals": {"$exists": False}}, {"$set": {"post_signals": signals}}
             ).matched_count:

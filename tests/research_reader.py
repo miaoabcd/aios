@@ -23,6 +23,170 @@ from workers.reply import WorkerReply
 
 
 class ReaderTests(TestCase):
+    def test_daily_post_history_rejects_a_repost_even_with_a_new_attention_link(self):
+        base = "https://example.org/"
+        report = base+"robot-demo"
+        launch = ("Nova Robotics demonstrated its green service robot catching soccer balls "
+                  "and picking grapes in a warehouse on Friday before investors.")
+        prior = {"day":"2027-01-01","event":launch,"source":report,"link":base+"final",
+                 "signal_url":base+"old-video"}
+        def candidate(title: str, source: str, signal: str) -> Document:
+            return {"event":title,"source":source,"signal":"Top video","signal_url":base+signal}
+        reposts = [
+            candidate("Robot demo goes viral on another channel",report+"/?utm_campaign=y#watch","new-video"),
+            candidate("A different headline",base+"final","other-video"),
+            candidate(launch.replace("Friday", "Friday afternoon"),base+"wire", "alternate"),
+            candidate("Recycled video",base+"elsewhere","old-video"),
+        ]
+        new = candidate("Nova Robotics announces retail pricing for its first robot",base+"prices","new-video")
+        spare = candidate("University opens a robotics laboratory",base+"lab","alternate")
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        feeds = [{"url":base+n} for n in ("old-video","new-video","alternate","other-video")]
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn:
+            job = Path(tmp)
+            audit = job/"audit"
+            server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file",str(audit)), {})
+            async def fetch(_tool: StdioTool, urls: list[str], _deadline: float, **_kw: object) -> dict[str,str]:
+                record(audit,"browser_snapshot",b"page")
+                for url in urls:
+                    record(audit,"research_url",url.encode())
+                return dict.fromkeys(urls,"read")
+            turn.side_effect = [WorkerReply(CommandOutput(0,job/"out",job/"err"),"completed",json.dumps(data))
+                                for data in ({"urls":[e["source"] for e in [*reposts,new,spare]]},
+                                             {"events":reposts}, {"events":[new,spare]})]
+            with patch("core.research_reader.read_pages",side_effect=fetch):
+                result = read_research(registry,"reader",server,job,120,
+                    {"stage":"post_research","minimum":1,"include_all":True,"project_signals":feeds,
+                     "feed_minimum":1,"post_history":[prior],"previous_events":reposts[:1]},
+                    lambda reply: verified_topics(reply.text or "",audit,"browser:p",1,{s["url"] for s in feeds}))
+            self.assertEqual(result,[new,spare])
+            last = load_document(cast(str,turn.call_args.args[1]))
+            self.assertEqual(last["remaining_topics"],1)
+            self.assertEqual(last["remaining_signals"],1)
+            self.assertIn("duplicate",str(last["feedback"]))
+            self.assertNotIn(feeds[0],cast(list[Document],last["project_signals"]))
+            self.assertNotIn("source_repairs",last)
+
+    def test_homepage_collisions_return_specific_read_reports_for_confirmation(self):
+        base = "https://paper.example.org/"
+        urls = [base+"news/"+name for name in ("neptune-mission", "mars-samples", "rising-bills")]
+        articles = [{"event":title, "source":url, "signal":"Today", "signal_url":base}
+                    for title,url in zip(("Neptune mission launches","Mars samples arrive","Rising bills hit families"),urls,strict=True)]
+        wrong = [{**lead,"source":base} for lead in articles]
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn:
+            job = Path(tmp)
+            audit = job/"audit"
+            server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file",str(audit)), {})
+            record(audit,"browser_snapshot",b"page")
+            for url in [base,*urls]:
+                record(audit,"research_url",url.encode())
+            output = CommandOutput(0, job/"out", job/"err")
+            turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in (
+                {"urls":[base,*urls]}, {"events":wrong}, {"events":articles})]
+            with patch("core.research_reader.read_pages", return_value=dict.fromkeys([base,*urls],"read")) as fetch:
+                result = read_research(registry,"reader",server,job,120,
+                    {"stage":"post_research","minimum":2,"include_all":True},
+                    lambda reply: verified_topics(reply.text or "",audit,"browser:p",1))
+            self.assertEqual(result,articles)
+            fetch.assert_called_once()
+            request = load_document(cast(str,turn.call_args.args[1]))
+            self.assertEqual(request["remaining_topics"],2)
+            repairs = cast(list[Document],request["source_repairs"])
+            self.assertEqual([e["reason"] for e in repairs],["listing"]*3)
+            self.assertEqual([e["check_read_pages"] for e in repairs],[[u] for u in urls])
+
+    def test_resume_rechecks_listings_and_holds_duplicate_events_out_of_repairs(self):
+        base = "https://paper.example.org/"
+        fact, section, search = base+"different-company",base+"news/uk",base+"news/search?q=foo"
+        lead = {"event":"Sample event","source":fact,"signal":"Top news","signal_url":base}
+        prior = [lead,{**lead,"source":section,"event":"Another item"},{**lead,"source":search,"event":"Third item"}]
+        duplicate = {**lead,"source":base+"syndicated"}
+        conflict = {**lead,"source":fact+"?utm_source=click","event":"A different company"}
+        fixed = {**conflict,"source":base+"other-company"}
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn:
+            job = Path(tmp)
+            audit = job/"audit"
+            server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file",str(audit)), {})
+            output = CommandOutput(0,job/"out",job/"err")
+            async def fetch(_tool: StdioTool, urls: list[str], _deadline: float, **_kw: object) -> dict[str,str]:
+                record(audit,"browser_snapshot",b"page")
+                for url in urls:
+                    record(audit,"research_url",url.encode())
+                return dict.fromkeys(urls,"read")
+            turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in (
+                {"urls":[duplicate["source"],conflict["source"],fixed["source"]]},
+                {"events":[duplicate,conflict]}, {"events":[fixed]})]
+            with patch("core.research_reader.read_pages",side_effect=fetch):
+                result = read_research(registry,"reader",server,job,120,
+                    {"stage":"post_research","minimum":2,"previous_events":prior},
+                    lambda reply: verified_topics(reply.text or "",audit,"browser:p",1))
+            self.assertEqual(result,[lead,fixed])
+            first = load_document(cast(str,turn.call_args_list[0].args[1]))
+            self.assertEqual(first["accepted_events"],[lead["event"]])
+            self.assertIn("source_repairs",str(first["instructions"]))
+            last = load_document(cast(str,turn.call_args.args[1]))
+            self.assertIn("duplicate",str(last["feedback"]))
+            self.assertNotIn(conflict["source"],cast(Document,last["pages"]))
+            self.assertEqual({e["event"]: e["reason"] for e in cast(list[Document],last["source_repairs"])},
+                             {"Another item":"listing","Third item":"listing","A different company":"source_in_use"})
+
+    def test_signal_conflict_does_not_start_extra_search_after_the_count_is_met(self):
+        base = "https://paper.example.org/"
+        one = {"event":"Event one","source":base+"1","signal":"Top","signal_url":base+"popular"}
+        two = {**one,"event":"Event two","source":base+"2"}
+        fallback = {**two,"signal_url":base}
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
+            "core.research_reader.read_pages",return_value=dict.fromkeys([base,base+"1",base+"2"],"read")
+        ):
+            job = Path(tmp)
+            output = CommandOutput(0,job/"out",job/"err")
+            turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in (
+                {"urls":[base,base+"1",base+"2"]},{"events":[one,two]},{"events":[fallback]},
+                *([{"events":[one]}]*10))]
+            result = read_research(registry,"reader",server,job,120,
+                {"stage":"post_research","minimum":2,"feed_minimum":2,"include_all":True,
+                 "project_signals":[{"url":base+"popular"},{"url":base+"other"}]},
+                lambda reply: cast(list[Document],load_document(reply.text or "")["events"]))
+            self.assertEqual(result,[one,fallback])
+            self.assertIn("signal_in_use",str(load_document(cast(str,turn.call_args_list[2].args[1]))["source_repairs"]))
+            self.assertNotIn("source_repairs",load_document(cast(str,turn.call_args.args[1])))
+            self.assertEqual(turn.call_count,13)
+
+    def test_automatic_final_topup_is_bounded_and_stops_at_the_target(self):
+        base = "https://paper.example.org/"
+        leads = [{"event":"Event "+str(i),"source":base+str(i),"signal":"Top","signal_url":base} for i in (1,2)]
+        registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
+        server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
+        with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
+            "core.research_reader.read_pages",return_value=dict.fromkeys([base,base+"1",base+"2"],"read")
+        ):
+            for recover in (True,False):
+                job = Path(tmp)/str(recover)
+                job.mkdir()
+                output = CommandOutput(0,job/"out",job/"err")
+                turn.reset_mock()
+                last = leads[1:] if recover else leads[:1]
+                turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in (
+                    {"urls":[base,base+"1",base+"2"]}, *([{"events":leads[:1]}]*12), *([{"events":last}]*4))]
+                def run(job: Path) -> list[Document]:
+                    return read_research(registry,"reader",server,job,120,{"stage":"post_research","minimum":2},
+                        lambda reply: cast(list[Document],load_document(reply.text or "")["events"]))
+                if recover:
+                    self.assertEqual(run(job),leads)
+                    self.assertEqual(turn.call_count,14)
+                else:
+                    with self.assertRaises(ValueError) as caught:
+                        _ = run(job)
+                    self.assertEqual(getattr(caught.exception,"events",None),leads[:1])
+                    self.assertEqual(turn.call_count,17)
+                self.assertEqual([load_document(cast(str,c.args[1]))["fetch_rounds_left"]
+                                  for c in turn.call_args_list[12:14]], [0,3])
+                self.assertIn("final top-up",str(load_document(cast(str,turn.call_args_list[13].args[1]))["instructions"]))
+
     def test_topup_requests_only_signals_that_fit_remaining_delivery_slots(self):
         registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
         server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
@@ -235,13 +399,13 @@ class ReaderTests(TestCase):
         registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
         server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
         base = "https://example.org/"
-        lead: Document = {"event":"News 1", "source":base, "signal":"Rank", "signal_url":base+"rank"}
+        lead: Document = {"event":"News 1", "source":base+"report", "signal":"Rank", "signal_url":base+"rank"}
         with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
-            "core.research_reader.read_pages",return_value={base:"read",base+"rank":"read"}
+            "core.research_reader.read_pages",return_value={base+"report":"read",base+"rank":"read"}
         ):
             job = Path(tmp)
             output = CommandOutput(0,job/"out",job/"err")
-            turn.side_effect = [WorkerReply(output,"completed",json.dumps({"urls":[base]})),
+            turn.side_effect = [WorkerReply(output,"completed",json.dumps({"urls":[base+"report",base+"rank"]})),
                                 WorkerReply(output,"completed","{}"),subprocess.TimeoutExpired("worker", 10)]
             with self.assertRaises(ValueError) as caught:
                 _ = read_research(registry,"reader",server,job,120,{"stage":"post_research","minimum":2},lambda _: [lead])
@@ -301,18 +465,32 @@ class ReaderTests(TestCase):
             mixed = json.dumps({"events":[{"event":"Missing evidence"},lead, {**lead,"source":"file:///bad"}]})
             self.assertEqual(verified_topics(mixed, audit,"browser:p",1),[lead])
 
+    def test_corrected_report_in_same_batch_must_have_its_own_receipt(self):
+        with TemporaryDirectory() as tmp:
+            audit = Path(tmp)/"audit"
+            bad = {"event":"Space launch", "source":"https://example.org/",
+                   "signal":"Today", "signal_url":"https://example.net/now"}
+            correct = {**bad,"source":"https://example.org/articles/space-launch"}
+            data = json.dumps({"events":[bad,correct]})
+            record(audit,"browser_snapshot",b"snapshot")
+            for key in ("source","signal_url"):
+                record(audit,"research_url",bad[key].encode())
+            self.assertEqual(verified_topics(data,audit,"browser:p",1),[bad])
+            record(audit,"research_url",correct["source"].encode())
+            self.assertEqual(verified_topics(data,audit,"browser:p",1),[correct])
+
     def test_complete_verified_alternatives_survive_failed_topup(self):
         registry = cast(Registry, MagicMock(policy=MagicMock(agents={"reader": MagicMock(engine="gemini")})))
         server = StdioTool("browser", ("--research-only","--scheduler-run","run","--audit-file","file"), {})
         base = "https://example.org/"
-        lead: Document = {"event":"News 1", "source":base, "signal":"Rank", "signal_url":base+"rank"}
+        lead: Document = {"event":"News 1", "source":base+"report", "signal":"Rank", "signal_url":base+"rank"}
         with TemporaryDirectory() as tmp, patch("core.research_reader.run_turn") as turn, patch(
-            "core.research_reader.read_pages",side_effect=[{base:"read",base+"rank":"read"},OSError("offline")]
+            "core.research_reader.read_pages",side_effect=[{base+"report":"read",base+"rank":"read"},OSError("offline")]
         ):
             job = Path(tmp)
             output = CommandOutput(0,job/"out",job/"err")
             turn.side_effect = [WorkerReply(output,"completed",json.dumps(data)) for data in
-                                ({"urls":[base,base+"rank"]},{},{"urls":[base+"more"]})]
+                                ({"urls":[base+"report",base+"rank"]},{},{"urls":[base+"more"]})]
             result = read_research(registry,"reader",server,job,120,
                 {"stage":"post_research","minimum":1,"feed_minimum":1,"project_signals":[{"url":base+"video"}]},
                 lambda _: [lead])

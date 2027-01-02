@@ -61,6 +61,20 @@ SHAPE = {
 
 
 class LinkedPostTests(TestCase):
+    def test_previous_edition_link_cannot_pass_even_after_a_clean_browser_review(self):
+        from core.research_reader import PostHistory
+        from workflows.x_posts import enforce_sources
+
+        history = PostHistory([{"day":"2027-01-01","event":"Launch","source":URL,"link":URL+"/final"}])
+        again = URL+"/final?utm_source=mirror"
+        fresh = URL+"/update"
+        posts = [{"filename":name,"sources":link,"verdict":"pass"} for name,link in (("a",again),("b",fresh))]
+        result = enforce_sources({"verdict":"pass","posts":posts},{"a":"Old\n\n"+again,"b":"New\n\n"+fresh},
+                                 250,verified={again,fresh},history=history)
+        self.assertEqual(result["verdict"],"revise")
+        old, new = cast(list[Document], result["posts"])
+        self.assertEqual((old["verdict"],old["repair"],new["verdict"]),("revise","author","pass"))
+
     def test_missing_body_does_not_discard_verified_overflow(self):
         from workflows.x_posts import PartialPosts
 
@@ -106,6 +120,16 @@ class LinkedPostTests(TestCase):
             with self.subTest(limit=limit), self.assertRaises(ValueError):
                 _ = EditorialTeam(writer="writer", fact_checker="checker", review_each_post=True,
                                   post_format="x_with_source", post_character_limit=limit)
+
+    def test_linked_post_needs_a_report_not_a_search_or_homepage(self):
+        base = "https://paper.example.org/"
+        for path in ("", "?utm_source=share", "news", "news/uk", "news/search?q=topic", "search/results?q=topic",
+                     "business/", "category/technology", "index.html"):
+            with self.subTest(path=path):
+                self.assertIsNotNone(source_issue("Body\n\n"+base+path,base+path,250))
+        for path in ("?p=234", "news/uk/articles/151", "tech/first-flight", "search-engine-launch", "item?id=432"):
+            with self.subTest(path=path):
+                self.assertIsNone(source_issue("Body\n\n"+base+path,base+path,250))
 
 
 class IllustratedLayoutTests(TestCase):
@@ -184,6 +208,41 @@ class IllustratedLayoutTests(TestCase):
 
 
 class EditorialRuntimeTests(CollaborationFixture):
+    def test_post_history_is_bounded_and_uses_only_same_schedule_public_deliveries(self):
+        from workflows.x_posts import delivered_post_history
+
+        prefix = "daily-"+"a"*32+"-"
+        ctx = self.cfg.context("p",prefix+"2027-01-02")
+        content = ("Original\n\n"+URL+"/final").encode()
+        _ = (ctx.project/"post.md").write_bytes(content)
+        for day in ("2026-12-25","2026-12-26","2026-12-27","2026-12-28","2026-12-29","2026-12-30",
+                    "2026-12-31","2027-01-01","2027-01-02"):
+            request = prefix+day if day!="2026-12-31" else prefix.replace("a"*32,"b"*32)+day
+            past = self.cfg.context("p",request)
+            binding = past.model_dump(mode="json")
+            if day=="2026-12-29":
+                binding["project"] = str(self.root/"other")
+            _ = self.db.team_requests.insert_one({"_id":past.run_id,"schedule_day":day,
+                "project_product":"news","project_id":"p","principal_id":ctx.principal_id,"request_id":request})
+            _ = self.db.workflow_runs.insert_one({"_id":past.run_id,"project_id":"p","kind":"team",
+                "principal_id":ctx.principal_id,"request_id":request,"queue_binding":binding,
+                "team_request":{"data_class":"internal" if day=="2026-12-28" else "public"},
+                "queue":{"state":"done","outcome":"completed"},
+                "selected_posts":{"events":[{"event":day,"source":URL+"/"+day,"signal_url":URL+"/rank"},
+                                            {"event":"Rejected","source":URL+"/rejected"}]},
+                "drive_delivery":{"state":"pending" if day=="2026-12-27" else "uploaded","day":day,
+                    "review_each_post":True,"workspace_files":["post.md"],"files":[
+                        {"slot":"01","folder":"approved","name":"post.md","sha256":hashlib.sha256(content).hexdigest()},
+                        {"slot":"02","folder":"rejected","name":"rejected.md"},
+                        {"slot":"sources","folder":"approved","name":"sources.md"}]}})
+        history = delivered_post_history(self.db,ctx)
+        self.assertCountEqual([e["event"] for e in history],["2027-01-01","2026-12-30","2026-12-26"])
+        self.assertTrue(all(e["link"]==URL+"/final" for e in history))
+        self.assertTrue(all(not e.get("signal_url") for e in history))
+        _ = (ctx.project/"post.md").write_text("Edited\n\n"+URL+"/untrusted")
+        self.assertNotIn("untrusted",str(delivered_post_history(self.db,ctx)))
+        self.assertEqual(delivered_post_history(self.db,self.cfg.context("p","ordinary")),[])
+
     def run_edition(
         self,
         *,
@@ -395,6 +454,9 @@ class EditorialRuntimeTests(CollaborationFixture):
                 self.assertIn("Never wait", string_field(material, "role_guide"))
             if signals and not stage.startswith("draft-polished-"):
                 self.assertEqual(len(cast(list[Document], material["project_signals"])),2)
+            if signals and overflow:
+                self.assertEqual(material.get("post_history"),
+                                 None if stage.startswith("draft-polished-") else ["2026-12-09 Last launch"])
             if scout:
                 self.assertEqual("selected_topics" in material, stage == "draft-1")
                 if stage == "draft-1":
@@ -1128,6 +1190,26 @@ class EditorialRuntimeTests(CollaborationFixture):
             self.assertEqual(len(cast(list[Document],team.result()["post_reviews"])),17)
             self.assertEqual(document(team.record()["editorial_files"])["product_files"],
                              document(team.record()["drive_delivery"])["product_files"])
+
+    def test_scheduled_post_history_survives_retries_and_excludes_credited_signals(self):
+        history = [{"day":"2026-12-09", "event":"Last launch", "source":URL+"/old", "signal_url":URL+"/used"}]
+        signals = [{"url":URL+"/"+n,"signal":"1k views"} for n in ("one.md","four.md","used")]
+        events = [{"event":f"story {i}", "source":URL+f"/s{i}", "signal":"listed", "signal_url":URL+f"/{i}"}
+                  for i in range(11)]
+        with (
+            patch("workflows.collaboration.delivered_post_history", return_value=history) as prior,
+            patch("workflows.collaboration.read_research", return_value=events) as reader,
+            patch("core.post_signals.load_signals", return_value=signals),
+        ):
+            team = self.run_edition(long=False, scheduled=True, per_post=True, linked=True, archive_rejected=True,
+                                    polish="required", scoped_skills=True, scout=True, signals=True, overflow=1,
+                                    interruption="missing")
+            prior.assert_called_once()
+            self.assertEqual(reader.call_count, 2)
+            for call in reader.call_args_list:
+                self.assertEqual(call.args[5]["post_history"], history)
+            self.assertEqual(team.record()["post_history"], history)
+            self.assertEqual(team.record()["post_signals"], signals[:2])
 
     def test_manual_post_count_does_not_expand(self):
         with patch("workflows.collaboration.read_research", return_value=[{"event":str(i)} for i in range(12)]) as reader:
